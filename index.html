@@ -439,6 +439,44 @@
     line-height: 1.6;
   }
 
+  /* ── ITINERARY ── */
+#itinerary { background: var(--snow); }
+
+.day-block {
+  margin-bottom: 3rem;
+}
+
+.day-title {
+  font-family: 'Playfair Display', serif;
+  font-size: 1.6rem;
+  color: var(--pine);
+  margin-bottom: 1rem;
+}
+
+.itinerary-grid {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  gap: 1rem;
+}
+
+.time-label {
+  font-size: .75rem;
+  text-transform: uppercase;
+  letter-spacing: .15em;
+  color: var(--rust);
+  font-weight: 600;
+}
+
+.time-content {
+  background: white;
+  border-radius: 10px;
+  padding: 1rem 1.2rem;
+  box-shadow: 0 2px 10px rgba(0,0,0,.05);
+  font-size: .9rem;
+  line-height: 1.6;
+  color: var(--text);
+}
+
   /* ── FOOTER ── */
   footer {
     background: var(--dark);
@@ -553,6 +591,112 @@
   </div>
 </section>
 
+  <!-- ══════════ ITINERARY ══════════ -->
+<section id="itinerary">
+  <div class="container">
+    <p class="section-label">🗓 Plan</p>
+    <h2 class="section-title">Trip Itinerary</h2>
+
+    <!-- WEDNESDAY -->
+    <div class="day-block">
+      <div class="day-title">Wednesday · June 3</div>
+      <div class="itinerary-grid">
+        <div class="time-label">Morning</div>
+        <div class="time-content">
+          Matt & Breanna arrive in Denver (10:00 AM)<br>
+          Everyone else arrives in Colorado Springs (1:50 PM)
+        </div>
+
+        <div class="time-label">Afternoon</div>
+        <div class="time-content">
+          Arrive at house ~3:00 PM (check-in 4:00 PM — maybe early?)<br>
+          Grocery shopping<br>
+          Fox Run Regional Park (10 min drive)
+        </div>
+
+        <div class="time-label">Evening</div>
+        <div class="time-content">
+          Downtown Colorado Springs dinner<br>
+          Papa Bear Pizza (outdoor seating)<br>
+          Lolley’s Ice Cream after
+        </div>
+      </div>
+    </div>
+
+    <!-- THURSDAY -->
+    <div class="day-block">
+      <div class="day-title">Thursday</div>
+      <div class="itinerary-grid">
+        <div class="time-label">Morning</div>
+        <div class="time-content">
+          Breakfast at home<br>
+          Royal Gorge (everyone)
+        </div>
+
+        <div class="time-label">Afternoon</div>
+        <div class="time-content">
+          Eric/Jackie & parents → Whitewater rafting (2:30 PM, 2.5 hrs)<br>
+          Matt/Breanna & Ryan/Eleanor → Zoo (TBD)
+        </div>
+
+        <div class="time-label">Evening</div>
+        <div class="time-content">
+          Hibachi dinner at home
+        </div>
+      </div>
+    </div>
+
+    <!-- FRIDAY -->
+    <div class="day-block">
+      <div class="day-title">Friday</div>
+      <div class="itinerary-grid">
+        <div class="time-label">Morning</div>
+        <div class="time-content">
+          Breakfast at home<br>
+          Garden of the Gods (everyone)
+        </div>
+
+        <div class="time-label">Afternoon</div>
+        <div class="time-content">
+          Group 1 → Downtown CS / Acacia Park / Ivywild School<br>
+          Group 2 → Rafting<br>
+          Dad → take Marshall home for nap?
+        </div>
+
+        <div class="time-label">Evening</div>
+        <div class="time-content">
+          Chili & cornbread at home
+        </div>
+      </div>
+    </div>
+
+    <!-- SATURDAY -->
+    <div class="day-block">
+      <div class="day-title">Saturday</div>
+      <div class="itinerary-grid">
+        <div class="time-label">Morning</div>
+        <div class="time-content">
+          Cave of the Winds (2–3 hours)
+        </div>
+
+        <div class="time-label">Afternoon</div>
+        <div class="time-content">
+          Downtown Manitou Springs:<br>
+          Border Burger Bar, Townhouse Sports Grill<br>
+          Red Dog Coffee, Pike’s Peak Chocolate, Candy Bar, Penny Arcade<br>
+          Optional: Palmer Lake kayaking
+        </div>
+
+        <div class="time-label">Evening</div>
+        <div class="time-content">
+          Dinner at home<br>
+          Chicken thighs, roasted potatoes, salad
+        </div>
+      </div>
+    </div>
+
+  </div>
+</section>
 
 <!-- ══════════ ACTIVITIES ══════════ -->
 <section id="activities">
