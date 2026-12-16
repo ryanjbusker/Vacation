@@ -500,8 +500,8 @@ export function inferKindFromText(text = '') {
   if (/world heritage|unesco|castle|cathedral|temple|ruins|historic site/.test(t)) {
     return 'heritage';
   }
-  if (/coast|coastal|beach|island|archipelago|riviera|peninsula/.test(t)) {
-    return 'park';
+  if (/coast|coastal|beach|island|archipelago|riviera|peninsula|amalfi/.test(t)) {
+    return 'heritage';
   }
   if (/city|capital|town|prefecture|municipality|metropolis/.test(t)) {
     return 'city';

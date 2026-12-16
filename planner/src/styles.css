@@ -143,7 +143,7 @@ button {
 
 .hero-panel {
   position: relative;
-  overflow: hidden;
+  overflow: visible;
   border-radius: calc(var(--radius) + 6px);
   min-height: min(70vh, 580px);
   color: white;
@@ -154,11 +154,15 @@ button {
   content: '';
   position: absolute;
   inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
   background:
     linear-gradient(115deg, rgba(8, 40, 44, 0.88) 0%, rgba(8, 40, 44, 0.55) 45%, rgba(196, 92, 38, 0.35) 100%),
     var(--hero-image) center / cover no-repeat;
   z-index: -1;
   animation: ken 18s ease-in-out infinite alternate;
+  /* Clip the ken-burns image without clipping the search suggestions */
+  clip-path: inset(0 round calc(var(--radius) + 6px));
 }
 
 .home-section {
@@ -1015,6 +1019,8 @@ button {
 .hero-search-wrap {
   width: min(100%, 34rem);
   margin-top: 0.25rem;
+  position: relative;
+  z-index: 5;
 }
 
 .place-search {

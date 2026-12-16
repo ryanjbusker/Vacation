@@ -174,8 +174,15 @@ export function scoreDestination(dest, prefs) {
     routeFit = 90;
     routeNote = 'Strong trail & outdoors options';
   } else if (outdoorFocus >= 40) {
-    routeFit = 50;
-    routeNote = 'More city/sightseeing than trail-focused';
+    const outdoorProfile =
+      (dest.scores?.hiking || 0) + (dest.scores?.outdoors || 0) + (dest.scores?.backpacking || 0);
+    if (outdoorProfile >= 150) {
+      routeFit = 75;
+      routeNote = 'Strong outdoors profile — trails will be grounded when available';
+    } else {
+      routeFit = 50;
+      routeNote = 'More city/sightseeing than trail-focused';
+    }
   }
 
   const match = activityScore * 0.7 + budgetFit * 0.2 + routeFit * 0.1;

@@ -121,16 +121,22 @@ function render() {
       ${state.nightsPrompt ? renderNightsPrompt() : ''}
     </div>
   `;
+  const hadSearchFocus = document.activeElement?.id === 'place-search';
+  const caret = hadSearchFocus ? document.activeElement.selectionStart : null;
   bindEvents();
   app.querySelectorAll('img[data-fallback]').forEach((img) => {
     attachImageFallback(img, img.dataset.fallback);
   });
-  // Restore search input focus/caret after re-render when typing
+  // Restore focus only when the search field was already focused (avoid focus→render loops)
   const searchInput = app.querySelector('#place-search');
-  if (searchInput && state.placeSearch.open) {
-    searchInput.focus();
-    const len = searchInput.value.length;
-    searchInput.setSelectionRange(len, len);
+  if (searchInput && hadSearchFocus) {
+    searchInput.focus({ preventScroll: true });
+    const pos = caret ?? searchInput.value.length;
+    try {
+      searchInput.setSelectionRange(pos, pos);
+    } catch {
+      /* ignore */
+    }
   }
 }
 
@@ -434,11 +440,12 @@ function renderLookup() {
 
 function renderNightsPrompt() {
   const nights = state.prefs.nights || 4;
+  const days = tripDayCount(nights);
   return `
     <div class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="nights-prompt-title">
       <div class="modal-card">
         <h2 id="nights-prompt-title">How many nights?</h2>
-        <p>We’ll plan ${tripDayCount(nights)} days from your lodging nights, then build a grounded itinerary.</p>
+        <p class="nights-prompt-hint">We’ll plan <strong data-nights-days>${days}</strong> days from your lodging nights, then build a grounded itinerary.</p>
         <div class="field">
           <label for="lookup-nights">Number of nights</label>
           <input id="lookup-nights" type="number" min="1" max="14" value="${nights}" />
@@ -1002,11 +1009,14 @@ function bindEvents() {
         render();
       }
     });
-    searchInput.addEventListener('focus', () => {
-      if (state.placeSearch.suggestions.length) {
-        state.placeSearch.open = true;
-        render();
-      }
+  }
+
+  const lookupNights = document.querySelector('#lookup-nights');
+  if (lookupNights) {
+    lookupNights.addEventListener('input', () => {
+      const n = Math.max(1, Math.min(14, Number(lookupNights.value) || 1));
+      const el = document.querySelector('[data-nights-days]');
+      if (el) el.textContent = String(tripDayCount(n));
     });
   }
 }
