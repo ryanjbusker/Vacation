@@ -10,13 +10,36 @@ const OVERPASS_MIRRORS = [
   'https://overpass-api.de/api/interpreter',
 ];
 
-function bboxAround(lat, lon, padDeg = 0.35) {
+function bboxAround(lat, lon, padDeg = 0.18) {
   return {
     south: lat - padDeg,
     west: lon - padDeg,
     north: lat + padDeg,
     east: lon + padDeg,
   };
+}
+
+/** Miles between two WGS84 points */
+export function haversineMi(a, b) {
+  if (a?.lat == null || b?.lat == null) return Infinity;
+  const R = 3958.8;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLon = toRad(b.lon - a.lon);
+  const lat1 = toRad(a.lat);
+  const lat2 = toRad(b.lat);
+  const h =
+    Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+
+function padForPlace(nameHint = '') {
+  const n = nameHint.toLowerCase();
+  // Keep OSM pulls inside ~10–15 mi of the park/city center
+  if (n.includes('yosemite')) return 0.16; // ~11 mi
+  if (n.includes('smoky') || n.includes('smokies')) return 0.2;
+  if (n.includes('zion') || n.includes('banff')) return 0.18;
+  return 0.14;
 }
 
 async function postOverpass(query, timeoutMs = 55000) {
@@ -96,7 +119,9 @@ export async function fetchOsmTrailFeatures({ lat, lon, nameHint = '' }) {
   if (cached && Date.now() - cached.at < OSM_CACHE_TTL_MS) {
     return cached.value;
   }
-  const b = bboxAround(Number(lat), Number(lon), nameHint.toLowerCase().includes('yosemite') ? 0.4 : 0.32);
+  const origin = { lat: Number(lat), lon: Number(lon) };
+  const maxMi = nameHint.toLowerCase().includes('yosemite') ? 14 : 12;
+  const b = bboxAround(origin.lat, origin.lon, padForPlace(nameHint));
   const box = `${b.south},${b.west},${b.north},${b.east}`;
 
   const routeQuery = `
@@ -188,10 +213,18 @@ out tags center 60;
       });
     };
 
+    const near = (arr) =>
+      dedupe(arr)
+        .map((x) => ({ ...x, distanceFromCenterMi: haversineMi(origin, x) }))
+        .filter((x) => x.distanceFromCenterMi <= maxMi)
+        .sort((a, b) => a.distanceFromCenterMi - b.distanceFromCenterMi);
+
     const value = {
-      routes: dedupe(routes).sort((a, b) => (b.distanceMi || 0) - (a.distanceMi || 0)),
-      trailheads: dedupe(trailheads),
-      camps: dedupe(camps),
+      routes: near(routes).sort((a, b) => (b.distanceMi || 0) - (a.distanceMi || 0)),
+      trailheads: near(trailheads),
+      camps: near(camps),
+      origin,
+      maxMi,
     };
     osmCache.set(cacheKey, { at: Date.now(), value });
     return value;

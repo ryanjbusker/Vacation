@@ -214,17 +214,29 @@ export function buildItinerary(dest, prefs) {
   }
 
   const usedRouteIds = new Set();
+  const usedAttractions = new Set();
   let routeCursor = 0;
   const daysOut = [];
   for (let d = 1; d <= days; d++) {
-    const day = makeVarietyDay(dest, d, days, orderedTypes, routes, weights, routeCursor, usedRouteIds);
+    const day = makeVarietyDay(
+      dest,
+      d,
+      days,
+      orderedTypes,
+      routes,
+      weights,
+      routeCursor,
+      usedRouteIds,
+      usedAttractions,
+    );
     if (day._routeUsed && day.route) {
       usedRouteIds.add(day.route.id);
       routeCursor++;
     }
+    for (const a of day._usedAttractions || []) usedAttractions.add(a);
     daysOut.push(day);
   }
-  return daysOut.map(({ _routeUsed, ...rest }, i) => ({ ...rest, day: i + 1 }));
+  return daysOut.map(({ _routeUsed, _usedAttractions, ...rest }, i) => ({ ...rest, day: i + 1 }));
 }
 
 function buildBackpackingItinerary(dest, route, nights, days, orderedTypes, routes, weights) {
@@ -309,21 +321,28 @@ function buildBackpackingItinerary(dest, route, nights, days, orderedTypes, rout
     });
   });
 
+  const usedOnTrail = new Set(
+    daysOut.flatMap((d) => (d.items || []).map((x) => String(x).toLowerCase().replace(/[^a-z0-9]+/g, ''))),
+  );
+  const recoveryPool = [
+    ...(dest.routes || []).filter((r) => r.activity === 'hiking').map((r) => r.name),
+    ...(dest.itineraryIdeas.sightseeing || []),
+    ...(dest.itineraryIdeas.outdoors || []),
+  ].filter((name, idx, arr) => {
+    const key = String(name).toLowerCase().replace(/[^a-z0-9]+/g, '');
+    if (!key || usedOnTrail.has(key)) return false;
+    return arr.findIndex((x) => String(x).toLowerCase().replace(/[^a-z0-9]+/g, '') === key) === idx;
+  });
+
   for (let i = 0; i < postDays; i++) {
-    const ideas = [
-      ...(dest.itineraryIdeas.city || []),
-      ...(dest.itineraryIdeas.sightseeing || []),
-      ...(dest.itineraryIdeas.outdoors || []),
-    ];
+    const picks = recoveryPool.splice(0, 3);
     daysOut.push({
       day: dayNum++,
-      title: i === 0 ? 'Recovery & hot meal' : ideas[i % Math.max(ideas.length, 1)] || 'Easy explore day',
+      title: i === 0 ? 'Recovery & easy valley day' : picks[0] || 'Easy explore day',
       focus: i === 0 ? 'outdoors' : orderedTypes[i % orderedTypes.length] || 'sightseeing',
       items: [
-        i === 0
-          ? 'Shower, laundry, and a big meal after the trek.'
-          : null,
-        ...ideas.slice(i, i + 3),
+        i === 0 ? 'Shower, laundry, and a big meal after the trek.' : null,
+        ...picks,
       ].filter(Boolean),
       segment: null,
       routeMeta: null,
@@ -397,6 +416,12 @@ function synthesizeSegments(route) {
   return segs;
 }
 
+function attractionKey(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+}
+
 function makeVarietyDay(
   dest,
   dayNum,
@@ -406,18 +431,22 @@ function makeVarietyDay(
   weights,
   routeCursor = 0,
   usedRouteIds = new Set(),
+  usedAttractions = new Set(),
 ) {
   const focus = orderedTypes[(dayNum - 1) % orderedTypes.length] || 'sightseeing';
-  const ideas = [...(dest.itineraryIdeas[focus] || dest.itineraryIdeas.sightseeing || [])];
-  const ideaOffset = Math.max(0, dayNum - 1);
-  const rotatedIdeas = ideas.length
-    ? [...ideas.slice(ideaOffset % ideas.length), ...ideas.slice(0, ideaOffset % ideas.length)]
-    : [];
+  const themes = dest.dayThemes || [];
+  const theme = themes.length ? themes[(dayNum - 1) % themes.length] : null;
+
+  const ideas = theme
+    ? [...theme.items]
+    : [...(dest.itineraryIdeas[focus] || dest.itineraryIdeas.sightseeing || [])];
+
   const items = [];
+  const claimed = [];
 
   let route = null;
   let _routeUsed = false;
-  if ((focus === 'hiking' || focus === 'outdoors') && routes.length) {
+  if ((focus === 'hiking' || focus === 'outdoors') && routes.length && !theme) {
     const dayHikes = routes.filter((r) => r.activity === 'hiking');
     const pool = dayHikes.length ? dayHikes : routes.filter((r) => r.activity !== 'backpacking');
     const unused = pool.filter((r) => !usedRouteIds.has(r.id));
@@ -429,34 +458,50 @@ function makeVarietyDay(
       );
       items.push(route.summary);
       items.push(`Getting there: ${route.transport.toTrailhead}`);
-      if (route.transport.notes) items.push(route.transport.notes);
     }
   }
 
-  const usedNames = [...usedRouteIds]
-    .map((id) => routes.find((r) => r.id === id)?.name || '')
-    .concat(route ? [route.name] : [])
-    .filter(Boolean)
-    .map((n) => n.split('(')[0].trim().toLowerCase().slice(0, 12));
+  // Each attraction appears at most once across the trip
+  const freshIdeas = ideas.filter((idea) => {
+    const key = attractionKey(idea);
+    if (!key || usedAttractions.has(key)) return false;
+    // Also skip if already claimed this day
+    if (claimed.includes(key)) return false;
+    return true;
+  });
 
-  const ideaSlice = rotatedIdeas
-    .filter((idea) => {
-      const lower = String(idea).toLowerCase();
-      return !usedNames.some((n) => n && lower.includes(n));
-    })
-    .slice(0, route ? 2 : 3);
-  items.push(...ideaSlice);
+  // If theme exhausted unused items, pull from the global pool
+  const pool = [
+    ...freshIdeas,
+    ...(dest.itineraryIdeas?.sightseeing || []),
+    ...(dest.itineraryIdeas?.city || []),
+  ].filter((idea, idx, arr) => {
+    const key = attractionKey(idea);
+    if (!key || usedAttractions.has(key) || claimed.includes(key)) return false;
+    if (arr.findIndex((x) => attractionKey(x) === key) !== idx) return false;
+    return true;
+  });
 
-  if (!items.length) {
-    items.push(`Explore ${dest.name}: ${dest.highlights.join(', ')}`);
+  const take = route ? 2 : 3;
+  for (const idea of pool) {
+    if (claimed.length >= take) break;
+    const key = attractionKey(idea);
+    claimed.push(key);
+    items.push(idea);
   }
 
-  const title = dayTitle(dest, dayNum, totalDays, focus, route, ideaSlice);
+  if (!items.length) {
+    items.push(`Explore ${dest.name}`);
+  }
+
+  const title = theme
+    ? theme.title
+    : dayTitle(dest, dayNum, totalDays, focus, route, items);
 
   return {
     day: dayNum,
     title,
-    focus,
+    focus: theme ? (dayNum % 2 === 0 ? 'city' : 'sightseeing') : focus,
     items: items.slice(0, 5),
     route,
     segment: null,
@@ -467,8 +512,9 @@ function makeVarietyDay(
           difficulty: route.difficulty,
         }
       : null,
-    tips: tipForFocus(focus),
+    tips: tipForFocus(theme ? 'sightseeing' : focus),
     _routeUsed,
+    _usedAttractions: claimed,
   };
 }
 

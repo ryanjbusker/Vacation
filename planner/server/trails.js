@@ -4,7 +4,13 @@
  */
 
 import { USER_AGENT, fetchJson, runSparql } from './wikidata.js';
-import { fetchOsmTrailFeatures } from './osm.js';
+import { fetchOsmTrailFeatures, haversineMi } from './osm.js';
+import {
+  findClassicCorridor,
+  classicRouteForNights,
+  classicTransportBlurb,
+  cityDayThemes,
+} from './classicRoutes.js';
 
 const WIKI_API = 'https://en.wikipedia.org/w/api.php';
 const VOYAGE_API = 'https://en.wikivoyage.org/w/api.php';
@@ -191,39 +197,57 @@ function stripWikiMarkup(text) {
     .trim();
 }
 
+const IATA_HINTS = [
+  { re: /dubrovnik|dbv\b/i, code: 'DBV', label: 'Dubrovnik Airport (DBV)' },
+  { re: /yosemite|fresno|fat\b/i, code: 'FAT', label: 'Fresno Yosemite (FAT) or Mammoth (MMH)' },
+  { re: /smoky|knoxville|tys\b/i, code: 'TYS', label: 'Knoxville (TYS) or Asheville (AVL)' },
+  { re: /zion|st\.?\s*george|sgu\b/i, code: 'SGU', label: 'St. George (SGU) or Las Vegas (LAS)' },
+  { re: /prague|prg\b/i, code: 'PRG', label: 'Prague (PRG)' },
+  { re: /barcelona|bcn\b/i, code: 'BCN', label: 'Barcelona (BCN)' },
+  { re: /banff|calgary|yyc\b/i, code: 'YYC', label: 'Calgary (YYC)' },
+];
+
+/**
+ * Return 1–2 clean transport lines: airport (IATA), drive/shuttle, entrance.
+ * Never return airline lists, landing-strip trivia, or wiki markup.
+ */
 function summarizeTransport(wikitext, place) {
-  const rawLines = String(wikitext || '')
+  const classic = classicTransportBlurb(place);
+  if (classic) return classic;
+
+  const blob = stripWikiMarkup(wikitext);
+  const iataMatch = blob.match(/\b([A-Z]{3})\b/);
+  const hint = IATA_HINTS.find((h) => h.re.test(place) || h.re.test(blob));
+  const airportLine = hint
+    ? `Fly into ${hint.label}.`
+    : iataMatch
+      ? `Fly into ${iataMatch[1]}.`
+      : `Fly into the nearest major airport serving ${place}.`;
+
+  const lines = String(wikitext || '')
     .split('\n')
     .map((l) => stripWikiMarkup(l.replace(/^[*#:;\s]+/, '')))
-    .filter(
-      (l) =>
-        l.length > 45 &&
-        !/^(get in|by car|by plane|by bus|by train|see also)/i.test(l) &&
-        !/^thumb\b/i.test(l),
-    );
-  const isAirlineList = (l) =>
-    /\([^)]*seasonal\)/.test(l) || (l.split(',').length >= 4 && /airlines|airways|aer /i.test(l));
-  const road = rawLines.find((l) => /highway|road|route \d|entrance|drive|rv/i.test(l) && !isAirlineList(l));
-  const shuttle = rawLines.find(
-    (l) => /shuttle|transfer|bus station|from the airport/i.test(l) && !isAirlineList(l),
+    .filter((l) => l.length > 30);
+
+  const junk = (l) =>
+    /landing strip|airline|seasonal\)|aer lingus|aeroflot|bmibaby|no gas\/petrol|thumb|your own boat|marina|immi?grat/i.test(
+      l,
+    ) || (l.split(',').length >= 4 && /air/i.test(l));
+
+  const shuttle = lines.find(
+    (l) => /shuttle|transfer|bus from the airport|airport bus|taxi to/i.test(l) && !junk(l),
   );
-  const airport = rawLines.find(
-    (l) => /airport|fly|plane/i.test(l) && !isAirlineList(l) && !/airline list/i.test(l),
+  const road = lines.find(
+    (l) => /highway|entrance|drive|route \d|road to|visitor center|pile gate|old town/i.test(l) && !junk(l),
   );
-  const bus = rawLines.find((l) => /bus|train|rail|ferry/i.test(l) && !isAirlineList(l));
-  const parts = [];
-  if (road) parts.push(road.slice(0, 220));
-  if (shuttle && !parts.includes(shuttle)) parts.push(shuttle.slice(0, 180));
-  else if (airport && !parts.length) parts.push(airport.slice(0, 220));
-  else if (bus && !parts.includes(bus)) parts.push(bus.slice(0, 180));
-  if (!parts.length) {
-    const fallback = rawLines.find((l) => !isAirlineList(l)) || rawLines[0];
-    if (fallback) parts.push(fallback.slice(0, 220));
-  }
-  const cleaned = [...new Set(parts.map(stripWikiMarkup).filter(Boolean))];
-  return cleaned.length
-    ? cleaned.join(' ')
-    : `Travel via the nearest commercial airport or regional transit gateway for ${place}; confirm seasonal shuttles.`;
+
+  const second = shuttle
+    ? `${shuttle.slice(0, 120).replace(/\.$/, '')}.`
+    : road
+      ? `${road.slice(0, 120).replace(/\.$/, '')}.`
+      : `Drive or take a shuttle to the main entrance or old town for ${place}.`;
+
+  return `${airportLine} ${second}`;
 }
 
 function extractListingNames(wikitext) {
@@ -294,201 +318,226 @@ export async function gatherPlaceFeatures(dest) {
     return score(b) - score(a);
   });
 
+  const noiseAttraction = (n) =>
+    /picnic area|landscape viewing|dalmatinerbahn|scenery stop|gateway town dinner|stargazing|recovery/i.test(
+      n,
+    );
+
   const attractions = [
     ...voyage.see,
     ...wikiMentions.filter((x) => x.kind === 'attraction').map((x) => x.name),
-  ].filter((n, i, arr) => arr.findIndex((x) => x.toLowerCase() === n.toLowerCase()) === i);
+  ]
+    .map((n) => stripWikiMarkup(n))
+    .filter((n) => n && n.length > 2 && n.length < 80 && !noiseAttraction(n))
+    .filter((n, i, arr) => arr.findIndex((x) => x.toLowerCase() === n.toLowerCase()) === i);
+
+  // Prefer classic corridor transport when available (always clean)
+  const transport = classicTransportBlurb(name) || voyage.transport;
 
   return {
     trails: trails.slice(0, 12),
     trailheads: osm.trailheads || [],
     camps: osm.camps || [],
-    attractions: attractions.slice(0, 12),
-    transport: voyage.transport,
+    attractions: attractions.slice(0, 16),
+    transport,
     osmError: osm.error || null,
     voyageTitle: voyage.title,
+    themes: cityDayThemes(name),
   };
 }
 
 function pickTrailhead(features, placeName) {
-  // Prefer well-known valley / visitor trailheads when present
   const preferred = (features.trailheads || []).find((t) =>
-    /happy isles|mist trail|valley|visitor|tunnel|glacier point|whitney|cable/i.test(t.name),
+    /happy isles|mist trail|fontana|grotto|visitor|newfound gap/i.test(t.name),
   );
   if (preferred) return preferred.name;
   if (features.trailheads?.length) return features.trailheads[0].name;
   return `${placeName} trailhead / park entrance`;
 }
 
-function pickCampsNearTrails(features) {
-  const camps = features.camps || [];
-  // Prefer backpacker / wilderness / high-country names over distant car campgrounds
-  const ranked = [...camps].sort((a, b) => {
-    const score = (c) =>
-      (/backpack|wilderness|high sierra|little yosemite|sunrise|cathedral|lyell|vogelsang|merced lake/i.test(
-        c.name,
-      )
-        ? 10
-        : 0) + (/campground/i.test(c.name) ? -2 : 0);
-    return score(b) - score(a);
-  });
-  return ranked.map((c) => c.name);
-}
-
 function estimateElevation(distanceMi) {
-  // Plausible class-1/2 trail gain ~250–450 ft per mile for mountain parks
   if (!distanceMi) return 800;
-  return Math.round(Math.min(4500, Math.max(400, distanceMi * 320)));
+  return Math.round(Math.min(4500, Math.max(400, distanceMi * 280)));
 }
 
 /**
- * Build backpacking routes from real named trails, or declare no verified route.
+ * Chain OSM camps only when each hop is within maxHopMi of the previous stop
+ * AND within maxFromCenter of the park origin. Prefer backpacker-named sites.
+ */
+function chainOsmCamps(features, trailheadName, trailNights, maxHopMi = 14) {
+  const origin = features.trailheads?.[0]
+    ? { lat: features.trailheads[0].lat, lon: features.trailheads[0].lon }
+    : null;
+  const camps = [...(features.camps || [])]
+    .filter((c) => c.lat != null && c.lon != null)
+    .filter((c) =>
+      /backpack|shelter|high sierra|little yosemite|sunrise|cathedral|merced lake|wilderness|ridge|bald|leconte/i.test(
+        c.name,
+      ),
+    )
+    .sort((a, b) => (a.distanceFromCenterMi || 99) - (b.distanceFromCenterMi || 99));
+
+  if (!camps.length) return null;
+
+  const head =
+    (features.trailheads || []).find((t) => /happy isles|fontana|grotto|newfound/i.test(t.name)) ||
+    features.trailheads?.[0] ||
+    { name: trailheadName, lat: origin?.lat, lon: origin?.lon };
+
+  const chain = [{ ...head, kind: 'trailhead' }];
+  const used = new Set([head.name?.toLowerCase()]);
+  let cursor = head;
+
+  for (let i = 0; i < trailNights; i++) {
+    const next = camps
+      .filter((c) => !used.has(c.name.toLowerCase()))
+      .map((c) => ({ c, d: haversineMi(cursor, c) }))
+      .filter((x) => x.d != null && x.d > 0.8 && x.d <= maxHopMi)
+      .sort((a, b) => a.d - b.d)[0];
+    if (!next) return null; // cannot build credible chain
+    used.add(next.c.name.toLowerCase());
+    chain.push(next.c);
+    cursor = next.c;
+  }
+
+  // Exit: prefer a different trailhead nearby, else return toward start
+  const exit =
+    (features.trailheads || []).find(
+      (t) => !used.has(t.name.toLowerCase()) && haversineMi(cursor, t) <= maxHopMi,
+    ) || head;
+  chain.push({ ...exit, kind: 'trailhead' });
+  return chain;
+}
+
+function segmentsFromChain(chain, viaName, placeName, transportIn) {
+  const segments = [];
+  for (let i = 1; i < chain.length; i++) {
+    const prev = chain[i - 1];
+    const cur = chain[i];
+    const isLast = i === chain.length - 1;
+    const mi = Math.round((haversineMi(prev, cur) || 6) * 10) / 10;
+    // Trail distance is typically 1.2–1.5× straight-line
+    const trailMi = Math.round(Math.min(14, Math.max(2, mi * 1.35)) * 10) / 10;
+    segments.push({
+      title: `${prev.name} → ${cur.name} via ${viaName}`,
+      start: prev.name,
+      end: cur.name,
+      distanceMi: trailMi,
+      elevationFt: estimateElevation(trailMi),
+      sleep: isLast ? `Gateway lodging near ${placeName}` : cur.name,
+      notes: isLast
+        ? `Hike out to ${cur.name}. ${transportIn}`
+        : `Overnight at ${cur.name}. Follow ${viaName}; confirm permits.`,
+    });
+  }
+  return segments;
+}
+
+/**
+ * Build backpacking routes: prefer classic named corridors; only stitch OSM
+ * when a proximity-valid camp chain exists. Otherwise day hikes only.
  */
 export function buildGroundedRoutes(dest, features, nights) {
   const trails = features.trails || [];
-  const camps = features.camps || [];
   const trailhead = pickTrailhead(features, dest.name);
   const transportIn =
     features.transport ||
-    `Travel to the gateway community for ${dest.name}, then park shuttle or private vehicle to ${trailhead}.`;
+    `Travel to the gateway for ${dest.name}, then shuttle or vehicle to ${trailhead}.`;
   const routes = [];
 
-  const dayHikes = trails.filter((t) => (t.distanceMi == null || t.distanceMi <= 16) && /trail|path|falls|dome|loop|creek|rim|walk/i.test(t.name));
-  const longTrails = trails.filter((t) => (t.distanceMi != null && t.distanceMi >= 12) || /muir|high route|jmt|pct|trek|circuit|traverse/i.test(t.name));
-
-  // Day hikes from real names
-  for (const t of dayHikes.slice(0, 4)) {
-    const mi = t.distanceMi || 5;
-    routes.push({
-      id: `${dest.id}-${slug(t.name)}`,
-      name: t.name,
-      activity: 'hiking',
-      nights: 0,
-      distanceMi: mi,
-      elevationFt: t.elevationFt || estimateElevation(mi),
-      difficulty: t.difficulty || (mi >= 8 ? 'Hard' : 'Moderate'),
-      summary: `Named trail from open data (${t.source}). Verify current conditions with the park or land manager.`,
-      transport: {
-        toTrailhead: `Access via ${trailhead}. ${transportIn}`,
-        fromTrailhead: `Return to ${trailhead}.`,
-        notes: 'Start early; carry water and check weather.',
-      },
-      verified: true,
-      sources: [t.source],
-    });
-  }
-
-  // Multi-night only when open data supports a long route or named camps + trail.
-  // Otherwise leave backpacking empty and let the UI say no verified multi-night route.
+  const corridor = findClassicCorridor(dest.name);
   const trailNights = Math.min(Math.max(2, nights - 1), 5);
-  const usableLong =
-    longTrails[0] ||
-    trails.find((t) => (t.distanceMi != null && t.distanceMi >= 20)) ||
-    null;
-  const canStitch = Boolean(usableLong) || (dayHikes.length >= 1 && camps.length >= 2);
 
-  if (canStitch) {
-    const primary = usableLong || dayHikes[0] || trails[0];
-    const secondary =
-      dayHikes.find((t) => t.name !== primary.name) ||
-      trails.find((t) => t.name !== primary.name) ||
-      primary;
-    const campNames = pickCampsNearTrails(features);
-    const segments = buildBackpackingSegments({
-      placeName: dest.name,
-      primary,
-      secondary,
-      trailhead,
-      campNames,
-      trailNights,
-      transportIn,
-    });
-    const totalMi = segments.reduce((a, s) => a + s.distanceMi, 0);
-    const totalElev = segments.reduce((a, s) => a + s.elevationFt, 0);
-    routes.unshift({
-      id: `${dest.id}-grounded-trek`,
-      name: `${primary.name} multi-night plan`,
-      activity: 'backpacking',
-      nights: trailNights,
-      distanceMi: Math.round(totalMi * 10) / 10,
-      elevationFt: totalElev,
-      difficulty: trailNights >= 4 ? 'Hard' : 'Moderate–Hard',
-      summary: `Built from named trails in OSM/Wikidata/Wikipedia (${primary.name}${secondary && secondary.name !== primary.name ? `, ${secondary.name}` : ''}). Distances/elevation use tagged values when present, otherwise plausible estimates — confirm on official maps and permits.`,
-      transport: {
-        toTrailhead: transportIn,
-        fromTrailhead: `Return from ${trailhead} to your gateway town via shuttle or private vehicle.`,
-        notes: 'Wilderness permits may be required. Segment pacing is a planning estimate using real place names.',
-      },
-      segments,
-      verified: Boolean(usableLong) || camps.length >= 2,
-      estimated: true,
-      sources: [...new Set([primary.source, secondary?.source, 'osm', 'wikidata'].filter(Boolean))],
-    });
+  // Classic corridor first — geographically vetted
+  const classic = classicRouteForNights(corridor, trailNights, dest.name);
+  if (classic) {
+    routes.push(classic);
+    for (const dh of classic.dayHikes || []) {
+      routes.push({
+        id: `${dest.id}-${slug(dh.name)}`,
+        name: dh.name,
+        activity: 'hiking',
+        nights: 0,
+        distanceMi: dh.distanceMi,
+        elevationFt: dh.elevationFt,
+        difficulty: dh.distanceMi >= 10 ? 'Hard' : 'Moderate',
+        summary: `Named day hike associated with ${dest.name}.`,
+        transport: {
+          toTrailhead: classic.transport.toTrailhead,
+          fromTrailhead: classic.transport.fromTrailhead,
+          notes: 'Start early; carry water.',
+        },
+        verified: true,
+        sources: ['classic-corridor'],
+      });
+    }
+  } else {
+    // Try a proximity-valid OSM camp chain
+    const dayHikeNames = trails.filter(
+      (t) =>
+        (t.distanceMi == null || t.distanceMi <= 16) &&
+        /trail|path|falls|dome|loop|creek|rim|walk/i.test(t.name),
+    );
+    const via =
+      trails.find((t) => /muir|appalachian|west rim|high route|jmt|pct/i.test(t.name))?.name ||
+      dayHikeNames[0]?.name ||
+      'named park trail';
+
+    const chain = chainOsmCamps(features, trailhead, trailNights);
+    if (chain && chain.length >= trailNights + 2) {
+      const segments = segmentsFromChain(chain, via, dest.name, transportIn);
+      const totalMi = segments.reduce((a, s) => a + s.distanceMi, 0);
+      const totalElev = segments.reduce((a, s) => a + s.elevationFt, 0);
+      routes.unshift({
+        id: `${dest.id}-osm-chain`,
+        name: `${via} multi-night plan`,
+        activity: 'backpacking',
+        nights: trailNights,
+        distanceMi: Math.round(totalMi * 10) / 10,
+        elevationFt: totalElev,
+        difficulty: trailNights >= 4 ? 'Hard' : 'Moderate–Hard',
+        summary: `Proximity-chained named camps from OSM along ${via}. Distances from map geometry (straight-line × trail factor).`,
+        transport: {
+          toTrailhead: transportIn,
+          fromTrailhead: `Return from ${chain[chain.length - 1].name}.`,
+          notes: 'Wilderness permits may be required.',
+        },
+        segments,
+        verified: true,
+        estimated: true,
+        sources: ['osm'],
+      });
+    }
+
+    for (const t of dayHikeNames.slice(0, 4)) {
+      const mi = t.distanceMi || 5;
+      routes.push({
+        id: `${dest.id}-${slug(t.name)}`,
+        name: t.name,
+        activity: 'hiking',
+        nights: 0,
+        distanceMi: mi,
+        elevationFt: t.elevationFt || estimateElevation(mi),
+        difficulty: t.difficulty || (mi >= 8 ? 'Hard' : 'Moderate'),
+        summary: `Named trail from open data (${t.source}).`,
+        transport: {
+          toTrailhead: transportIn,
+          fromTrailhead: `Return to ${trailhead}.`,
+          notes: 'Start early; carry water.',
+        },
+        verified: true,
+        sources: [t.source],
+      });
+    }
   }
 
   return {
     routes,
     hasVerifiedBackpacking: routes.some((r) => r.activity === 'backpacking'),
     hasVerifiedDayHikes: routes.some((r) => r.activity === 'hiking'),
-    trailhead,
-    transportIn,
+    trailhead: classic?.segments?.[0]?.start || trailhead,
+    transportIn: classic?.transport?.toTrailhead || transportIn,
   };
-}
-
-function buildBackpackingSegments({ placeName, primary, secondary, trailhead, campNames, trailNights, transportIn }) {
-  const days = trailNights + 1;
-  const primaryMi = primary.distanceMi || 10;
-  // Cap daily mileage for planning; long trails are sampled as a section, not the full length.
-  const daily = Math.min(12, Math.max(6, Math.min(primaryMi, 40) / Math.max(trailNights, 1)));
-  const segments = [];
-  const overnightAt = (idx) => {
-    if (!campNames.length) {
-      // Distinct, honest labels — never "Camp 1"
-      return `${primary.name} backcountry (night ${idx + 1})`;
-    }
-    return campNames[idx % campNames.length];
-  };
-
-  for (let i = 0; i < days; i++) {
-    const isFirst = i === 0;
-    const isLast = i === days - 1;
-    const hikeName = i % 2 === 0 ? primary.name : secondary.name;
-    const sleepTonight = overnightAt(i);
-    const sleptLast = i === 0 ? trailhead : overnightAt(i - 1);
-
-    if (isFirst) {
-      segments.push({
-        title: `${trailhead} → ${sleepTonight} via ${hikeName}`,
-        start: trailhead,
-        end: sleepTonight,
-        distanceMi: Math.round(daily * 10) / 10,
-        elevationFt: primary.elevationFt ? Math.round(primary.elevationFt / days) : estimateElevation(daily),
-        sleep: sleepTonight,
-        notes: `Start at ${trailhead}. Follow ${hikeName}. ${transportIn.slice(0, 160)}`,
-      });
-    } else if (isLast) {
-      segments.push({
-        title: `${sleptLast} → ${trailhead} via ${hikeName}`,
-        start: sleptLast,
-        end: trailhead,
-        distanceMi: Math.round(daily * 10) / 10,
-        elevationFt: estimateElevation(daily * 0.7),
-        sleep: `Gateway lodging near ${placeName}`,
-        notes: `Hike out on ${hikeName} to ${trailhead}; return by shuttle or vehicle.`,
-      });
-    } else {
-      segments.push({
-        title: `${sleptLast} → ${sleepTonight} via ${hikeName}`,
-        start: sleptLast,
-        end: sleepTonight,
-        distanceMi: Math.round(daily * 10) / 10,
-        elevationFt: estimateElevation(daily),
-        sleep: sleepTonight,
-        notes: `Continue on ${hikeName}. Overnight stops use named OSM camps when available.`,
-      });
-    }
-  }
-  return segments;
 }
 
 function slug(s) {
@@ -500,33 +549,27 @@ function slug(s) {
 }
 
 /**
- * Build itinerary ideas from real attraction/trail names.
+ * Build itinerary ideas from real attraction/trail names + optional city themes.
  */
 export function buildGroundedIdeas(dest, features, routes) {
   const trails = (features.trails || []).map((t) => t.name);
-  const attractions = features.attractions || [];
+  const attractions = (features.attractions || []).filter(Boolean);
   const dayHikes = (routes || []).filter((r) => r.activity === 'hiking').map((r) => r.name);
+  const themes = features.themes || cityDayThemes(dest.name);
 
-  const hikeList = [...new Set([...dayHikes, ...trails])].slice(0, 6);
-  const sightList = [...new Set(attractions)].slice(0, 6);
+  const hikeList = [...new Set([...dayHikes, ...trails])].slice(0, 8);
+  // Flatten themed items first so we have more unique attractions
+  const themedItems = themes ? themes.flatMap((t) => t.items) : [];
+  const sightList = [...new Set([...themedItems, ...attractions])].slice(0, 16);
 
   return {
     highlights: [...sightList.slice(0, 2), ...hikeList.slice(0, 2)].slice(0, 3),
+    dayThemes: themes,
     itineraryIdeas: {
-      sightseeing: sightList.length
-        ? sightList
-        : [`${dest.name} visitor center`, `${dest.name} main overlook`, 'Sunset viewpoint'],
-      hiking: hikeList.length
-        ? hikeList
-        : [`Signature trail near ${dest.name}`, 'Shorter nature walk'],
-      outdoors: [
-        sightList[0] || `${dest.name} scenery stop`,
-        hikeList[0] || 'Landscape viewing',
-        'Picnic area',
-      ],
-      city: sightList.length
-        ? sightList.slice(0, 3)
-        : ['Gateway town dinner', 'Old town / main street stroll', 'Local market'],
+      sightseeing: sightList,
+      hiking: hikeList.length ? hikeList : [`Day hike near ${dest.name}`],
+      outdoors: sightList.slice(0, 4),
+      city: sightList,
       backpacking: hikeList.slice(0, 2),
     },
     noVerifiedRouteNote: null,

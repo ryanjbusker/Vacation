@@ -1,6 +1,6 @@
 # WanderWeight — Vacation Planner
 
-Demo vacation planner: set a budget, nights, US vs international preference, and weighted activity priorities. The app **discovers real destinations live** (Wikidata + Wikipedia), scores them against your weights, and builds a day-by-day itinerary grounded in **OpenStreetMap / Wikidata / Wikipedia / Wikivoyage** trail and attraction names.
+Demo vacation planner: set a budget, nights, US vs international preference, and weighted activity priorities. The app **discovers real destinations live** (Wikidata + Wikipedia), scores them against your weights, and builds a day-by-day itinerary grounded in **OpenStreetMap / Wikidata / Wikipedia / Wikivoyage** trail and attraction names — with classic named multi-night corridors for major parks when OSM stitching is not geographically credible.
 
 Lives in `planner/` so the existing Busker Colorado Springs trip page at the repo root stays unchanged.
 
@@ -17,7 +17,7 @@ Open the URL Vite prints (default `http://localhost:5173`).
 The Vite dev server mounts:
 
 - `POST /api/discover` — live destination discovery (Wikidata + Wikipedia photos)
-- `POST /api/itinerary` — trail-grounded itinerary (OSM/Wikipedia/Wikivoyage); optional AI polish if a key is set
+- `POST /api/itinerary` — trail-grounded itinerary; optional AI final composition if a key is set
 
 Production build:
 
@@ -31,19 +31,34 @@ npm run preview
 1. **Wikidata SPARQL** — national parks and UNESCO World Heritage sites matching your region filter  
 2. **Wikipedia** — page summaries + real photos (Commons); Commons search fallback when a page has no image  
 3. **City seeds** — additional real city Wikipedia titles enriched live  
-4. **On itinerary build** — OSM Overpass (named hiking routes, trailheads, camps), Wikidata trails, Wikipedia trail pages, and Wikivoyage “Get in” / “See” listings  
-5. **Curated seed set** — original destinations remain as merge/fallback with detailed routes  
+4. **On itinerary build** — classic named corridors (e.g. Yosemite Happy Isles → Little Yosemite Valley → Sunrise → Tuolumne), OSM Overpass within a tight radius of the park center, Wikidata/Wikipedia trails, Wikivoyage attractions  
+5. **Curated seed set** — original destinations remain as merge/fallback  
 
-Live multi-night plans use **real trail and camp names** when open data supports them. If no verified multi-night route is found, the UI says so plainly and falls back to named day hikes or attractions — never “Camp 1 / Camp 2” placeholders.
+Multi-night plans use **real trail and camp names** on a geographically coherent chain. If no credible chain exists, the UI says so and falls back to named day hikes — never “Camp 1 / Camp 2”. City days use themed neighborhoods and each attraction appears once.
 
-### Optional AI key
+Transport blurbs are cleaned to **1–2 lines**: nearest airport (IATA), drive/shuttle, and entrance.
 
-No key is required. If you set one of these before `npm run dev`, day wording can be refined server-side using **only** retrieved trail/attraction names:
+### Optional AI key (final itinerary composition)
 
-- `GROQ_API_KEY` (optional; free-tier friendly) — preferred if set  
-- `OPENAI_API_KEY` (optional)
+No key is required. When a key is set, the server uses it for **final day-by-day composition** from the retrieved, cleaned facts (routes, segments, attractions, transport) — not free invention.
 
-On Netlify, add the same env vars in site settings. Functions: `netlify/functions/discover.mjs` and `itinerary.mjs`, proxied at `/api/discover` and `/api/itinerary` via `netlify.toml` (root site publish path unchanged).
+**Locally** — export before `npm run dev`:
+
+```bash
+export GROQ_API_KEY=your_key_here   # preferred (free-tier friendly)
+# or
+export OPENAI_API_KEY=your_key_here
+```
+
+Optional model overrides: `GROQ_MODEL` (default `llama-3.1-8b-instant`) or `OPENAI_MODEL` (default `gpt-4o-mini`).
+
+**Netlify** — Site configuration → Environment variables → Add:
+
+| Variable | Where |
+| --- | --- |
+| `GROQ_API_KEY` or `OPENAI_API_KEY` | [Netlify Dashboard](https://app.netlify.com) → your site → **Site configuration** → **Environment variables** → **Add a variable** (scope: Builds and Functions, or Functions only) |
+
+Redeploy after adding the key so `netlify/functions/itinerary.mjs` (proxied at `/api/itinerary`) can read it. `netlify.toml` does not store secrets.
 
 ## Flow
 

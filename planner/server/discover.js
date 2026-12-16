@@ -96,6 +96,7 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
     ...dest,
     routes: grounded.routes,
     itineraryIdeas: ideas.itineraryIdeas,
+    dayThemes: ideas.dayThemes || null,
     highlights: ideas.highlights.length ? ideas.highlights : dest.highlights,
     transportBlurb: grounded.transportIn,
     trailhead: grounded.trailhead,
@@ -105,6 +106,7 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
       attractionCount: features.attractions.length,
       trailNames: features.trails.slice(0, 8).map((t) => t.name),
       attractionNames: features.attractions.slice(0, 8),
+      dayThemes: ideas.dayThemes || null,
     },
     noVerifiedBackpacking,
     noVerifiedRouteNote: note,
@@ -114,8 +116,8 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
 }
 
 /**
- * Optional AI itinerary — grounded in retrieved trails/attractions only.
- * Env: GROQ_API_KEY (preferred) or OPENAI_API_KEY.
+ * When GROQ_API_KEY or OPENAI_API_KEY is set, AI does final itinerary composition
+ * from the retrieved, cleaned facts (routes, segments, attractions, transport).
  */
 export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, features = null) {
   const key = process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY;
@@ -129,42 +131,63 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
     ? process.env.GROQ_MODEL || 'llama-3.1-8b-instant'
     : process.env.OPENAI_MODEL || 'gpt-4o-mini';
 
-  const allowedTrails = [
-    ...(dest.routes || []).map((r) => r.name),
-    ...(features?.trails || []).map((t) => t.name),
-    ...(dest.featuresSummary?.trailNames || []),
-  ];
-  const allowedAttractions = [
-    ...(dest.itineraryIdeas?.sightseeing || []),
-    ...(features?.attractions || features?.attractions || []),
-    ...(dest.featuresSummary?.attractionNames || []),
-  ];
+  const bpRoute = (dest.routes || []).find((r) => r.activity === 'backpacking');
+  const facts = {
+    destination: dest.name,
+    region: dest.region,
+    nights: prefs.nights,
+    dayCount: baseItinerary.length,
+    transport: dest.transportBlurb || features?.transport || null,
+    backpackingRoute: bpRoute
+      ? {
+          name: bpRoute.name,
+          segments: bpRoute.segments,
+          distanceMi: bpRoute.distanceMi,
+          elevationFt: bpRoute.elevationFt,
+        }
+      : null,
+    dayHikes: (dest.routes || [])
+      .filter((r) => r.activity === 'hiking')
+      .map((r) => ({ name: r.name, distanceMi: r.distanceMi, elevationFt: r.elevationFt })),
+    attractions: [...new Set(dest.itineraryIdeas?.sightseeing || features?.attractions || [])].slice(0, 20),
+    dayThemes: dest.dayThemes || features?.themes || null,
+    draft: baseItinerary.map((d) => ({
+      day: d.day,
+      title: d.title,
+      focus: d.focus,
+      items: d.items,
+      segment: d.segment
+        ? {
+            start: d.segment.start,
+            end: d.segment.end,
+            distanceMi: d.segment.distanceMi,
+            elevationFt: d.segment.elevationFt,
+            sleep: d.segment.sleep,
+          }
+        : null,
+    })),
+  };
 
   const prompt = {
     model,
-    temperature: 0.3,
+    temperature: 0.35,
     response_format: { type: 'json_object' },
     messages: [
       {
         role: 'system',
-        content:
-          'You build day-by-day vacation itineraries. ONLY use trail names and attractions from the provided allowed lists. Do not invent Camp 1/Camp 2 or fictional landmarks. You may resequence and write practical tips. Keep any segment/route structure fields from the draft when present. Return JSON { "days": [ { "day":1, "title":"", "items":[""], "tips":[""] } ] }.',
+        content: `You compose the final day-by-day vacation itinerary from retrieved facts only.
+Rules:
+- Use ONLY place names, trails, camps, and attractions present in the facts.
+- Do not invent Camp 1/Camp 2 or landmarks outside the lists.
+- Each attraction may appear on at most one day.
+- For city trips, give each day a distinct theme/neighborhood title.
+- For backpacking days that include a segment, keep start/end/sleep/distance/elevation from that segment; you may improve titles and tips.
+- Transport tips: at most 1 short line using the provided transport blurb (airport IATA + drive/shuttle).
+- Return JSON: { "days": [ { "day":1, "title":"", "focus":"", "items":[""], "tips":[""] } ] } with exactly the same number of days as the draft.`,
       },
       {
         role: 'user',
-        content: JSON.stringify({
-          destination: {
-            name: dest.name,
-            region: dest.region,
-            wikiUrl: dest.wikiUrl,
-            extract: (dest.extract || dest.short || '').slice(0, 600),
-          },
-          prefs,
-          allowedTrails: [...new Set(allowedTrails)].slice(0, 20),
-          allowedAttractions: [...new Set(allowedAttractions)].slice(0, 20),
-          transport: dest.transportBlurb || features?.transport || null,
-          draft: baseItinerary,
-        }),
+        content: JSON.stringify(facts),
       },
     ],
   };
@@ -183,7 +206,7 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
     const data = await res.json();
     const text = data.choices?.[0]?.message?.content || '';
     const parsed = JSON.parse(text);
-    if (!Array.isArray(parsed.days)) return null;
+    if (!Array.isArray(parsed.days) || parsed.days.length !== baseItinerary.length) return null;
     return parsed.days.map((d, i) => ({
       ...baseItinerary[i],
       title: d.title || baseItinerary[i]?.title,
@@ -193,7 +216,7 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       segment: baseItinerary[i]?.segment || null,
       route: baseItinerary[i]?.route || null,
       routeMeta: baseItinerary[i]?.routeMeta || null,
-      focus: baseItinerary[i]?.focus || d.focus || 'sightseeing',
+      focus: d.focus || baseItinerary[i]?.focus || 'sightseeing',
     }));
   } catch (err) {
     console.warn('AI enrich skipped', err.message);
