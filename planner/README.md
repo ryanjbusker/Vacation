@@ -51,6 +51,12 @@ Transport blurbs are cleaned to **1–2 lines**: nearest airport (IATA), drive/s
 
 No key is required. When a key is set, the server uses it for **final day-by-day composition** from the retrieved, cleaned facts (routes, segments, attractions, transport) — not free invention.
 
+`/api/itinerary` returns:
+- `aiAvailable` — key present
+- `aiUsed` — Groq/OpenAI composed the days
+- `aiError` — safe failure reason when `aiUsed` is false (never includes the key)
+- `aiModel` — model id used
+
 **Locally** — export before `npm run dev`:
 
 ```bash
@@ -59,15 +65,17 @@ export GROQ_API_KEY=your_key_here   # preferred (free-tier friendly)
 export OPENAI_API_KEY=your_key_here
 ```
 
-Optional model overrides: `GROQ_MODEL` (default `llama-3.1-8b-instant`) or `OPENAI_MODEL` (default `gpt-4o-mini`).
+Optional overrides: `GROQ_MODEL` (default `llama-3.3-70b-versatile`), `OPENAI_MODEL` (default `gpt-4o-mini`), `AI_TIMEOUT_MS` (default `12000`).
 
 **Netlify** — Site configuration → Environment variables → Add:
 
 | Variable | Where |
 | --- | --- |
-| `GROQ_API_KEY` or `OPENAI_API_KEY` | [Netlify Dashboard](https://app.netlify.com) → your site → **Site configuration** → **Environment variables** → **Add a variable** (scope: Builds and Functions, or Functions only) |
+| `GROQ_API_KEY` or `OPENAI_API_KEY` | [Netlify Dashboard](https://app.netlify.com) → your site → **Site configuration** → **Environment variables** → **Add a variable** (scope: **Functions**, and include **Deploy Previews** if you want AI on PR previews) |
 
 Redeploy after adding the key so `netlify/functions/itinerary.mjs` (proxied at `/api/itinerary`) can read it. `netlify.toml` does not store secrets.
+
+Enrichment keeps Overpass ≤ ~8s and Groq ≤ ~12s, skips OSM when a classic corridor exists, and falls back to the non-AI plan instead of hitting Netlify’s sandbox timeout.
 
 ## Flow
 
