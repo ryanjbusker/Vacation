@@ -759,9 +759,12 @@ async function buildItineraryForItem(item) {
 let suggestTimer = null;
 
 async function fetchSuggestions(query) {
-  const q = String(query || '').trim();
-  state.placeSearch.query = query;
+  const requested = String(query || '');
+  const q = requested.trim();
+  // Never overwrite state.placeSearch.query here — the input handler owns it.
+  // A stale debounce must not clobber characters typed after the timer started.
   if (q.length < 2) {
+    if (state.placeSearch.query.trim() !== q) return;
     state.placeSearch.suggestions = [];
     state.placeSearch.open = false;
     state.placeSearch.loading = false;
@@ -774,15 +777,19 @@ async function fetchSuggestions(query) {
   render();
   try {
     const data = await lookupPlace({ query: q, suggestOnly: true });
-    if (state.placeSearch.query.trim() !== q) return; // stale
+    // Drop if the user kept typing (or cleared) while we were in flight
+    if (state.placeSearch.query.trim() !== q) return;
     state.placeSearch.suggestions = data.suggestions || [];
     state.placeSearch.open = true;
   } catch (err) {
+    if (state.placeSearch.query.trim() !== q) return;
     state.placeSearch.error = err.message || 'Search failed';
     state.placeSearch.suggestions = [];
   } finally {
-    state.placeSearch.loading = false;
-    render();
+    if (state.placeSearch.query.trim() === q) {
+      state.placeSearch.loading = false;
+      render();
+    }
   }
 }
 
@@ -996,7 +1003,10 @@ function bindEvents() {
       const value = e.target.value;
       state.placeSearch.query = value;
       clearTimeout(suggestTimer);
-      suggestTimer = setTimeout(() => fetchSuggestions(value), 280);
+      // Capture latest value at fire time, not at schedule time
+      suggestTimer = setTimeout(() => {
+        fetchSuggestions(state.placeSearch.query);
+      }, 280);
     });
     searchInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
