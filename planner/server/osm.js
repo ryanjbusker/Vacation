@@ -42,11 +42,10 @@ function padForPlace(nameHint = '') {
   return 0.14;
 }
 
-async function postOverpass(query, timeoutMs = 55000) {
+async function postOverpass(query, timeoutMs = 8000) {
   let lastErr;
-  // Prefer the reliable mirror; retry it once before falling back.
-  const mirrors = [...OVERPASS_MIRRORS, OVERPASS_MIRRORS[0]];
-  for (const mirror of mirrors) {
+  // One pass over mirrors with a hard per-call timeout (Netlify budget is tight).
+  for (const mirror of OVERPASS_MIRRORS) {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
@@ -76,7 +75,7 @@ async function postOverpass(query, timeoutMs = 55000) {
         continue;
       }
     } catch (err) {
-      lastErr = err;
+      lastErr = err.name === 'AbortError' ? new Error(`Overpass timeout ${timeoutMs}ms @ ${mirror}`) : err;
     } finally {
       clearTimeout(t);
     }
@@ -112,7 +111,7 @@ function parseAscentM(raw) {
 /**
  * Query OSM around a lat/lon for hiking routes, path ways, trailheads, camps.
  */
-export async function fetchOsmTrailFeatures({ lat, lon, nameHint = '' }) {
+export async function fetchOsmTrailFeatures({ lat, lon, nameHint = '', timeoutMs = 8000 } = {}) {
   if (lat == null || lon == null) return { routes: [], trailheads: [], camps: [] };
   const cacheKey = `${Number(lat).toFixed(2)},${Number(lon).toFixed(2)}:${nameHint}`;
   const cached = osmCache.get(cacheKey);
@@ -123,18 +122,20 @@ export async function fetchOsmTrailFeatures({ lat, lon, nameHint = '' }) {
   const maxMi = nameHint.toLowerCase().includes('yosemite') ? 14 : 12;
   const b = bboxAround(origin.lat, origin.lon, padForPlace(nameHint));
   const box = `${b.south},${b.west},${b.north},${b.east}`;
+  // Keep Overpass query timeout aligned with our fetch abort (~8s).
+  const overpassTimeoutSec = Math.max(5, Math.floor(timeoutMs / 1000) - 1);
 
   const routeQuery = `
-[out:json][timeout:45];
+[out:json][timeout:${overpassTimeoutSec}];
 (
   relation["route"="hiking"]["name"](${box});
   relation["route"="foot"]["name"](${box});
   way["highway"~"path|footway"]["name"]["sac_scale"](${box});
 );
-out tags center 60;
+out tags center 40;
 `;
   const accessQuery = `
-[out:json][timeout:45];
+[out:json][timeout:${overpassTimeoutSec}];
 (
   node["highway"="trailhead"]["name"](${box});
   node["information"="trailhead"]["name"](${box});
@@ -142,13 +143,13 @@ out tags center 60;
   node["tourism"="alpine_hut"]["name"](${box});
   node["tourism"="wilderness_hut"]["name"](${box});
 );
-out tags center 60;
+out tags center 40;
 `;
 
   try {
     const [routeData, accessData] = await Promise.all([
-      postOverpass(routeQuery),
-      postOverpass(accessQuery),
+      postOverpass(routeQuery, timeoutMs),
+      postOverpass(accessQuery, timeoutMs),
     ]);
     const elements = [...(routeData.elements || []), ...(accessData.elements || [])];
     const routes = [];

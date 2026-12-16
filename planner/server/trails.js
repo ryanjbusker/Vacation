@@ -266,20 +266,57 @@ function extractListingNames(wikitext) {
   return names;
 }
 
+function settledValue(result, fallback) {
+  return result.status === 'fulfilled' ? result.value : fallback;
+}
+
 /**
  * Aggregate real features for a destination.
+ * Classic-corridor parks skip slow OSM/Wikidata and stay under the Netlify budget.
  */
-export async function gatherPlaceFeatures(dest) {
+export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
   const lat = dest.lat ?? null;
   const lon = dest.lon ?? null;
   const name = dest.name;
+  const hasClassic = Boolean(findClassicCorridor(name));
 
-  const [osm, wdTrails, wikiMentions, voyage] = await Promise.all([
-    fetchOsmTrailFeatures({ lat, lon, nameHint: name }),
+  // Classic corridors already ship named camps/trails/transport — skip network I/O.
+  if (hasClassic) {
+    return {
+      trails: [],
+      trailheads: [],
+      camps: [],
+      attractions: [],
+      transport: classicTransportBlurb(name),
+      osmError: null,
+      voyageTitle: null,
+      themes: cityDayThemes(name),
+      classic: true,
+    };
+  }
+
+  const tasks = [
+    fetchOsmTrailFeatures({ lat, lon, nameHint: name, timeoutMs }),
     fetchWikidataTrails(name),
     fetchWikipediaTrailMentions(name),
     fetchWikivoyage(name),
-  ]);
+  ];
+
+  const settled = await Promise.allSettled(
+    tasks.map((p) =>
+      Promise.race([
+        p,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error(`feature gather timeout ${timeoutMs}ms`)), timeoutMs + 500),
+        ),
+      ]),
+    ),
+  );
+
+  const osm = settledValue(settled[0], { routes: [], trailheads: [], camps: [], error: 'osm-timeout' });
+  const wdTrails = settledValue(settled[1], []);
+  const wikiMentions = settledValue(settled[2], []);
+  const voyage = settledValue(settled[3], { transport: null, see: [], title: null });
 
   const trailMap = new Map();
   const addTrail = (t) => {
