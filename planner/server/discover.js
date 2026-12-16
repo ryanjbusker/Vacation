@@ -174,8 +174,9 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
 function itinerarySystemPrompt(dayCount) {
   return `You compose the final day-by-day vacation itinerary from retrieved facts only.
 Rules:
-- Use ONLY place names, trails, camps, and attractions present in the facts.
+- Use ONLY place names, trails, camps, and attractions present in the facts for THIS destination.
 - Do not invent Camp 1/Camp 2 or landmarks outside the lists.
+- Never borrow trails from another park (e.g. do not use Yosemite's Mist Trail / Glacier Point when the destination is Glacier National Park).
 - Each attraction may appear on at most one day.
 - For city trips, give each day a distinct theme/neighborhood title.
 - For backpacking days that include a segment, keep start/end/sleep/distance/elevation from that segment; you may improve titles and tips.

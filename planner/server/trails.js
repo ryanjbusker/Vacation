@@ -10,6 +10,9 @@ import {
   classicRouteForNights,
   classicTransportBlurb,
   cityDayThemes,
+  nameBelongsToOtherPark,
+  normalizePlaceKey,
+  milesBetween,
 } from './classicRoutes.js';
 
 const WIKI_API = 'https://en.wikipedia.org/w/api.php';
@@ -40,24 +43,30 @@ async function getJson(url, timeoutMs = 15000) {
 }
 
 /**
- * Wikidata: hiking trails whose English label mentions the place, or are
- * notable trails commonly associated via Wikipedia search.
+ * Wikidata: hiking trails located in / part of the place, or whose label
+ * contains the full place phrase (not a single ambiguous token like "Glacier").
  */
 export async function fetchWikidataTrails(placeName) {
-  const token = (placeName || '').split(/[,(]/)[0].trim();
-  if (!token || token.length < 3) return [];
-  const safe = token.replace(/"/g, '');
-  // Trails whose label mentions the place, OR trails located in / part of the place entity.
+  const full = (placeName || '').split(/[,(]/)[0].trim();
+  if (!full || full.length < 3) return [];
+  const safe = full.replace(/"/g, '');
+  // Prefer the distinctive multi-word park name; never search on a lone common noun.
+  const phrase =
+    /\bnational park\b/i.test(safe) || /\bpark\b/i.test(safe) || safe.split(/\s+/).length >= 2
+      ? safe
+      : null;
+  if (!phrase) return [];
+
   const query = `
 SELECT DISTINCT ?item ?itemLabel ?len ?wiki WHERE {
   {
+    ?place rdfs:label "${safe}"@en .
+    ?item wdt:P31/wdt:P279* wd:Q628179 .
+    { ?item wdt:P276 ?place } UNION { ?item wdt:P131* ?place } UNION { ?item wdt:P361 ?place }
+  } UNION {
     ?item wdt:P31/wdt:P279* wd:Q628179 .
     ?item rdfs:label ?label . FILTER(LANG(?label) = "en")
     FILTER(CONTAINS(LCASE(?label), LCASE("${safe}")))
-  } UNION {
-    ?place rdfs:label "${safe}"@en .
-    ?item wdt:P31/wdt:P279* wd:Q628179 .
-    { ?item wdt:P276 ?place } UNION { ?item wdt:P131 ?place } UNION { ?item wdt:P361 ?place }
   }
   OPTIONAL { ?item wdt:P2043 ?len . }
   OPTIONAL {
@@ -84,21 +93,49 @@ LIMIT 20
             : null,
         };
       })
-      .filter((t) => t.name);
+      .filter((t) => t.name)
+      .filter((t) => !nameBelongsToOtherPark(t.name, placeName));
   } catch (err) {
     console.warn('wikidata trails failed', err.message);
     return [];
   }
 }
 
+/** Significant tokens from a place name for relevance checks (drop stopwords). */
+function placeRelevanceTokens(placeName) {
+  const stop = new Set([
+    'national',
+    'park',
+    'the',
+    'and',
+    'of',
+    'mountains',
+    'mountain',
+    'state',
+    'provincial',
+    'area',
+    'preserve',
+    'u',
+    's',
+    'us',
+  ]);
+  return normalizePlaceKey(placeName)
+    .split(/\s+/)
+    .filter((t) => t.length > 2 && !stop.has(t));
+}
+
 /**
  * Wikipedia search for trails / attractions near a place.
+ * Queries are scoped to the place name only — no cross-park keywords (JMT, High Sierra).
  */
 export async function fetchWikipediaTrailMentions(placeName) {
+  const place = (placeName || '').trim();
+  if (place.length < 3) return [];
   const queries = [
-    `${placeName} trail OR hike OR hiking`,
-    `${placeName} (backpacking OR "john muir" OR "high sierra" OR trek OR circuit)`,
+    `"${place}" (trail OR hike OR hiking)`,
+    `"${place}" (backpacking OR trek OR overlook OR lake)`,
   ];
+  const tokens = placeRelevanceTokens(place);
   const seen = new Set();
   const out = [];
   for (const qRaw of queries) {
@@ -109,16 +146,20 @@ export async function fetchWikipediaTrailMentions(placeName) {
       for (const s of data.query?.search || []) {
         if (seen.has(s.title)) continue;
         seen.add(s.title);
-        if (/disambiguation|list of/i.test(s.title)) continue;
+        if (/disambiguation|list of|^hiking$/i.test(s.title)) continue;
+        if (nameBelongsToOtherPark(s.title, place)) continue;
+        const blob = `${s.title} ${(s.snippet || '').replace(/<[^>]+>/g, '')}`.toLowerCase();
+        // Require at least one distinctive place token in title or snippet
+        if (tokens.length && !tokens.some((t) => blob.includes(t))) continue;
         out.push({
           source: 'wikipedia',
           name: s.title,
-          kind: /trail|hike|path|walk|muir|trek|circuit|route/i.test(s.title)
+          kind: /trail|hike|path|walk|trek|circuit|route|overlook|lake/i.test(s.title)
             ? 'trail'
             : 'attraction',
           snippet: (s.snippet || '').replace(/<[^>]+>/g, ''),
           wikiTitle: s.title,
-          distanceMi: /john muir trail/i.test(s.title) ? 211 : null,
+          distanceMi: null,
           elevationFt: null,
         });
       }
@@ -202,6 +243,7 @@ const IATA_HINTS = [
   { re: /yosemite|fresno|fat\b/i, code: 'FAT', label: 'Fresno Yosemite (FAT) or Mammoth (MMH)' },
   { re: /smoky|knoxville|tys\b/i, code: 'TYS', label: 'Knoxville (TYS) or Asheville (AVL)' },
   { re: /zion|st\.?\s*george|sgu\b/i, code: 'SGU', label: 'St. George (SGU) or Las Vegas (LAS)' },
+  { re: /glacier national|kalispell|flathead|fca\b/i, code: 'FCA', label: 'Glacier Park International / Kalispell (FCA)' },
   { re: /prague|prg\b/i, code: 'PRG', label: 'Prague (PRG)' },
   { re: /barcelona|bcn\b/i, code: 'BCN', label: 'Barcelona (BCN)' },
   { re: /banff|calgary|yyc\b/i, code: 'YYC', label: 'Calgary (YYC)' },
@@ -274,11 +316,19 @@ function settledValue(result, fallback) {
  * Aggregate real features for a destination.
  * Classic-corridor parks skip slow OSM/Wikidata and stay under the Netlify budget.
  */
+/** Keep OSM features within maxMi of the destination center. */
+function nearDestination(feature, dest, maxMi = 25) {
+  if (dest?.lat == null || dest?.lon == null) return true;
+  if (feature?.lat == null || feature?.lon == null) return true;
+  const mi = milesBetween(dest, feature);
+  return mi == null || mi <= maxMi;
+}
+
 export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
   const lat = dest.lat ?? null;
   const lon = dest.lon ?? null;
   const name = dest.name;
-  const hasClassic = Boolean(findClassicCorridor(name));
+  const hasClassic = Boolean(findClassicCorridor(name, dest));
 
   // Classic corridors already ship named camps/trails/transport — skip network I/O.
   if (hasClassic) {
@@ -287,7 +337,7 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
       trailheads: [],
       camps: [],
       attractions: [],
-      transport: classicTransportBlurb(name),
+      transport: classicTransportBlurb(name, dest),
       osmError: null,
       voyageTitle: null,
       themes: cityDayThemes(name),
@@ -321,6 +371,8 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
   const trailMap = new Map();
   const addTrail = (t) => {
     if (!t?.name) return;
+    if (nameBelongsToOtherPark(t.name, name, dest)) return;
+    if (!nearDestination(t, dest, 30)) return;
     const key = t.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
     if (!key) return;
     const prev = trailMap.get(key);
@@ -336,7 +388,11 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
     }
   };
 
-  [...(osm.routes || []), ...wdTrails, ...wikiMentions.filter((x) => x.kind === 'trail')].forEach(addTrail);
+  [
+    ...(osm.routes || []).filter((t) => nearDestination(t, dest, 25)),
+    ...wdTrails,
+    ...wikiMentions.filter((x) => x.kind === 'trail'),
+  ].forEach(addTrail);
 
   // Filter out the park itself as a "trail"
   const placeKey = name.toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -348,7 +404,7 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
   // Prefer items that look like trails
   trails.sort((a, b) => {
     const score = (t) =>
-      (/trail|path|loop|creek|falls|dome|rim|muir|high route|trek/i.test(t.name) ? 5 : 0) +
+      (/trail|path|loop|creek|falls|dome|rim|trek|lake|overlook/i.test(t.name) ? 5 : 0) +
       (t.distanceMi ? 3 : 0) +
       (t.source?.includes('osm') ? 2 : 0) +
       (t.source?.includes('wikidata') ? 2 : 0);
@@ -366,15 +422,15 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
   ]
     .map((n) => stripWikiMarkup(n))
     .filter((n) => n && n.length > 2 && n.length < 80 && !noiseAttraction(n))
+    .filter((n) => !nameBelongsToOtherPark(n, name, dest))
     .filter((n, i, arr) => arr.findIndex((x) => x.toLowerCase() === n.toLowerCase()) === i);
 
-  // Prefer classic corridor transport when available (always clean)
-  const transport = classicTransportBlurb(name) || voyage.transport;
+  const transport = classicTransportBlurb(name, dest) || voyage.transport;
 
   return {
     trails: trails.slice(0, 12),
-    trailheads: osm.trailheads || [],
-    camps: osm.camps || [],
+    trailheads: (osm.trailheads || []).filter((t) => nearDestination(t, dest, 25)),
+    camps: (osm.camps || []).filter((c) => nearDestination(c, dest, 25)),
     attractions: attractions.slice(0, 16),
     transport,
     osmError: osm.error || null,
@@ -383,10 +439,21 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
   };
 }
 
-function pickTrailhead(features, placeName) {
-  const preferred = (features.trailheads || []).find((t) =>
-    /happy isles|mist trail|fontana|grotto|visitor|newfound gap/i.test(t.name),
-  );
+function pickTrailhead(features, placeName, dest = null) {
+  const corridor = findClassicCorridor(placeName, dest);
+  // Only prefer corridor-specific trailhead names when this destination owns that corridor
+  let preferred = null;
+  if (corridor?.id?.includes('yosemite')) {
+    preferred = (features.trailheads || []).find((t) => /happy isles|mist trail/i.test(t.name));
+  } else if (corridor?.id?.includes('smokies')) {
+    preferred = (features.trailheads || []).find((t) => /fontana|newfound gap/i.test(t.name));
+  } else if (corridor?.id?.includes('zion')) {
+    preferred = (features.trailheads || []).find((t) => /grotto|lava point/i.test(t.name));
+  } else if (corridor?.id?.includes('glacier')) {
+    preferred = (features.trailheads || []).find((t) => /logan pass|many glacier|apgar/i.test(t.name));
+  } else {
+    preferred = (features.trailheads || []).find((t) => /visitor|trailhead/i.test(t.name));
+  }
   if (preferred) return preferred.name;
   if (features.trailheads?.length) return features.trailheads[0].name;
   return `${placeName} trailhead / park entrance`;
@@ -401,23 +468,43 @@ function estimateElevation(distanceMi) {
  * Chain OSM camps only when each hop is within maxHopMi of the previous stop
  * AND within maxFromCenter of the park origin. Prefer backpacker-named sites.
  */
-function chainOsmCamps(features, trailheadName, trailNights, maxHopMi = 14) {
+function chainOsmCamps(features, trailheadName, trailNights, dest = null, maxHopMi = 14) {
   const origin = features.trailheads?.[0]
     ? { lat: features.trailheads[0].lat, lon: features.trailheads[0].lon }
-    : null;
+    : dest?.lat != null
+      ? { lat: dest.lat, lon: dest.lon }
+      : null;
+  const corridor = findClassicCorridor(dest?.name, dest);
+  // Generic backpacking camp names — avoid Yosemite-only tokens unless this is Yosemite
+  const campRe = corridor?.id?.includes('yosemite')
+    ? /backpack|shelter|high sierra|little yosemite|sunrise|cathedral|merced lake|wilderness|ridge/i
+    : corridor?.id?.includes('smokies')
+      ? /backpack|shelter|bald|leconte|wilderness|ridge/i
+      : corridor?.id?.includes('glacier')
+        ? /backpack|shelter|chalet|granite park|swiftcurrent|wilderness|camp/i
+        : /backpack|shelter|wilderness|ridge|camp|chalet|hut/i;
+
   const camps = [...(features.camps || [])]
     .filter((c) => c.lat != null && c.lon != null)
-    .filter((c) =>
-      /backpack|shelter|high sierra|little yosemite|sunrise|cathedral|merced lake|wilderness|ridge|bald|leconte/i.test(
-        c.name,
-      ),
-    )
+    .filter((c) => nearDestination(c, dest, 30))
+    .filter((c) => !nameBelongsToOtherPark(c.name, dest?.name, dest))
+    .filter((c) => campRe.test(c.name))
     .sort((a, b) => (a.distanceFromCenterMi || 99) - (b.distanceFromCenterMi || 99));
 
   if (!camps.length) return null;
 
+  const headPrefer = corridor?.id?.includes('yosemite')
+    ? /happy isles/
+    : corridor?.id?.includes('smokies')
+      ? /fontana|newfound/
+      : corridor?.id?.includes('zion')
+        ? /grotto|lava/
+        : corridor?.id?.includes('glacier')
+          ? /logan|many glacier|apgar/
+          : /trailhead|visitor/;
+
   const head =
-    (features.trailheads || []).find((t) => /happy isles|fontana|grotto|newfound/i.test(t.name)) ||
+    (features.trailheads || []).find((t) => headPrefer.test(t.name)) ||
     features.trailheads?.[0] ||
     { name: trailheadName, lat: origin?.lat, lon: origin?.lon };
 
@@ -475,17 +562,19 @@ function segmentsFromChain(chain, viaName, placeName, transportIn) {
  * when a proximity-valid camp chain exists. Otherwise day hikes only.
  */
 export function buildGroundedRoutes(dest, features, nights) {
-  const trails = features.trails || [];
-  const trailhead = pickTrailhead(features, dest.name);
+  const trails = (features.trails || []).filter(
+    (t) => !nameBelongsToOtherPark(t.name, dest.name, dest) && nearDestination(t, dest, 30),
+  );
+  const trailhead = pickTrailhead(features, dest.name, dest);
   const transportIn =
     features.transport ||
     `Travel to the gateway for ${dest.name}, then shuttle or vehicle to ${trailhead}.`;
   const routes = [];
 
-  const corridor = findClassicCorridor(dest.name);
+  const corridor = findClassicCorridor(dest.name, dest);
   const trailNights = Math.min(Math.max(2, nights - 1), 5);
 
-  // Classic corridor first — geographically vetted
+  // Classic corridor first — matched by id/alias + location, never substring bleed
   const classic = classicRouteForNights(corridor, trailNights, dest.name);
   if (classic) {
     routes.push(classic);
@@ -509,18 +598,18 @@ export function buildGroundedRoutes(dest, features, nights) {
       });
     }
   } else {
-    // Try a proximity-valid OSM camp chain
+    // Try a proximity-valid OSM camp chain (camps already location-filtered)
     const dayHikeNames = trails.filter(
       (t) =>
         (t.distanceMi == null || t.distanceMi <= 16) &&
-        /trail|path|falls|dome|loop|creek|rim|walk/i.test(t.name),
+        /trail|path|falls|dome|loop|creek|rim|walk|lake|overlook/i.test(t.name),
     );
     const via =
-      trails.find((t) => /muir|appalachian|west rim|high route|jmt|pct/i.test(t.name))?.name ||
+      trails.find((t) => /appalachian|west rim|highline|continental divide|pct/i.test(t.name))?.name ||
       dayHikeNames[0]?.name ||
       'named park trail';
 
-    const chain = chainOsmCamps(features, trailhead, trailNights);
+    const chain = chainOsmCamps(features, trailhead, trailNights, dest);
     if (chain && chain.length >= trailNights + 2) {
       const segments = segmentsFromChain(chain, via, dest.name, transportIn);
       const totalMi = segments.reduce((a, s) => a + s.distanceMi, 0);
