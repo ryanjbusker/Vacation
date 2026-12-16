@@ -11,3 +11,9 @@
   to = "/.netlify/functions/discover"
   status = 200
   force = true
+
+[[redirects]]
+  from = "/api/itinerary"
+  to = "/.netlify/functions/itinerary"
+  status = 200
+  force = true

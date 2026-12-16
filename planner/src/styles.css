@@ -975,6 +975,17 @@ button {
   text-align: center;
 }
 
+.route-alert {
+  margin: 0 0 1rem;
+  padding: 0.85rem 1.1rem;
+  border-radius: 12px;
+  background: rgba(180, 110, 40, 0.12);
+  border: 1px solid rgba(180, 110, 40, 0.28);
+  color: var(--ink);
+  font-size: 0.95rem;
+  line-height: 1.45;
+}
+
 .hidden {
   display: none !important;
 }

@@ -375,17 +375,18 @@ function synthesizeSegments(route) {
   for (let i = 0; i < days; i++) {
     const isFirst = i === 0;
     const isLast = i === days - 1;
+    const overnight = `Permitted zone along ${route.name}`;
     segs.push({
       title: isFirst
         ? `Start ${route.name}`
         : isLast
           ? `Finish ${route.name}`
           : `${route.name} — day ${i + 1}`,
-      start: isFirst ? 'Trailhead' : `Camp ${i}`,
-      end: isLast ? 'Exit trailhead' : `Camp ${i + 1}`,
+      start: isFirst ? 'Trailhead' : overnight,
+      end: isLast ? 'Exit trailhead' : overnight,
       distanceMi: Math.round(mi * 10) / 10,
       elevationFt: Math.round(elev),
-      sleep: isLast ? 'Gateway town lodging' : `Camp ${i + 1}`,
+      sleep: isLast ? 'Gateway town lodging' : overnight,
       notes: isFirst
         ? route.transport?.toTrailhead || route.summary
         : isLast

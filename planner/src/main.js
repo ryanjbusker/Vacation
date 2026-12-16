@@ -32,6 +32,7 @@ const state = {
   loadingMessage: '',
   error: null,
   aiUsed: false,
+  routeNote: null,
 };
 
 const FEATURED = ['banff', 'zion', 'barcelona', 'patagonia'];
@@ -78,9 +79,21 @@ function weightTotal() {
   return Object.values(state.prefs.weights).reduce((a, b) => a + Number(b || 0), 0);
 }
 
+function cleanRemoteImageUrl(url) {
+  if (!url || !/^https?:\/\//i.test(url)) return url;
+  try {
+    const u = new URL(url);
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return String(url).split('?')[0];
+  }
+}
+
 function destImage(dest) {
   // Live Wikipedia/Commons URLs are absolute; curated assets are relative.
-  if (/^https?:\/\//i.test(dest.image)) return dest.image;
+  if (/^https?:\/\//i.test(dest.image)) return cleanRemoteImageUrl(dest.image);
   return assetUrl(dest.image);
 }
 
@@ -363,7 +376,13 @@ function renderItinerary() {
       <div class="section-head">
         <div>
           <h2>Day-by-day plan</h2>
-          <p>${prefs.nights} nights → ${dayCount} days${hasOutdoorRoutes(dest) ? ', with route segments and trailhead transport where relevant' : ''}.</p>
+          <p>${prefs.nights} nights → ${dayCount} days${
+            hasBackpackingRoutes(dest)
+              ? ', with named trails and trailhead transport from open data'
+              : hasOutdoorRoutes(dest)
+                ? ', using named day hikes and attractions from open data'
+                : ''
+          }.</p>
         </div>
         <div style="display:flex;gap:0.5rem;flex-wrap:wrap">
           <button class="btn btn-secondary" type="button" data-action="results">Other places</button>
@@ -371,16 +390,23 @@ function renderItinerary() {
         </div>
       </div>
 
+      ${state.routeNote ? `<p class="route-alert" role="status">${state.routeNote}</p>` : ''}
+      ${state.aiUsed ? `<p class="estimate-note">Day wording refined with optional AI using only retrieved trail and attraction names.</p>` : ''}
+
       <div class="day-list">
         ${days.map(renderDay).join('')}
       </div>
-      <p class="estimate-note">All costs are demo estimates for planning — not live quotes. Verify permits, shuttles, and conditions before you go.</p>
+      <p class="estimate-note">All costs are demo estimates for planning — not live quotes. Trail names come from OSM/Wikidata/Wikipedia when available. Verify permits, shuttles, and conditions before you go.</p>
     </section>
   `;
 }
 
 function hasOutdoorRoutes(dest) {
   return (dest.routes || []).length > 0;
+}
+
+function hasBackpackingRoutes(dest) {
+  return (dest.routes || []).some((r) => r.activity === 'backpacking');
 }
 
 function renderDay(day) {
@@ -505,22 +531,44 @@ async function selectDestination(id) {
   if (!item) return;
   state.selected = item;
   state.aiUsed = false;
+  state.routeNote = null;
+  state.loading = true;
+  state.loadingMessage = item.dest.live
+    ? `Pulling real trails and attractions for ${item.dest.name} from OpenStreetMap, Wikipedia, and Wikivoyage…`
+    : `Building your ${item.dest.name} itinerary…`;
+  state.step = 'loading';
+  render();
 
-  // Local grounded itinerary first
-  let itinerary = buildItinerary(item.dest, state.prefs, item);
+  let itinerary = buildItinerary(item.dest, state.prefs);
 
-  // Optional AI polish when the local API key is present (never required)
   try {
-    const ai = await fetchAiItinerary(item.dest, state.prefs);
-    if (ai?.itinerary?.length) {
-      itinerary = ai.itinerary;
-      state.aiUsed = Boolean(ai.aiUsed);
+    const grounded = await fetchAiItinerary(item.dest, state.prefs);
+    if (grounded?.destination) {
+      // Keep match/cost from ranking; swap in trail-grounded destination fields
+      state.selected = {
+        ...item,
+        dest: { ...item.dest, ...grounded.destination },
+      };
+      // Also refresh the card in results pool
+      const idx = state.results.findIndex((r) => r.dest.id === id);
+      if (idx >= 0) {
+        state.results[idx] = { ...state.results[idx], dest: state.selected.dest };
+      }
     }
-  } catch {
-    /* keep local itinerary */
+    if (grounded?.itinerary?.length) {
+      itinerary = grounded.itinerary;
+      state.aiUsed = Boolean(grounded.aiUsed);
+    }
+    state.routeNote = grounded?.noVerifiedRouteNote || grounded?.destination?.noVerifiedRouteNote || null;
+  } catch (err) {
+    console.warn('Grounded itinerary failed, using local draft', err);
+    state.routeNote = item.dest.live
+      ? 'Live trail lookup failed — showing a draft plan. Try again in a moment.'
+      : null;
   }
 
   state.itinerary = itinerary;
+  state.loading = false;
   setStep('itinerary');
 }
 

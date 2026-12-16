@@ -1,6 +1,7 @@
 /**
  * Destination discovery orchestrator.
  * Merges live Wikidata/Wikipedia results with the curated seed set.
+ * Itineraries for live places are grounded via OSM + Wikipedia/Wikivoyage.
  */
 
 import { DESTINATIONS as CURATED } from '../src/data/destinations.js';
@@ -10,9 +11,14 @@ import {
   cityCandidates,
   parkSeedCandidates,
   mapCandidateToDestination,
-  buildDynamicContent,
   USER_AGENT,
 } from './wikidata.js';
+import {
+  gatherPlaceFeatures,
+  buildGroundedRoutes,
+  buildGroundedIdeas,
+} from './trails.js';
+import { buildItinerary } from '../src/lib/scoring.js';
 
 function normalizeWeights(weights = {}) {
   const entries = Object.entries(weights);
@@ -56,10 +62,62 @@ function dedupeByName(destinations) {
 }
 
 /**
- * Optional AI itinerary polish (Groq or OpenAI-compatible).
- * Never required — returns null when no key is configured.
+ * Attach real OSM/Wikipedia trails & attractions to a destination.
  */
-export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary) {
+export async function enrichDestinationWithTrails(dest, nights = 4) {
+  if (!dest?.live) {
+    return {
+      destination: dest,
+      features: null,
+      noVerifiedBackpacking: false,
+    };
+  }
+
+  const features = await gatherPlaceFeatures(dest);
+  const grounded = buildGroundedRoutes(dest, features, nights);
+  const ideas = buildGroundedIdeas(dest, features, grounded.routes);
+
+  const noVerifiedBackpacking = !grounded.hasVerifiedBackpacking;
+  let note = null;
+  if (noVerifiedBackpacking) {
+    if (grounded.hasVerifiedDayHikes) {
+      note = 'No verified multi-night route found; here are real day hikes from open data.';
+    } else if (dest.kind === 'city' || dest.kind === 'heritage') {
+      note = features.attractions?.length
+        ? null
+        : 'Attractions are drawn from Wikivoyage/Wikipedia when available.';
+    } else {
+      note =
+        'No verified multi-night route found in OSM/Wikidata for this place — day plan uses Wikipedia/Wikivoyage attractions when available.';
+    }
+  }
+
+  const enriched = {
+    ...dest,
+    routes: grounded.routes,
+    itineraryIdeas: ideas.itineraryIdeas,
+    highlights: ideas.highlights.length ? ideas.highlights : dest.highlights,
+    transportBlurb: grounded.transportIn,
+    trailhead: grounded.trailhead,
+    featuresSummary: {
+      trailCount: features.trails.length,
+      campCount: features.camps.length,
+      attractionCount: features.attractions.length,
+      trailNames: features.trails.slice(0, 8).map((t) => t.name),
+      attractionNames: features.attractions.slice(0, 8),
+    },
+    noVerifiedBackpacking,
+    noVerifiedRouteNote: note,
+  };
+
+  return { destination: enriched, features, noVerifiedBackpacking };
+}
+
+/**
+ * Optional AI itinerary — grounded in retrieved trails/attractions only.
+ * Env: GROQ_API_KEY (preferred) or OPENAI_API_KEY.
+ */
+export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, features = null) {
   const key = process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY;
   if (!key) return null;
 
@@ -71,15 +129,26 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary) {
     ? process.env.GROQ_MODEL || 'llama-3.1-8b-instant'
     : process.env.OPENAI_MODEL || 'gpt-4o-mini';
 
+  const allowedTrails = [
+    ...(dest.routes || []).map((r) => r.name),
+    ...(features?.trails || []).map((t) => t.name),
+    ...(dest.featuresSummary?.trailNames || []),
+  ];
+  const allowedAttractions = [
+    ...(dest.itineraryIdeas?.sightseeing || []),
+    ...(features?.attractions || features?.attractions || []),
+    ...(dest.featuresSummary?.attractionNames || []),
+  ];
+
   const prompt = {
     model,
-    temperature: 0.4,
+    temperature: 0.3,
     response_format: { type: 'json_object' },
     messages: [
       {
         role: 'system',
         content:
-          'You refine vacation day plans for REAL places only. Do not invent landmarks that do not exist. Prefer adjusting wording and pacing of the provided draft. Return JSON { "days": [ { "day":1, "title":"", "items":[""], "tips":[""] } ] }.',
+          'You build day-by-day vacation itineraries. ONLY use trail names and attractions from the provided allowed lists. Do not invent Camp 1/Camp 2 or fictional landmarks. You may resequence and write practical tips. Keep any segment/route structure fields from the draft when present. Return JSON { "days": [ { "day":1, "title":"", "items":[""], "tips":[""] } ] }.',
       },
       {
         role: 'user',
@@ -88,9 +157,12 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary) {
             name: dest.name,
             region: dest.region,
             wikiUrl: dest.wikiUrl,
-            extract: (dest.extract || dest.short || '').slice(0, 800),
+            extract: (dest.extract || dest.short || '').slice(0, 600),
           },
           prefs,
+          allowedTrails: [...new Set(allowedTrails)].slice(0, 20),
+          allowedAttractions: [...new Set(allowedAttractions)].slice(0, 20),
+          transport: dest.transportBlurb || features?.transport || null,
           draft: baseItinerary,
         }),
       },
@@ -114,9 +186,10 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary) {
     if (!Array.isArray(parsed.days)) return null;
     return parsed.days.map((d, i) => ({
       ...baseItinerary[i],
-      ...d,
+      title: d.title || baseItinerary[i]?.title,
+      items: Array.isArray(d.items) && d.items.length ? d.items : baseItinerary[i]?.items,
+      tips: Array.isArray(d.tips) ? d.tips : baseItinerary[i]?.tips,
       day: i + 1,
-      // Keep structured route/segment data from the grounded draft
       segment: baseItinerary[i]?.segment || null,
       route: baseItinerary[i]?.route || null,
       routeMeta: baseItinerary[i]?.routeMeta || null,
@@ -128,9 +201,42 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary) {
   }
 }
 
+export async function buildGroundedItinerary(destination, prefs = {}) {
+  const nights = Math.max(1, Number(prefs.nights) || 4);
+  let dest = destination;
+  let features = null;
+
+  if (dest.live) {
+    const enriched = await enrichDestinationWithTrails(dest, nights);
+    dest = enriched.destination;
+    features = enriched.features;
+  }
+
+  const base = buildItinerary(dest, prefs);
+  // Annotate when we fell back to day hikes only
+  if (dest.noVerifiedRouteNote) {
+    base.unshift?.(); // no-op guard
+  }
+  const itinerary = [...base];
+  if (dest.noVerifiedRouteNote && itinerary[0]) {
+    itinerary[0] = {
+      ...itinerary[0],
+      tips: [dest.noVerifiedRouteNote, ...(itinerary[0].tips || [])],
+    };
+  }
+
+  const aiDays = await maybeAiEnrichItinerary(dest, prefs, itinerary, features);
+  return {
+    destination: dest,
+    itinerary: aiDays || itinerary,
+    aiUsed: Boolean(aiDays),
+    aiAvailable: Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY),
+    noVerifiedRouteNote: dest.noVerifiedRouteNote || null,
+  };
+}
+
 export async function discoverDestinations(prefs = {}) {
   const region = prefs.region || 'ANY';
-  const nights = Math.max(1, Number(prefs.nights) || 4);
   const weights = normalizeWeights(prefs.weights || {});
   const started = Date.now();
   const errors = [];
@@ -150,7 +256,6 @@ export async function discoverDestinations(prefs = {}) {
       }),
     );
   }
-  // Heritage SPARQL can be slow — only when sightseeing is a clear priority
   if (wants(weights, 'sightseeing', 30) && !wants(weights, 'backpacking', 40)) {
     tasks.push(
       discoverHeritage({ region, limit: 8 }).catch((e) => {
@@ -163,29 +268,24 @@ export async function discoverDestinations(prefs = {}) {
   const settled = await Promise.all(tasks);
   let candidates = settled.flat();
 
-  // Always blend reliable Wikipedia park seeds so results stay recognizable
   if (outdoorsy || wants(weights, 'backpacking', 15) || !candidates.length) {
     candidates = parkSeedCandidates({ region }).concat(candidates);
   }
 
   if (wants(weights, 'city', 15) || wants(weights, 'sightseeing', 25)) {
     const cities = cityCandidates({ region });
-    // Prefer enriching cities first when city weight is high
     candidates = wants(weights, 'city', 30) ? cities.concat(candidates) : candidates.concat(cities);
   }
 
-  // Always include a few parks so outdoors searches stay rich even if SPARQL is slow/empty
   if (!candidates.length) {
     candidates = parkSeedCandidates({ region }).concat(
       await discoverParks({ region: region === 'ANY' ? 'US' : region, limit: 12 }).catch(() => []),
     );
   }
 
-  // Prefer seed titles first (reliable photos), then Wikidata hits
   candidates = candidates.filter((c) => c.wikiTitle || c.name);
   candidates.sort((a, b) => Number(b.source === 'seed') - Number(a.source === 'seed'));
 
-  // Cap enrichment work for latency
   const enrichCap = 24;
   const toEnrich = [];
   const seenTitles = new Set();
@@ -200,16 +300,11 @@ export async function discoverDestinations(prefs = {}) {
   const live = await mapWithLimit(toEnrich, 5, async (c) => {
     const dest = await mapCandidateToDestination(c);
     if (!dest) return null;
-    // Rebuild routes using actual trip nights
-    const content = buildDynamicContent(dest, nights);
-    Object.assign(dest, content);
-    // Region filter hard
     if (region === 'US' && dest.country !== 'US') return null;
     if (region === 'INTL' && dest.country !== 'INTL') return null;
     return dest;
   });
 
-  // Curated seed/fallback (already rich routes)
   const curated = CURATED.filter((d) => {
     if (region === 'US' && d.country !== 'US') return false;
     if (region === 'INTL' && d.country !== 'INTL') return false;
@@ -226,7 +321,7 @@ export async function discoverDestinations(prefs = {}) {
       total: merged.length,
       region,
       elapsedMs: Date.now() - started,
-      sources: ['wikidata', 'wikipedia', 'curated-fallback'],
+      sources: ['wikidata', 'wikipedia', 'openstreetmap', 'wikivoyage', 'curated-fallback'],
       aiAvailable: Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY),
       errors,
       userAgent: USER_AGENT,

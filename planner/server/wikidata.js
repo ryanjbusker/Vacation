@@ -71,7 +71,7 @@ export const PARK_SEEDS = {
   ],
 };
 
-async function fetchJson(url, { timeoutMs = 25000 } = {}) {
+export async function fetchJson(url, { timeoutMs = 25000 } = {}) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -263,16 +263,59 @@ export function parkSeedCandidates({ region = 'ANY' } = {}) {
 /**
  * Fetch Wikipedia summary + thumbnail for a page title.
  */
-export async function enrichWikipedia(title) {
+function cleanImageUrl(url) {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    // Drop tracking query params that sometimes break hotlinking
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return String(url).split('?')[0];
+  }
+}
+
+const CATEGORY_FALLBACK_IMAGES = {
+  park: 'https://upload.wikimedia.org/wikipedia/commons/thumb/1/1b/Yosemite_National_Park%2C_Tunnel_View.jpg/1280px-Yosemite_National_Park%2C_Tunnel_View.jpg',
+  city: 'https://upload.wikimedia.org/wikipedia/commons/thumb/4/47/New_york_times_square-terabass.jpg/1280px-New_york_times_square-terabass.jpg',
+  heritage:
+    'https://upload.wikimedia.org/wikipedia/commons/thumb/e/e3/Kheops-Pyramid.jpg/1280px-Kheops-Pyramid.jpg',
+  default:
+    'https://upload.wikimedia.org/wikipedia/commons/thumb/8/80/World_map_-_low_resolution.svg/640px-World_map_-_low_resolution.svg.png',
+};
+
+async function commonsImageSearch(query) {
+  try {
+    const searchUrl =
+      `https://commons.wikimedia.org/w/api.php?action=query&generator=search` +
+      `&gsrsearch=${encodeURIComponent(query)}&gsrnamespace=6&gsrlimit=8` +
+      `&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1280&format=json`;
+    const data = await fetchJson(searchUrl, { timeoutMs: 12000 });
+    const pages = Object.values(data.query?.pages || {});
+    for (const p of pages) {
+      const ii = (p.imageinfo || [])[0];
+      if (!ii) continue;
+      if (!String(ii.mime || '').startsWith('image/')) continue;
+      if (/svg|djvu|pdf/i.test(ii.mime || '')) continue;
+      const url = cleanImageUrl(ii.thumburl || ii.url);
+      if (url) return url;
+    }
+  } catch (err) {
+    console.warn('commons search failed', err.message);
+  }
+  return null;
+}
+
+export async function enrichWikipedia(title, { kind = 'park' } = {}) {
   if (!title) return null;
   const slug = encodeURIComponent(title.replace(/ /g, '_'));
   try {
     const summary = await fetchJson(`${WIKI_SUMMARY}/${slug}`, { timeoutMs: 12000 });
     if (summary.type === 'disambiguation' || summary.title === 'Not found.') return null;
 
-    // Prefer larger thumb via action API when possible
-    let image = summary.originalimage?.source || summary.thumbnail?.source || null;
-    let imageFallback = summary.thumbnail?.source || null;
+    let image = cleanImageUrl(summary.originalimage?.source || summary.thumbnail?.source || null);
+    let imageFallback = cleanImageUrl(summary.thumbnail?.source || null);
 
     try {
       const apiUrl =
@@ -280,11 +323,21 @@ export async function enrichWikipedia(title) {
         `&prop=pageimages|pageterms&piprop=thumbnail|original&pithumbsize=1200&format=json&origin=*`;
       const api = await fetchJson(apiUrl, { timeoutMs: 12000 });
       const page = Object.values(api.query?.pages || {})[0];
-      if (page?.original?.source) image = page.original.source;
-      else if (page?.thumbnail?.source) image = page.thumbnail.source;
-      if (page?.thumbnail?.source) imageFallback = page.thumbnail.source;
+      if (page?.original?.source) image = cleanImageUrl(page.original.source);
+      else if (page?.thumbnail?.source) image = cleanImageUrl(page.thumbnail.source);
+      if (page?.thumbnail?.source) imageFallback = cleanImageUrl(page.thumbnail.source);
     } catch {
       /* keep summary images */
+    }
+
+    if (!image) {
+      image = await commonsImageSearch(`${summary.title} landscape`);
+    }
+    if (!image) {
+      image = CATEGORY_FALLBACK_IMAGES[kind] || CATEGORY_FALLBACK_IMAGES.default;
+    }
+    if (!imageFallback) {
+      imageFallback = CATEGORY_FALLBACK_IMAGES[kind] || CATEGORY_FALLBACK_IMAGES.default;
     }
 
     const desc = summary.description || '';
@@ -298,11 +351,15 @@ export async function enrichWikipedia(title) {
       extract,
       description: desc,
       image,
-      imageFallback:
-        imageFallback ||
-        'https://upload.wikimedia.org/wikipedia/commons/thumb/8/80/World_map_-_low_resolution.svg/640px-World_map_-_low_resolution.svg.png',
-      lat: summary.coordinates?.[0]?.lat ?? null,
-      lon: summary.coordinates?.[0]?.lon ?? null,
+      imageFallback,
+      lat:
+        summary.coordinates?.lat ??
+        summary.coordinates?.[0]?.lat ??
+        null,
+      lon:
+        summary.coordinates?.lon ??
+        summary.coordinates?.[0]?.lon ??
+        null,
       countryGuess,
       wikiUrl: summary.content_urls?.desktop?.page || null,
     };
@@ -375,122 +432,11 @@ export function estimateCosts(kind, countryCode) {
   };
 }
 
-/**
- * Build lightweight itinerary ideas + optional backpacking route estimate from Wikipedia text.
- */
-export function buildDynamicContent(dest, nights) {
-  const name = dest.name;
-  const kind = dest.kind || 'park';
-  const extract = dest.extract || dest.short || '';
-  const sentences = extract
-    .split(/(?<=\.)\s+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 40)
-    .slice(0, 6);
-
-  const highlights = sentences.slice(0, 3).map((s) => s.replace(/\.$/, '').slice(0, 60));
-  if (!highlights.length) {
-    highlights.push(name, `${name} viewpoints`, `Local trails near ${name}`);
-  }
-
-  const itineraryIdeas = {
-    sightseeing: [
-      `${name} visitor center / main overlook`,
-      highlights[0] || `${name} landmark walk`,
-      'Sunset viewpoint',
-    ],
-    hiking: [
-      `Signature day hike near ${name}`,
-      'Shorter nature trail for recovery',
-      'Ridgeline or canyon overlook walk',
-    ],
-    outdoors: [
-      'Picnic and scenery stop',
-      'Wildlife or landscape viewing',
-      'Stargazing if skies are clear',
-    ],
-    city: [
-      'Gateway town dinner',
-      'Local market or main street stroll',
-      'Museum or cultural stop if available',
-    ],
-    backpacking: [
-      `Multi-night route in ${name}`,
-      'Backcountry camp (permit required where applicable)',
-    ],
-  };
-
-  const routes = [];
-  if (kind === 'park' || (dest.scores?.backpacking || 0) >= 50) {
-    const trailNights = Math.min(Math.max(2, nights - 1), 5);
-    const distanceMi = Math.round(8 + trailNights * 7);
-    const elevationFt = Math.round(1200 + trailNights * 900);
-    const segments = [];
-    for (let i = 0; i < trailNights + 1; i++) {
-      const isFirst = i === 0;
-      const isLast = i === trailNights;
-      segments.push({
-        title: isFirst
-          ? `Enter ${name}`
-          : isLast
-            ? `Exit ${name}`
-            : `${name} backcountry — day ${i + 1}`,
-        start: isFirst ? `${name} trailhead` : `Camp ${i}`,
-        end: isLast ? `${name} trailhead` : `Camp ${i + 1}`,
-        distanceMi: Math.round((distanceMi / (trailNights + 1)) * 10) / 10,
-        elevationFt: Math.round(elevationFt / (trailNights + 1)),
-        sleep: isLast ? 'Gateway lodging' : `Backcountry camp ${i + 1}`,
-        notes: isFirst
-          ? `Estimate: drive or shuttle to a main trailhead for ${name}. Confirm permits and seasonal access.`
-          : isLast
-            ? `Estimate: hike out and return by the same trailhead access used on day 1.`
-            : `Estimate based on typical ${name} terrain — verify trail conditions and mileage.`,
-      });
-    }
-    routes.push({
-      id: `${dest.id}-dynamic-trek`,
-      name: `${name} multi-night trek (estimate)`,
-      activity: 'backpacking',
-      nights: trailNights,
-      distanceMi,
-      elevationFt,
-      difficulty: trailNights >= 4 ? 'Hard' : 'Moderate–Hard',
-      summary: `Estimated backpacking itinerary shaped to ~${trailNights} trail nights in ${name}. Distances are planning estimates grounded in the destination type — verify official maps.`,
-      transport: {
-        toTrailhead: `Travel to a primary trailhead or park entrance for ${name} (shuttle or private vehicle depending on season).`,
-        fromTrailhead: 'Return via the same trailhead access or park shuttle where available.',
-        notes: 'Permits, quotas, and weather windows vary — check the managing agency before you go.',
-      },
-      segments,
-      estimated: true,
-    });
-
-    routes.push({
-      id: `${dest.id}-dynamic-dayhike`,
-      name: `${name} highlight day hike (estimate)`,
-      activity: 'hiking',
-      nights: 0,
-      distanceMi: 6,
-      elevationFt: 1200,
-      difficulty: 'Moderate',
-      summary: `Estimated day hike showcase for ${name}.`,
-      transport: {
-        toTrailhead: `Park entrance or shuttle stop for ${name}.`,
-        fromTrailhead: 'Same trailhead.',
-        notes: 'Start early; carry water.',
-      },
-      estimated: true,
-    });
-  }
-
-  return { highlights, itineraryIdeas, routes };
-}
-
 export async function mapCandidateToDestination(candidate) {
-  const wiki = await enrichWikipedia(candidate.wikiTitle || candidate.name);
-  if (!wiki || !wiki.image) return null;
-
   const kind = candidate.kind || 'park';
+  const wiki = await enrichWikipedia(candidate.wikiTitle || candidate.name, { kind });
+  if (!wiki) return null;
+
   const scores = inferScores(kind, `${wiki.description} ${wiki.extract}`);
   const countryCode =
     candidate.countryCode ||
@@ -507,7 +453,7 @@ export async function mapCandidateToDestination(candidate) {
   if (wiki.description) regionParts.push(wiki.description);
   else if (candidate.country) regionParts.push(candidate.country);
 
-  const dest = {
+  return {
     id,
     name: wiki.name,
     region: regionParts[0] || candidate.country || (countryCode === 'US' ? 'USA' : 'International'),
@@ -527,10 +473,17 @@ export async function mapCandidateToDestination(candidate) {
     source: candidate.source || 'live',
     wikiUrl: wiki.wikiUrl,
     qid: candidate.qid || null,
+    lat: wiki.lat,
+    lon: wiki.lon,
     live: true,
+    routes: [],
+    itineraryIdeas: {
+      sightseeing: [],
+      hiking: [],
+      outdoors: [],
+      city: [],
+      backpacking: [],
+    },
+    highlights: [],
   };
-
-  const content = buildDynamicContent(dest, 4);
-  Object.assign(dest, content);
-  return dest;
 }

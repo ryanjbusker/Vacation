@@ -1,5 +1,4 @@
-import { handleDiscoverRequest, maybeAiEnrichItinerary } from './server/discover.js';
-import { buildItinerary } from './src/lib/scoring.js';
+import { handleDiscoverRequest, buildGroundedItinerary } from './server/discover.js';
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -26,7 +25,7 @@ function send(res, status, data) {
 }
 
 /**
- * Local /api/* endpoints for destination discovery (and optional AI polish).
+ * Local /api/* endpoints for destination discovery and grounded itineraries.
  */
 export function discoverApiPlugin() {
   return {
@@ -52,13 +51,8 @@ export function discoverApiPlugin() {
             const body = await readBody(req);
             const { destination, prefs } = body;
             if (!destination) return send(res, 400, { error: 'Missing destination' });
-            const base = buildItinerary(destination, prefs || {});
-            const aiDays = await maybeAiEnrichItinerary(destination, prefs || {}, base);
-            return send(res, 200, {
-              itinerary: aiDays || base,
-              aiUsed: Boolean(aiDays),
-              aiAvailable: Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY),
-            });
+            const result = await buildGroundedItinerary(destination, prefs || {});
+            return send(res, 200, result);
           }
 
           return next();
