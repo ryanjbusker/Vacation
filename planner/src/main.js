@@ -8,9 +8,10 @@ import {
   tripDayCount,
 } from './lib/scoring.js';
 import { assetUrl } from './lib/assets.js';
+import { discoverDestinations, fetchAiItinerary } from './lib/api.js';
 
 const state = {
-  step: 'home', // home | prefs | results | itinerary
+  step: 'home', // home | prefs | results | itinerary | loading
   prefs: {
     budget: 2500,
     region: 'ANY',
@@ -26,6 +27,11 @@ const state = {
   results: [],
   selected: null,
   itinerary: [],
+  discoverMeta: null,
+  loading: false,
+  loadingMessage: '',
+  error: null,
+  aiUsed: false,
 };
 
 const FEATURED = ['banff', 'zion', 'barcelona', 'patagonia'];
@@ -73,6 +79,8 @@ function weightTotal() {
 }
 
 function destImage(dest) {
+  // Live Wikipedia/Commons URLs are absolute; curated assets are relative.
+  if (/^https?:\/\//i.test(dest.image)) return dest.image;
   return assetUrl(dest.image);
 }
 
@@ -82,6 +90,7 @@ function render() {
       ${state.step !== 'home' ? renderBrandBar() : ''}
       ${state.step === 'home' ? renderHome() : ''}
       ${state.step === 'prefs' ? renderPrefs() : ''}
+      ${state.step === 'loading' ? renderLoading() : ''}
       ${state.step === 'results' ? renderResults() : ''}
       ${state.step === 'itinerary' ? renderItinerary() : ''}
     </div>
@@ -90,6 +99,19 @@ function render() {
   app.querySelectorAll('img[data-fallback]').forEach((img) => {
     attachImageFallback(img, img.dataset.fallback);
   });
+}
+
+function renderLoading() {
+  return `
+    <section class="panel active">
+      <div class="loading-card" role="status" aria-live="polite">
+        <div class="loading-orb" aria-hidden="true"></div>
+        <h2>Finding places…</h2>
+        <p>${state.loadingMessage || 'Querying Wikidata and Wikipedia for real destinations that match your weights.'}</p>
+        <p class="loading-sub">This usually takes a few seconds. Curated favorites stay available if live discovery is slow.</p>
+      </div>
+    </section>
+  `;
 }
 
 function renderBrandBar() {
@@ -137,7 +159,7 @@ function renderHome() {
 
       <section class="home-section how-section" aria-label="How it works">
         <h2>How it works</h2>
-        <p class="section-lead">Three steps from preferences to a concrete plan — no accounts, no API keys.</p>
+        <p class="section-lead">Three steps from preferences to a concrete plan. Destinations are pulled live from Wikidata & Wikipedia — no paid keys required.</p>
         <ol class="how-grid">
           <li>
             <span class="how-num">1</span>
@@ -146,8 +168,8 @@ function renderHome() {
           </li>
           <li>
             <span class="how-num">2</span>
-            <h3>Compare places</h3>
-            <p>See ranked destinations with photos, match scores, and cost estimates.</p>
+            <h3>Discover real places</h3>
+            <p>We query open data for parks, heritage sites, and cities, then rank them with photos and match scores.</p>
           </li>
           <li>
             <span class="how-num">3</span>
@@ -247,12 +269,21 @@ function renderPrefs() {
 function renderResults() {
   const results = state.results;
   const days = tripDayCount(state.prefs.nights);
+  const meta = state.discoverMeta;
+  const liveN = results.filter((r) => r.dest.live).length;
   return `
     <section class="panel active">
       <div class="section-head">
         <div>
           <h2>Recommended places</h2>
-          <p>${results.length} matches for your weights, budget, and ${state.prefs.nights}-night / ${days}-day trip. Costs are estimates.</p>
+          <p>${results.length} matches for your weights, budget, and ${state.prefs.nights}-night / ${days}-day trip. Costs are estimates.
+          ${
+            meta
+              ? ` <span class="meta-pill">${meta.liveCount || liveN} live · ${meta.curatedCount ?? '—'} curated seed</span>`
+              : ''
+          }
+          </p>
+          ${state.error ? `<p class="error-line">${state.error}</p>` : ''}
         </div>
         <button class="btn btn-secondary" type="button" data-action="prefs">Edit preferences</button>
       </div>
@@ -269,17 +300,20 @@ function renderResults() {
 function renderDestCard(item, index) {
   const { dest, match, cost, why, budgetNote } = item;
   const tags = dest.tags.slice(0, 4);
+  const sourceLabel = dest.live ? 'Live discovery' : 'Curated seed';
   return `
     <article class="dest-card" style="animation-delay:${index * 0.04}s">
       <div class="dest-media">
         <span class="match-badge"><strong>${match}%</strong> match</span>
+        <span class="source-badge">${sourceLabel}</span>
         <img
           src="${destImage(dest)}"
-          data-fallback="${dest.imageFallback}"
+          data-fallback="${dest.imageFallback || ''}"
           alt="${dest.name}"
           width="800"
           height="600"
           decoding="async"
+          referrerpolicy="no-referrer"
         />
       </div>
       <div class="dest-body">
@@ -435,17 +469,58 @@ function readPrefsFromDom() {
   state.prefs = { budget, nights, region, weights };
 }
 
-function runSearch() {
+async function runSearch() {
   readPrefsFromDom();
-  state.results = rankDestinations(DESTINATIONS, state.prefs);
-  setStep('results');
+  state.loading = true;
+  state.error = null;
+  state.loadingMessage =
+    'Searching Wikidata for parks & heritage sites, then pulling Wikipedia photos and summaries…';
+  state.step = 'loading';
+  render();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+
+  try {
+    const payload = await discoverDestinations(state.prefs);
+    const pool = payload.destinations?.length ? payload.destinations : DESTINATIONS;
+    state.discoverMeta = payload.meta || null;
+    state.results = rankDestinations(pool, state.prefs);
+    if (!state.results.length) {
+      // Absolute fallback
+      state.results = rankDestinations(DESTINATIONS, state.prefs);
+      state.error = 'Live discovery returned no matches for that filter — showing curated seeds.';
+    }
+  } catch (err) {
+    console.warn(err);
+    state.discoverMeta = null;
+    state.results = rankDestinations(DESTINATIONS, state.prefs);
+    state.error = `Live discovery unavailable (${err.message}). Showing curated destinations.`;
+  } finally {
+    state.loading = false;
+    setStep('results');
+  }
 }
 
-function selectDestination(id) {
+async function selectDestination(id) {
   const item = state.results.find((r) => r.dest.id === id);
   if (!item) return;
   state.selected = item;
-  state.itinerary = buildItinerary(item.dest, state.prefs, item);
+  state.aiUsed = false;
+
+  // Local grounded itinerary first
+  let itinerary = buildItinerary(item.dest, state.prefs, item);
+
+  // Optional AI polish when the local API key is present (never required)
+  try {
+    const ai = await fetchAiItinerary(item.dest, state.prefs);
+    if (ai?.itinerary?.length) {
+      itinerary = ai.itinerary;
+      state.aiUsed = Boolean(ai.aiUsed);
+    }
+  } catch {
+    /* keep local itinerary */
+  }
+
+  state.itinerary = itinerary;
   setStep('itinerary');
 }
 

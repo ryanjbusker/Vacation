@@ -1,8 +1,8 @@
 # WanderWeight — Vacation Planner
 
-Demo MVP vacation planner: set a budget, US vs international preference, nights, and weighted activity priorities, then get ranked destinations with photos and a day-by-day itinerary (including backpacking routes and trailhead transport when relevant).
+Demo vacation planner: set a budget, nights, US vs international preference, and weighted activity priorities. The app **discovers real destinations live** (Wikidata + Wikipedia), scores them against your weights, and builds a day-by-day itinerary.
 
-This lives in `planner/` so the existing Busker Colorado Springs trip page at the repo root is unchanged.
+Lives in `planner/` so the existing Busker Colorado Springs trip page at the repo root stays unchanged.
 
 ## Run locally
 
@@ -14,6 +14,11 @@ npm run dev
 
 Open the URL Vite prints (default `http://localhost:5173`).
 
+The Vite dev server also mounts:
+
+- `POST /api/discover` — live destination discovery
+- `POST /api/itinerary` — optional AI itinerary polish (only if a key is set)
+
 Production build:
 
 ```bash
@@ -21,10 +26,26 @@ npm run build
 npm run preview
 ```
 
-No API keys are required. Destinations, costs, and routes are a curated demo dataset; costs are labeled as estimates. Destination photos are Wikimedia Commons images bundled under `public/images/` (with a remote fallback if a local file fails to load). Asset URLs use Vite’s relative `base`, so the app also works when served from a subpath.
+## How discovery works
+
+1. **Wikidata SPARQL** — national parks and UNESCO World Heritage sites matching your region filter  
+2. **Wikipedia** — page summaries + real photos (Commons thumbnails)  
+3. **City seeds** — additional real city Wikipedia titles (San Francisco, Paris, Queenstown, Cusco, …) enriched live  
+4. **Curated seed set** — the original 12 destinations remain as fallback / merge so backpacking routes stay high quality when live data is sparse  
+
+Match scores, budget estimates, **N nights → N+1 days**, and backpacking day segments still apply. Live backpacking routes are clearly labeled as **estimates** grounded in the destination type; curated routes keep detailed trailhead transport.
+
+### Optional AI key
+
+No key is required for the demo. If you set one of these in the environment before `npm run dev`, itinerary wording can be polished server-side while keeping route/segment structure from grounded data:
+
+- `GROQ_API_KEY` (optional; free-tier friendly) — preferred if set  
+- `OPENAI_API_KEY` (optional)
+
+On Netlify, add the same env vars in the site settings. The function is `netlify/functions/discover.mjs`, proxied at `/api/discover` via `netlify.toml` (does not change the root site publish path).
 
 ## Flow
 
-1. **Preferences** — budget, nights, location (US / outside US / anywhere), activity weight sliders (sightseeing, hiking, outdoors, city, backpacking). **N nights → N+1 itinerary days** (lodging nights stay N).
-2. **Places** — ranked matches with photo, match %, why it scored well, and estimated trip cost.
-3. **Itinerary** — day-by-day plan tuned to your weights; backpacking trips pick a route that fits trip length and show each day’s start/end, miles, elevation, and where you sleep.
+1. **Preferences** — budget, nights, location, activity weight sliders  
+2. **Places** — ranked live + curated matches with photos, match %, cost estimates  
+3. **Itinerary** — day-by-day plan; backpacking includes per-day segments when available  

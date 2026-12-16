@@ -1,0 +1,13 @@
+# Keep the existing root trip page as the site publish root.
+# This file only wires the planner discovery function + /api/discover proxy.
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+  included_files = ["planner/server/**", "planner/src/data/destinations.js"]
+
+[[redirects]]
+  from = "/api/discover"
+  to = "/.netlify/functions/discover"
+  status = 200
+  force = true
