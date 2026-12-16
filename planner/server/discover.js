@@ -20,7 +20,11 @@ import {
   buildGroundedRoutes,
   buildGroundedIdeas,
 } from './trails.js';
-import { buildItinerary, suggestPrefsForDestination } from '../src/lib/scoring.js';
+import {
+  buildItinerary,
+  suggestPrefsForDestination,
+  defaultPrefs,
+} from '../src/lib/scoring.js';
 import { groqChatJson, getAiStatus, resolveGroqModelCandidates, pickBestGroqModel } from './groq.js';
 
 export { getAiStatus };
@@ -308,12 +312,13 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
 }
 
 export async function buildGroundedItinerary(destination, prefs = {}) {
-  const nights = Math.max(1, Number(prefs.nights) || 4);
+  const safePrefs = defaultPrefs(destination, prefs);
+  const nights = safePrefs.nights;
   const started = Date.now();
   let dest = destination;
   let features = null;
 
-  if (dest.live) {
+  if (dest?.live) {
     // Cap enrichment so Groq still has budget inside Netlify's ~26–30s limit.
     const enrich = enrichDestinationWithTrails(dest, nights);
     const timed = await Promise.race([
@@ -328,7 +333,7 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
     }
   }
 
-  const base = buildItinerary(dest, prefs);
+  const base = buildItinerary(dest, safePrefs);
   const itinerary = [...base];
   if (dest.noVerifiedRouteNote && itinerary[0]) {
     itinerary[0] = {
@@ -341,7 +346,7 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
   const prevTimeout = process.env.AI_TIMEOUT_MS;
   if (!prevTimeout) process.env.AI_TIMEOUT_MS = String(Math.min(12000, remainingMs));
 
-  const aiResult = await maybeAiEnrichItinerary(dest, prefs, itinerary, features);
+  const aiResult = await maybeAiEnrichItinerary(dest, safePrefs, itinerary, features);
   if (!prevTimeout) delete process.env.AI_TIMEOUT_MS;
 
   const aiDays = aiResult?.itinerary || null;

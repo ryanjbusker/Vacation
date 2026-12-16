@@ -2,17 +2,69 @@
  * Score destinations against user preferences (weighted activities + budget + nights + region).
  */
 
+const ACTIVITY_IDS = ['sightseeing', 'hiking', 'outdoors', 'city', 'backpacking'];
+
+const EVEN_WEIGHTS = Object.fromEntries(ACTIVITY_IDS.map((id) => [id, 20]));
+
 export function normalizeWeights(weights) {
-  const entries = Object.entries(weights);
-  const sum = entries.reduce((acc, [, v]) => acc + Number(v || 0), 0);
-  if (sum <= 0) {
-    const equal = 100 / Math.max(entries.length, 1);
-    return Object.fromEntries(entries.map(([k]) => [k, equal]));
+  const safe =
+    weights && typeof weights === 'object' && !Array.isArray(weights)
+      ? weights
+      : { ...EVEN_WEIGHTS };
+  const entries = ACTIVITY_IDS.map((id) => [id, Number(safe[id]) || 0]);
+  // Include any extra keys the caller passed
+  for (const [k, v] of Object.entries(safe)) {
+    if (!ACTIVITY_IDS.includes(k)) entries.push([k, Number(v) || 0]);
   }
-  return Object.fromEntries(entries.map(([k, v]) => [k, (Number(v) / sum) * 100]));
+  const sum = entries.reduce((acc, [, v]) => acc + v, 0);
+  if (sum <= 0) {
+    return { ...EVEN_WEIGHTS };
+  }
+  return Object.fromEntries(entries.map(([k, v]) => [k, (v / sum) * 100]));
 }
 
-const ACTIVITY_IDS = ['sightseeing', 'hiking', 'outdoors', 'city', 'backpacking'];
+/**
+ * Fill missing prefs so /api/itinerary never crashes on null weights/region.
+ * Prefers destination-derived suggested weights when weights are absent.
+ */
+export function defaultPrefs(destination = null, prefs = {}) {
+  const incoming = prefs && typeof prefs === 'object' ? prefs : {};
+  const nights = Math.max(1, Math.min(14, Number(incoming.nights) || 4));
+  const budget = Math.max(0, Number(incoming.budget) || 0) || 2500;
+
+  let region = incoming.region;
+  if (region !== 'US' && region !== 'INTL' && region !== 'ANY') {
+    region =
+      destination?.country === 'US'
+        ? 'US'
+        : destination?.country === 'INTL'
+          ? 'INTL'
+          : 'ANY';
+  }
+
+  let weights = incoming.weights;
+  const missingWeights =
+    !weights ||
+    typeof weights !== 'object' ||
+    Array.isArray(weights) ||
+    Object.keys(weights).length === 0;
+
+  if (missingWeights) {
+    if (destination?.scores) {
+      weights = suggestPrefsForDestination(destination, nights).prefs.weights;
+    } else {
+      weights = { ...EVEN_WEIGHTS };
+    }
+  }
+
+  return {
+    ...incoming,
+    nights,
+    budget: Number(incoming.budget) > 0 ? Number(incoming.budget) : budget,
+    region,
+    weights: normalizeWeights(weights),
+  };
+}
 
 /**
  * Invert a destination's activity profile into slider weights + region + budget band.
