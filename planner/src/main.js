@@ -5,7 +5,9 @@ import {
   buildItinerary,
   formatMoney,
   normalizeWeights,
+  tripDayCount,
 } from './lib/scoring.js';
+import { assetUrl } from './lib/assets.js';
 
 const state = {
   step: 'home', // home | prefs | results | itinerary
@@ -26,6 +28,8 @@ const state = {
   itinerary: [],
 };
 
+const FEATURED = ['banff', 'zion', 'barcelona', 'patagonia'];
+
 const app = document.querySelector('#app');
 
 function setStep(step) {
@@ -35,32 +39,41 @@ function setStep(step) {
 }
 
 function attachImageFallback(img, fallbackUrl) {
-  let triedFallback = false;
-  img.addEventListener('error', () => {
-    if (!triedFallback && fallbackUrl && img.src !== fallbackUrl) {
-      triedFallback = true;
-      img.classList.add('is-fallback');
-      img.src = fallbackUrl;
-      return;
-    }
-    // Final graceful placeholder
+  const applyPlaceholder = () => {
     img.style.display = 'none';
     const parent = img.parentElement;
     if (parent && !parent.querySelector('.img-placeholder')) {
       const ph = document.createElement('div');
       ph.className = 'img-placeholder';
-      ph.setAttribute(
-        'style',
-        'position:absolute;inset:0;display:grid;place-items:center;background:linear-gradient(135deg,#d4ebe8,#f3d9c8);color:#0a4f52;font-weight:600;padding:1rem;text-align:center;',
-      );
       ph.textContent = img.alt || 'Photo unavailable';
       parent.appendChild(ph);
     }
-  });
+  };
+
+  const tryFallback = () => {
+    if (fallbackUrl && img.dataset.failedFallback !== '1') {
+      img.dataset.failedFallback = '1';
+      img.classList.add('is-fallback');
+      img.src = fallbackUrl;
+      return;
+    }
+    applyPlaceholder();
+  };
+
+  img.addEventListener('error', tryFallback);
+
+  // If the image already failed before the listener attached (common on re-render)
+  if (img.complete && img.naturalWidth === 0) {
+    tryFallback();
+  }
 }
 
 function weightTotal() {
   return Object.values(state.prefs.weights).reduce((a, b) => a + Number(b || 0), 0);
+}
+
+function destImage(dest) {
+  return assetUrl(dest.image);
 }
 
 function render() {
@@ -74,7 +87,6 @@ function render() {
     </div>
   `;
   bindEvents();
-  // Attach image fallbacks after DOM paint
   app.querySelectorAll('img[data-fallback]').forEach((img) => {
     attachImageFallback(img, img.dataset.fallback);
   });
@@ -97,8 +109,7 @@ function renderBrandBar() {
       <nav class="step-pills" aria-label="Progress">
         ${steps
           .map((s, i) => {
-            const cls =
-              i === current ? 'active' : i < current ? 'done' : '';
+            const cls = i === current ? 'active' : i < current ? 'done' : '';
             return `<span class="step-pill ${cls}">${s.label}</span>`;
           })
           .join('')}
@@ -108,16 +119,63 @@ function renderBrandBar() {
 }
 
 function renderHome() {
+  const featured = FEATURED.map((id) => DESTINATIONS.find((d) => d.id === id)).filter(Boolean);
+  const heroBg = assetUrl('images/banff.jpg');
+
   return `
-    <section class="panel active hero-panel" aria-label="Welcome">
-      <div class="hero-inner">
-        <p class="hero-brand">Wander<em>Weight</em></p>
-        <p class="hero-lead">Tell us your budget, nights, and what matters most — we’ll rank real places and build a day-by-day plan.</p>
-        <div class="hero-actions">
-          <button class="btn btn-primary" type="button" data-action="start">Plan a trip</button>
-          <button class="btn btn-ghost" type="button" data-action="start-outdoors">Try outdoors-heavy demo</button>
+    <section class="panel active home-stack" aria-label="Welcome">
+      <div class="hero-panel" style="--hero-image: url('${heroBg}')">
+        <div class="hero-inner">
+          <p class="hero-brand">Wander<em>Weight</em></p>
+          <p class="hero-lead">Tell us your budget, nights, and what matters most — we’ll rank real places and build a day-by-day plan.</p>
+          <div class="hero-actions">
+            <button class="btn btn-primary" type="button" data-action="start">Plan a trip</button>
+            <button class="btn btn-ghost" type="button" data-action="start-outdoors">Try outdoors-heavy demo</button>
+          </div>
         </div>
       </div>
+
+      <section class="home-section how-section" aria-label="How it works">
+        <h2>How it works</h2>
+        <p class="section-lead">Three steps from preferences to a concrete plan — no accounts, no API keys.</p>
+        <ol class="how-grid">
+          <li>
+            <span class="how-num">1</span>
+            <h3>Weight what matters</h3>
+            <p>Set budget, nights, US vs abroad, and slide activity priorities.</p>
+          </li>
+          <li>
+            <span class="how-num">2</span>
+            <h3>Compare places</h3>
+            <p>See ranked destinations with photos, match scores, and cost estimates.</p>
+          </li>
+          <li>
+            <span class="how-num">3</span>
+            <h3>Get an itinerary</h3>
+            <p>Open a day-by-day plan — including trail segments and trailhead transport for backpacking trips.</p>
+          </li>
+        </ol>
+      </section>
+
+      <section class="home-section featured-section" aria-label="Featured destinations">
+        <h2>Featured places</h2>
+        <p class="section-lead">A taste of the curated set — open the planner to match them to your weights.</p>
+        <div class="featured-grid">
+          ${featured
+            .map(
+              (d) => `
+            <button type="button" class="featured-card" data-action="start" aria-label="Plan a trip including ${d.name}">
+              <img src="${destImage(d)}" data-fallback="${d.imageFallback}" alt="${d.name}" />
+              <span class="featured-label">
+                <strong>${d.name}</strong>
+                <em>${d.region}</em>
+              </span>
+            </button>
+          `,
+            )
+            .join('')}
+        </div>
+      </section>
     </section>
   `;
 }
@@ -126,6 +184,7 @@ function renderPrefs() {
   const { budget, region, nights, weights } = state.prefs;
   const total = weightTotal();
   const normalized = normalizeWeights(weights);
+  const days = tripDayCount(nights);
 
   return `
     <section class="panel active">
@@ -142,7 +201,7 @@ function renderPrefs() {
           <div class="field">
             <label for="nights">Number of nights</label>
             <input id="nights" name="nights" type="number" min="1" max="14" value="${nights}" />
-            <p class="hint">Used for cost estimates and backpacking route length.</p>
+            <p class="hint">Nights of lodging. We plan <strong>${days} days</strong> (nights + 1) for the itinerary, including backpacking route length.</p>
           </div>
         </div>
 
@@ -187,12 +246,13 @@ function renderPrefs() {
 
 function renderResults() {
   const results = state.results;
+  const days = tripDayCount(state.prefs.nights);
   return `
     <section class="panel active">
       <div class="section-head">
         <div>
           <h2>Recommended places</h2>
-          <p>${results.length} matches for your weights, budget, and ${state.prefs.nights}-night trip. Costs are estimates.</p>
+          <p>${results.length} matches for your weights, budget, and ${state.prefs.nights}-night / ${days}-day trip. Costs are estimates.</p>
         </div>
         <button class="btn btn-secondary" type="button" data-action="prefs">Edit preferences</button>
       </div>
@@ -214,10 +274,12 @@ function renderDestCard(item, index) {
       <div class="dest-media">
         <span class="match-badge"><strong>${match}%</strong> match</span>
         <img
-          src="${dest.image}"
+          src="${destImage(dest)}"
           data-fallback="${dest.imageFallback}"
           alt="${dest.name}"
-          loading="eager"
+          width="800"
+          height="600"
+          decoding="async"
         />
       </div>
       <div class="dest-body">
@@ -239,32 +301,35 @@ function renderItinerary() {
   const { dest, match, cost } = state.selected;
   const days = state.itinerary;
   const prefs = state.prefs;
+  const dayCount = tripDayCount(prefs.nights);
 
   return `
     <section class="panel active">
       <div class="itinerary-hero">
         <img
-          src="${dest.image}"
+          src="${destImage(dest)}"
           data-fallback="${dest.imageFallback}"
           alt="${dest.name}"
+          width="1200"
+          height="700"
         />
         <div class="overlay">
           <h2>${dest.name}</h2>
-          <p>${dest.region} · ${prefs.nights} nights · ${match}% match</p>
+          <p>${dest.region} · ${prefs.nights} nights · ${dayCount} days · ${match}% match</p>
         </div>
       </div>
 
       <div class="summary-strip">
         <div class="summary-item"><div class="label">Est. total</div><div class="value">${formatMoney(cost.total)}</div></div>
-        <div class="summary-item"><div class="label">Lodging</div><div class="value">${formatMoney(cost.lodging)}</div></div>
-        <div class="summary-item"><div class="label">Food</div><div class="value">${formatMoney(cost.food)}</div></div>
+        <div class="summary-item"><div class="label">Lodging (${prefs.nights} nights)</div><div class="value">${formatMoney(cost.lodging)}</div></div>
+        <div class="summary-item"><div class="label">Food (${dayCount} days)</div><div class="value">${formatMoney(cost.food)}</div></div>
         <div class="summary-item"><div class="label">Activities + local transit</div><div class="value">${formatMoney(cost.activities + cost.transport)}</div></div>
       </div>
 
       <div class="section-head">
         <div>
           <h2>Day-by-day plan</h2>
-          <p>Built from your activity weights${hasOutdoorRoutes(dest) ? ', including recommended routes and trailhead transport' : ''}.</p>
+          <p>${prefs.nights} nights → ${dayCount} days${hasOutdoorRoutes(dest) ? ', with route segments and trailhead transport where relevant' : ''}.</p>
         </div>
         <div style="display:flex;gap:0.5rem;flex-wrap:wrap">
           <button class="btn btn-secondary" type="button" data-action="results">Other places</button>
@@ -295,28 +360,67 @@ function renderDay(day) {
         <span class="focus-chip">${day.focus}</span>
       </div>
       <ul>${day.items.map((i) => `<li>${i}</li>`).join('')}</ul>
-      ${
-        day.route
-          ? `<div class="route-box">
-              <h4>Route: ${day.route.name}</h4>
-              <div class="route-meta">
-                <span>${day.route.distanceMi} mi</span>
-                <span>${day.route.elevationFt.toLocaleString()} ft gain</span>
-                <span>${day.route.difficulty}</span>
-                ${day.route.nights ? `<span>${day.route.nights} trail nights</span>` : ''}
-              </div>
-              <div class="route-meta">
-                <span><strong>To:</strong> ${day.route.transport.toTrailhead}</span>
-              </div>
-              <div class="route-meta">
-                <span><strong>From:</strong> ${day.route.transport.fromTrailhead}</span>
-              </div>
-            </div>`
-          : ''
-      }
+      ${renderRouteBox(day)}
       ${day.tips?.length ? `<p class="tips">${day.tips.join(' · ')}</p>` : ''}
     </article>
   `;
+}
+
+function renderRouteBox(day) {
+  if (day.segment) {
+    const s = day.segment;
+    return `
+      <div class="route-box">
+        <h4>${day.routeMeta?.name || 'Route'} — today’s segment</h4>
+        <div class="route-meta">
+          <span><strong>Start:</strong> ${s.start}</span>
+          <span><strong>End:</strong> ${s.end}</span>
+        </div>
+        <div class="route-meta">
+          <span>${s.distanceMi} mi</span>
+          <span>${s.elevationFt.toLocaleString()} ft gain</span>
+          ${day.routeMeta?.difficulty ? `<span>${day.routeMeta.difficulty}</span>` : ''}
+        </div>
+        <div class="route-meta">
+          <span><strong>Sleep:</strong> ${s.sleep}</span>
+        </div>
+        ${s.notes ? `<p class="route-note">${s.notes}</p>` : ''}
+      </div>
+    `;
+  }
+
+  if (day.route) {
+    const r = day.route;
+    return `
+      <div class="route-box">
+        <h4>Route: ${r.name}</h4>
+        <div class="route-meta">
+          <span>${r.distanceMi} mi</span>
+          <span>${r.elevationFt.toLocaleString()} ft gain</span>
+          <span>${r.difficulty}</span>
+        </div>
+        <div class="route-meta">
+          <span><strong>To:</strong> ${r.transport.toTrailhead}</span>
+        </div>
+        <div class="route-meta">
+          <span><strong>From:</strong> ${r.transport.fromTrailhead}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  if (day.routeMeta?.kind === 'staging' && day.routeMeta.transport) {
+    return `
+      <div class="route-box">
+        <h4>${day.routeMeta.name} — staging</h4>
+        <div class="route-meta">
+          <span><strong>Trailhead plan:</strong> ${day.routeMeta.transport}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  return '';
 }
 
 function readPrefsFromDom() {
@@ -362,6 +466,15 @@ function updateWeightLabels() {
   }
 }
 
+function updateNightsHint() {
+  const nightsEl = document.querySelector('#nights');
+  const hint = nightsEl?.parentElement?.querySelector('.hint');
+  if (!nightsEl || !hint) return;
+  const nights = Number(nightsEl.value) || 1;
+  const days = tripDayCount(nights);
+  hint.innerHTML = `Nights of lodging. We plan <strong>${days} days</strong> (nights + 1) for the itinerary, including backpacking route length.`;
+}
+
 function bindEvents() {
   app.querySelectorAll('[data-action]').forEach((el) => {
     el.addEventListener('click', () => {
@@ -393,7 +506,11 @@ function bindEvents() {
   app.querySelectorAll('[data-weight]').forEach((el) => {
     el.addEventListener('input', updateWeightLabels);
   });
+
+  const nightsEl = document.querySelector('#nights');
+  if (nightsEl) {
+    nightsEl.addEventListener('input', updateNightsHint);
+  }
 }
 
-// Boot
 render();
