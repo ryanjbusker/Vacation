@@ -36,3 +36,16 @@ export async function fetchAiItinerary(destination, prefs) {
   if (!res.ok) return null;
   return res.json();
 }
+
+export async function lookupPlace(body) {
+  const res = await fetch(apiUrl('api/lookup'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data.destination) {
+    throw new Error(data.error || `Lookup failed (${res.status})`);
+  }
+  return data;
+}

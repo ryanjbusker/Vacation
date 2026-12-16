@@ -432,6 +432,149 @@ export function estimateCosts(kind, countryCode) {
   };
 }
 
+/**
+ * Fast place autocomplete via Wikipedia OpenSearch + Wikidata entities.
+ */
+export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 8000 } = {}) {
+  const q = String(query || '').trim();
+  if (q.length < 2) return [];
+
+  const [wiki, wikidata] = await Promise.all([
+    fetchJson(
+      `${WIKI_API}?action=opensearch&search=${encodeURIComponent(q)}&limit=${limit}&namespace=0&format=json&origin=*`,
+      { timeoutMs },
+    ).catch(() => null),
+    fetchJson(
+      `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(q)}` +
+        `&language=en&uselang=en&type=item&limit=${limit}&format=json&origin=*`,
+      { timeoutMs },
+    ).catch(() => null),
+  ]);
+
+  const out = [];
+  const seen = new Set();
+
+  const push = (item) => {
+    const title = item.wikiTitle || item.title || item.name;
+    if (!title) return;
+    const key = title.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      title,
+      wikiTitle: title,
+      description: item.description || '',
+      qid: item.qid || null,
+      kind: item.kind || inferKindFromText(`${title} ${item.description || ''}`),
+    });
+  };
+
+  // OpenSearch: [query, titles[], descriptions[], urls[]]
+  if (Array.isArray(wiki) && Array.isArray(wiki[1])) {
+    const titles = wiki[1];
+    const descs = wiki[2] || [];
+    for (let i = 0; i < titles.length; i++) {
+      push({
+        wikiTitle: titles[i],
+        description: descs[i] || '',
+      });
+    }
+  }
+
+  for (const hit of wikidata?.search || []) {
+    push({
+      wikiTitle: hit.label,
+      description: hit.description || '',
+      qid: hit.id || null,
+    });
+  }
+
+  return out.slice(0, limit);
+}
+
+export function inferKindFromText(text = '') {
+  const t = String(text).toLowerCase();
+  if (/national park|provincial park|state park|nature reserve|wilderness|glacier|alps|fjord/.test(t)) {
+    return 'park';
+  }
+  if (/world heritage|unesco|castle|cathedral|temple|ruins|historic site/.test(t)) {
+    return 'heritage';
+  }
+  if (/coast|coastal|beach|island|archipelago|riviera|peninsula/.test(t)) {
+    return 'park';
+  }
+  if (/city|capital|town|prefecture|municipality|metropolis/.test(t)) {
+    return 'city';
+  }
+  if (/park|trail|mountain|canyon|forest|valley/.test(t)) return 'park';
+  return 'city';
+}
+
+/**
+ * Resolve a Wikipedia title (or free-text query) into a live destination candidate.
+ */
+export async function resolvePlaceCandidate({ query, wikiTitle, qid, kind } = {}) {
+  let title = (wikiTitle || '').trim();
+  let description = '';
+  let resolvedQid = qid || null;
+  let resolvedKind = kind || null;
+
+  if (!title && query) {
+    const suggestions = await searchPlaceSuggestions(query, { limit: 5, timeoutMs: 8000 });
+    const best = suggestions[0];
+    if (!best) return null;
+    title = best.wikiTitle;
+    description = best.description || '';
+    resolvedQid = best.qid || null;
+    resolvedKind = best.kind || null;
+  }
+
+  if (!title) return null;
+
+  if (!resolvedKind || !description) {
+    // Prefer Wikipedia search snippet for kind inference when we only have a title
+    try {
+      const data = await fetchJson(
+        `${WIKI_API}?action=query&list=search&srsearch=${encodeURIComponent(title)}&srlimit=1&format=json&origin=*`,
+        { timeoutMs: 8000 },
+      );
+      const hit = data.query?.search?.[0];
+      if (hit?.snippet) {
+        description = String(hit.snippet).replace(/<[^>]+>/g, ' ');
+      }
+      if (hit?.title && !wikiTitle) title = hit.title;
+    } catch {
+      /* ignore */
+    }
+  }
+
+  resolvedKind = resolvedKind || inferKindFromText(`${title} ${description}`);
+
+  // Country hint from known park/city seeds
+  let countryCode = null;
+  const allSeeds = [
+    ...PARK_SEEDS.US.map((t) => ({ t, c: 'US', k: 'park' })),
+    ...PARK_SEEDS.INTL.map((t) => ({ t, c: 'INTL', k: 'park' })),
+    ...CITY_SEEDS.US.map((t) => ({ t, c: 'US', k: 'city' })),
+    ...CITY_SEEDS.INTL.map((t) => ({ t, c: 'INTL', k: 'city' })),
+  ];
+  const seedHit = allSeeds.find((s) => s.t.toLowerCase() === title.toLowerCase());
+  if (seedHit) {
+    countryCode = seedHit.c;
+    resolvedKind = seedHit.k;
+  }
+
+  return {
+    source: 'lookup',
+    wikiTitle: title,
+    name: title.split(',')[0],
+    qid: resolvedQid,
+    kind: resolvedKind,
+    countryCode,
+    description,
+  };
+}
+
 export async function mapCandidateToDestination(candidate) {
   const kind = candidate.kind || 'park';
   const wiki = await enrichWikipedia(candidate.wikiTitle || candidate.name, { kind });
