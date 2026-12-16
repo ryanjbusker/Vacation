@@ -5,13 +5,28 @@
 import assert from 'node:assert/strict';
 import { suggestPrefsForDestination } from '../src/lib/scoring.js';
 import { handleLookupRequest } from './discover.js';
-import { inferKindFromText, searchPlaceSuggestions } from './wikidata.js';
+import {
+  inferKindFromText,
+  searchPlaceSuggestions,
+  descriptionLooksNonPlace,
+  isPlaceInstanceOf,
+} from './wikidata.js';
 
 {
   assert.equal(inferKindFromText('Yosemite National Park'), 'park');
   assert.equal(inferKindFromText('Kyoto — city in Japan'), 'city');
   assert.equal(inferKindFromText('Amalfi Coast UNESCO'), 'heritage');
   console.log('ok: inferKindFromText');
+}
+
+{
+  assert.equal(descriptionLooksNonPlace('Looney Tunes cartoon character'), true);
+  assert.equal(isPlaceInstanceOf(['Q95074']), false); // fictional character
+  assert.equal(isPlaceInstanceOf(['Q5']), false); // human
+  assert.equal(isPlaceInstanceOf(['Q46169']), true); // national park
+  assert.equal(isPlaceInstanceOf(['Q515']), true); // city
+  assert.equal(isPlaceInstanceOf(['Q95074', 'Q515']), false); // character wins
+  console.log('ok: place instance / description filters');
 }
 
 {
@@ -36,13 +51,25 @@ import { inferKindFromText, searchPlaceSuggestions } from './wikidata.js';
 }
 
 {
-  const suggestions = await searchPlaceSuggestions('Yosemite', { limit: 5, timeoutMs: 12000 });
+  const suggestions = await searchPlaceSuggestions('Yosemite', { limit: 8, timeoutMs: 15000 });
   assert.ok(suggestions.length >= 1, 'expected Wikipedia suggestions for Yosemite');
   assert.ok(
-    suggestions.some((s) => /yosemite/i.test(s.wikiTitle || s.title)),
+    suggestions.some((s) => /yosemite national park/i.test(s.wikiTitle || s.title)),
     JSON.stringify(suggestions.map((s) => s.wikiTitle)),
   );
-  console.log('ok: searchPlaceSuggestions Yosemite →', suggestions[0].wikiTitle);
+  assert.equal(
+    suggestions.some((s) => /yosemite sam/i.test(s.wikiTitle || s.title || '')),
+    false,
+    `Yosemite Sam should be filtered: ${JSON.stringify(suggestions.map((s) => s.wikiTitle))}`,
+  );
+  assert.equal(
+    suggestions.some((s) => /cartoon|fictional character/i.test(s.description || '')),
+    false,
+  );
+  console.log(
+    'ok: searchPlaceSuggestions Yosemite (no Sam) →',
+    suggestions.map((s) => s.wikiTitle).join(', '),
+  );
 }
 
 {

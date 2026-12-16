@@ -432,26 +432,211 @@ export function estimateCosts(kind, countryCode) {
   };
 }
 
+/** Geographic / travel instance-of (P31) QIDs we accept as place suggestions. */
+export const PLACE_INSTANCE_QIDS = new Set([
+  'Q515', // city
+  'Q1549591', // big city
+  'Q1637706', // city with millions of inhabitants
+  'Q208511', // capital city? (also Q5119)
+  'Q5119', // capital city
+  'Q3957', // town
+  'Q486972', // human settlement
+  'Q532', // village
+  'Q6256', // country
+  'Q7275', // state
+  'Q35657', // U.S. state
+  'Q10864048', // first-level administrative country subdivision
+  'Q56061', // administrative territorial entity
+  'Q82794', // geographic region
+  'Q180684', // region
+  'Q618123', // geographical object
+  'Q2221906', // geographic location
+  'Q23442', // island
+  'Q33837', // archipelago
+  'Q34763', // peninsula
+  'Q8502', // mountain
+  'Q46831', // mountain range
+  'Q23397', // lake
+  'Q4022', // river
+  'Q40091', // sandbank / beach-ish
+  'Q40080', // beach
+  'Q355304', // watercourse
+  'Q46169', // national park
+  'Q22698', // park
+  'Q473972', // protected area
+  'Q179049', // nature reserve
+  'Q55805', // wilderness area
+  'Q570116', // tourist attraction
+  'Q9259', // World Heritage Site
+  'Q839954', // archaeological site
+  'Q18247357', // historic site? keep if present
+  'Q2977', // cathedral
+  'Q16970', // church building (landmark)
+  'Q33506', // museum
+  'Q23413', // castle
+  'Q24354', // theatre? skip — not travel-primary
+  'Q13219666', // coastal landform / coast-ish
+  'Q121359', // coast?
+  'Q47521', // stream
+  'Q39816', // valley
+  'Q191086', // gorge / canyon
+  'Q80702', // volcano
+  'Q54050', // hill
+  'Q23397', // lake
+  'Q15324', // body of water
+  'Q35112127', // geographical area
+  'Q123705', // neighborhood
+  'Q15284', // municipality
+  'Q13221722', // natural geographic entity
+  'Q17334923', // location
+]);
+
+/** Explicit reject — people, fiction, companies, works, railroads (unless also tourist attraction). */
+export const NON_PLACE_INSTANCE_QIDS = new Set([
+  'Q5', // human
+  'Q215627', // person
+  'Q95074', // fictional character
+  'Q15632617', // fictional human
+  'Q15773347', // film character
+  'Q3375722', // comics character
+  'Q90172927', // cartoon character
+  'Q11424', // film
+  'Q24856', // film series
+  'Q5398426', // television series
+  'Q7889', // video game
+  'Q571', // book
+  'Q7725634', // literary work
+  'Q482994', // album
+  'Q7366', // song
+  'Q215380', // band / musical group
+  'Q4830453', // business
+  'Q783794', // company
+  'Q43229', // organization
+  'Q6881511', // enterprise
+  'Q22623', // railroad (US)
+  'Q728937', // railway line
+  'Q249556', // railway company
+  'Q1137109', // rail transport
+  'Q35127', // website
+  'Q7397', // software
+  'Q4167410', // Wikimedia disambiguation page
+  'Q13442814', // scholarly article
+  'Q1656682', // event
+  'Q1983062', // episode
+]);
+
+const NON_PLACE_DESC_RE =
+  /\b(fictional|cartoon|comics?|character|actor|actress|singer|rapper|politician|footballer|soccer player|baseball|nba|athlete|ceo|entrepreneur|company|corporation|software|video game|album|song|film|movie|novel|television|tv series|band|musician|youtube|podcast|railroad|railway company|locomotive)\b/i;
+
+const PLACE_DESC_RE =
+  /\b(national park|state park|provincial park|nature reserve|protected area|world heritage|unesco|city|town|village|capital|municipality|country|island|archipelago|coast|coastal|beach|mountain|lake|river|valley|canyon|volcano|museum|castle|cathedral|temple|ruins|landmark|tourist|peninsula|region|province|prefecture|glacier|fjord|wilderness|park)\b/i;
+
+export function descriptionLooksNonPlace(text = '') {
+  return NON_PLACE_DESC_RE.test(String(text));
+}
+
+export function descriptionLooksLikePlace(text = '') {
+  return PLACE_DESC_RE.test(String(text));
+}
+
+export function isPlaceInstanceOf(instanceQids = []) {
+  const ids = instanceQids.map(String);
+  if (ids.some((id) => NON_PLACE_INSTANCE_QIDS.has(id))) {
+    // Tourist attractions that are also companies (rare) — still reject if only non-place
+    if (!ids.some((id) => PLACE_INSTANCE_QIDS.has(id) || id === 'Q570116' || id === 'Q9259')) {
+      return false;
+    }
+    // Mixed: reject humans/characters even if somehow tagged with a place type
+    if (ids.some((id) => ['Q5', 'Q95074', 'Q15632617', 'Q90172927', 'Q3375722'].includes(id))) {
+      return false;
+    }
+  }
+  if (ids.some((id) => PLACE_INSTANCE_QIDS.has(id))) return true;
+  return false;
+}
+
+/**
+ * Resolve Wikipedia titles → Wikidata QIDs via pageprops.
+ */
+async function wikipediaTitlesToQids(titles, timeoutMs = 8000) {
+  const clean = [...new Set(titles.filter(Boolean))];
+  if (!clean.length) return new Map();
+  const map = new Map();
+  // Batch up to 20 titles
+  for (let i = 0; i < clean.length; i += 20) {
+    const chunk = clean.slice(i, i + 20);
+    try {
+      const data = await fetchJson(
+        `${WIKI_API}?action=query&prop=pageprops&ppprop=wikibase_item` +
+          `&titles=${chunk.map(encodeURIComponent).join('|')}&format=json&origin=*`,
+        { timeoutMs },
+      );
+      for (const page of Object.values(data.query?.pages || {})) {
+        if (page?.title && page?.pageprops?.wikibase_item) {
+          map.set(page.title, page.pageprops.wikibase_item);
+        }
+      }
+    } catch (err) {
+      console.warn('wikipediaTitlesToQids failed', err.message);
+    }
+  }
+  return map;
+}
+
+/**
+ * Fetch P31 (instance of) QIDs for a set of Wikidata items.
+ */
+export async function fetchInstanceOfQids(qids, timeoutMs = 8000) {
+  const ids = [...new Set((qids || []).filter(Boolean))];
+  const out = new Map();
+  if (!ids.length) return out;
+
+  for (let i = 0; i < ids.length; i += 40) {
+    const chunk = ids.slice(i, i + 40);
+    try {
+      const data = await fetchJson(
+        `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${chunk.join('|')}` +
+          `&props=claims&languages=en&format=json&origin=*`,
+        { timeoutMs },
+      );
+      for (const [qid, entity] of Object.entries(data.entities || {})) {
+        if (entity?.missing) continue;
+        const claims = entity.claims?.P31 || [];
+        const instanceIds = claims
+          .map((c) => c?.mainsnak?.datavalue?.value?.id)
+          .filter(Boolean);
+        out.set(qid, instanceIds);
+      }
+    } catch (err) {
+      console.warn('fetchInstanceOfQids failed', err.message);
+    }
+  }
+  return out;
+}
+
 /**
  * Fast place autocomplete via Wikipedia OpenSearch + Wikidata entities.
+ * Filters out non-geographic entities (people, fiction, companies, railroads, …).
  */
 export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 8000 } = {}) {
   const q = String(query || '').trim();
   if (q.length < 2) return [];
 
+  const fetchLimit = Math.min(20, Math.max(limit * 3, 12));
+
   const [wiki, wikidata] = await Promise.all([
     fetchJson(
-      `${WIKI_API}?action=opensearch&search=${encodeURIComponent(q)}&limit=${limit}&namespace=0&format=json&origin=*`,
+      `${WIKI_API}?action=opensearch&search=${encodeURIComponent(q)}&limit=${fetchLimit}&namespace=0&format=json&origin=*`,
       { timeoutMs },
     ).catch(() => null),
     fetchJson(
       `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(q)}` +
-        `&language=en&uselang=en&type=item&limit=${limit}&format=json&origin=*`,
+        `&language=en&uselang=en&type=item&limit=${fetchLimit}&format=json&origin=*`,
       { timeoutMs },
     ).catch(() => null),
   ]);
 
-  const out = [];
+  const raw = [];
   const seen = new Set();
 
   const push = (item) => {
@@ -460,7 +645,7 @@ export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 800
     const key = title.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
-    out.push({
+    raw.push({
       title,
       wikiTitle: title,
       description: item.description || '',
@@ -489,7 +674,45 @@ export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 800
     });
   }
 
-  return out.slice(0, limit);
+  // Drop obvious non-places by description before Wikidata round-trip
+  const prefiltered = raw.filter((item) => {
+    const text = `${item.title} ${item.description}`;
+    if (descriptionLooksNonPlace(text) && !descriptionLooksLikePlace(text)) return false;
+    return true;
+  });
+
+  // Resolve missing QIDs from Wikipedia titles
+  const missingTitles = prefiltered.filter((i) => !i.qid).map((i) => i.wikiTitle);
+  const titleQids = await wikipediaTitlesToQids(missingTitles, timeoutMs);
+  for (const item of prefiltered) {
+    if (!item.qid && titleQids.has(item.wikiTitle)) {
+      item.qid = titleQids.get(item.wikiTitle);
+    }
+  }
+
+  const instanceMap = await fetchInstanceOfQids(
+    prefiltered.map((i) => i.qid).filter(Boolean),
+    timeoutMs,
+  );
+
+  const places = [];
+  for (const item of prefiltered) {
+    const text = `${item.title} ${item.description}`;
+    const instances = item.qid ? instanceMap.get(item.qid) || [] : [];
+
+    if (instances.length) {
+      if (!isPlaceInstanceOf(instances)) continue;
+    } else {
+      // No Wikidata type: keep only when description clearly reads as a place
+      if (!descriptionLooksLikePlace(text)) continue;
+      if (descriptionLooksNonPlace(text)) continue;
+    }
+
+    places.push(item);
+    if (places.length >= limit) break;
+  }
+
+  return places;
 }
 
 export function inferKindFromText(text = '') {

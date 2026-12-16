@@ -17,8 +17,8 @@ Open the URL Vite prints (default `http://localhost:5173`).
 The Vite dev server mounts:
 
 - `POST /api/discover` — live destination discovery (Wikidata + Wikipedia photos)
-- `POST /api/itinerary` — trail-grounded itinerary; optional AI final composition if a key is set
-- `POST /api/lookup` — search a place by name (`{ query }` or `{ wikiTitle }`); `{ suggestOnly: true }` for autocomplete
+- `POST /api/itinerary` — trail-grounded itinerary; optional AI final composition if a key is set. Partial prefs OK — missing `weights` / `region` default from the destination profile or an even split
+- `POST /api/lookup` — search a place by name (`{ query }` or `{ wikiTitle }`); `{ suggestOnly: true }` for autocomplete (geographic/travel entities only — people, fiction, companies filtered out)
 - `GET /api/ai-status` — which AI model would be used + available Groq model ids (never the key)
 
 Production build (local):
