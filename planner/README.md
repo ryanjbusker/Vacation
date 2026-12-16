@@ -19,13 +19,22 @@ The Vite dev server mounts:
 - `POST /api/discover` — live destination discovery (Wikidata + Wikipedia photos)
 - `POST /api/itinerary` — trail-grounded itinerary; optional AI final composition if a key is set
 
-Production build:
+Production build (local):
 
 ```bash
 npm run build
 npm run preview
 ```
 
+### Netlify hosting
+
+The repo root stays the Colorado Springs trip page. Netlify builds the planner and serves it at **`/planner/`**:
+
+- Build command: `bash scripts/netlify-build.sh` (see `netlify.toml`)
+- Publish directory: `site/` (root `index.html` + `site/planner/` from Vite `dist`)
+- Functions: `/api/discover` and `/api/itinerary` → `netlify/functions/*`
+
+On Netlify, Vite `base` is `/planner/` so JS/CSS/images load correctly from the subpath.
 ## How discovery & itineraries work
 
 1. **Wikidata SPARQL** — national parks and UNESCO World Heritage sites matching your region filter  

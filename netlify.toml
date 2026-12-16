@@ -1,10 +1,23 @@
-# Keep the existing root trip page as the site publish root.
-# This file only wires the planner discovery function + /api/discover proxy.
+# Publish layout:
+#   /              → Colorado Springs trip page (site/index.html)
+#   /planner/      → built WanderWeight Vite app (site/planner/)
+#   /api/*         → Netlify functions
+
+[build]
+  command = "bash scripts/netlify-build.sh"
+  publish = "site"
 
 [functions]
   directory = "netlify/functions"
   node_bundler = "esbuild"
   included_files = ["planner/server/**", "planner/src/data/destinations.js"]
+
+# Trailing slash so Vite absolute /planner/ assets resolve correctly
+[[redirects]]
+  from = "/planner"
+  to = "/planner/"
+  status = 301
+  force = true
 
 [[redirects]]
   from = "/api/discover"
@@ -17,3 +30,9 @@
   to = "/.netlify/functions/itinerary"
   status = 200
   force = true
+
+# SPA fallback only when the file is missing (force omitted → assets win)
+[[redirects]]
+  from = "/planner/*"
+  to = "/planner/index.html"
+  status = 200

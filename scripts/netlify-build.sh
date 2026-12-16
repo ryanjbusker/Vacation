@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Build a single publish directory:
+#   site/index.html     → Colorado Springs trip page (unchanged)
+#   site/planner/*      → Vite production build of WanderWeight
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+echo "==> Building planner (Vite)…"
+cd planner
+npm ci
+# NETLIFY=true → vite base '/planner/' (set by Netlify; also force here)
+NETLIFY="${NETLIFY:-true}" NODE_ENV=production npm run build
+cd "$ROOT"
+
+echo "==> Assembling publish dir (site/)…"
+rm -rf site
+mkdir -p site/planner
+
+# Root trip page only (self-contained HTML)
+cp index.html site/index.html
+
+# Built planner assets under /planner/
+cp -a planner/dist/. site/planner/
+
+echo "==> Publish tree:"
+find site -maxdepth 3 -type f | head -40
+echo "Done."
