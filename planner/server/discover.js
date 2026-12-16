@@ -19,6 +19,9 @@ import {
   buildGroundedIdeas,
 } from './trails.js';
 import { buildItinerary } from '../src/lib/scoring.js';
+import { groqChatJson, getAiStatus, resolveGroqModelCandidates, pickBestGroqModel } from './groq.js';
+
+export { getAiStatus };
 
 function normalizeWeights(weights = {}) {
   const entries = Object.entries(weights);
@@ -115,34 +118,9 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
   return { destination: enriched, features, noVerifiedBackpacking };
 }
 
-/**
- * When GROQ_API_KEY or OPENAI_API_KEY is set, AI does final itinerary composition
- * from the retrieved, cleaned facts (routes, segments, attractions, transport).
- *
- * Returns { itinerary, error }. error is a safe public reason (never includes secrets).
- * Previously returned null on any failure with no reason — that made aiUsed:false opaque.
- *
- * Common failure modes we now surface:
- * - day-count mismatch (model returned fewer/more days than the draft)
- * - HTTP / model errors (deprecated model names, JSON mode issues)
- * - timeout / parse failures
- */
-export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, features = null) {
-  const key = process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY;
-  if (!key) return { itinerary: null, error: null };
-
-  const useGroq = Boolean(process.env.GROQ_API_KEY);
-  const endpoint = useGroq
-    ? 'https://api.groq.com/openai/v1/chat/completions'
-    : 'https://api.openai.com/v1/chat/completions';
-  // Prefer a current Groq model; llama-3.1-8b-instant is often rate-limited or retired.
-  const model = useGroq
-    ? process.env.GROQ_MODEL || 'llama-3.3-70b-versatile'
-    : process.env.OPENAI_MODEL || 'gpt-4o-mini';
-  const aiTimeoutMs = Number(process.env.AI_TIMEOUT_MS) || 12000;
-
+function buildAiFacts(dest, prefs, baseItinerary, features) {
   const bpRoute = (dest.routes || []).find((r) => r.activity === 'backpacking');
-  const facts = {
+  return {
     destination: dest.name,
     region: dest.region,
     nights: prefs.nights,
@@ -185,15 +163,10 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
         : null,
     })),
   };
+}
 
-  const prompt = {
-    model,
-    temperature: 0.3,
-    response_format: { type: 'json_object' },
-    messages: [
-      {
-        role: 'system',
-        content: `You compose the final day-by-day vacation itinerary from retrieved facts only.
+function itinerarySystemPrompt(dayCount) {
+  return `You compose the final day-by-day vacation itinerary from retrieved facts only.
 Rules:
 - Use ONLY place names, trails, camps, and attractions present in the facts.
 - Do not invent Camp 1/Camp 2 or landmarks outside the lists.
@@ -202,31 +175,99 @@ Rules:
 - For backpacking days that include a segment, keep start/end/sleep/distance/elevation from that segment; you may improve titles and tips.
 - Transport tips: at most 1 short line using the provided transport blurb (airport IATA + drive/shuttle).
 - Return ONLY valid JSON (no markdown): { "days": [ { "day":1, "title":"", "focus":"", "items":[""], "tips":[""] } ] }
-- The "days" array MUST have exactly ${baseItinerary.length} entries (day 1..${baseItinerary.length}).`,
-      },
-      {
-        role: 'user',
-        content: JSON.stringify(facts),
-      },
-    ],
-  };
+- The "days" array MUST have exactly ${dayCount} entries (day 1..${dayCount}).`;
+}
 
+function mergeAiDays(parsed, baseItinerary) {
+  if (!Array.isArray(parsed?.days) || !parsed.days.length) {
+    return { itinerary: null, error: 'groq_missing_days_array' };
+  }
+
+  const daysIn = parsed.days.slice(0, baseItinerary.length);
+  while (daysIn.length < baseItinerary.length) {
+    const i = daysIn.length;
+    daysIn.push({
+      day: i + 1,
+      title: baseItinerary[i]?.title,
+      focus: baseItinerary[i]?.focus,
+      items: baseItinerary[i]?.items,
+      tips: baseItinerary[i]?.tips,
+    });
+  }
+
+  const itinerary = daysIn.map((d, i) => ({
+    ...baseItinerary[i],
+    title: d.title || baseItinerary[i]?.title,
+    items: Array.isArray(d.items) && d.items.length ? d.items : baseItinerary[i]?.items,
+    tips: Array.isArray(d.tips) ? d.tips : baseItinerary[i]?.tips,
+    day: i + 1,
+    segment: baseItinerary[i]?.segment || null,
+    route: baseItinerary[i]?.route || null,
+    routeMeta: baseItinerary[i]?.routeMeta || null,
+    focus: d.focus || baseItinerary[i]?.focus || 'sightseeing',
+  }));
+
+  const notes = [];
+  if (parsed.days.length !== baseItinerary.length) {
+    notes.push(`day_count_adjusted (${parsed.days.length}→${baseItinerary.length})`);
+  }
+  return { itinerary, error: notes.length ? notes.join('; ') : null };
+}
+
+/**
+ * When GROQ_API_KEY or OPENAI_API_KEY is set, AI does final itinerary composition
+ * from the retrieved, cleaned facts (routes, segments, attractions, transport).
+ *
+ * Returns { itinerary, error, model }. error is a safe public reason (never includes secrets).
+ */
+export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, features = null) {
+  const key = process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY;
+  if (!key) return { itinerary: null, error: null, model: null };
+
+  const useGroq = Boolean(process.env.GROQ_API_KEY);
+  const aiTimeoutMs = Number(process.env.AI_TIMEOUT_MS) || 12000;
+  const facts = buildAiFacts(dest, prefs, baseItinerary, features);
+  const messages = [
+    { role: 'system', content: itinerarySystemPrompt(baseItinerary.length) },
+    { role: 'user', content: JSON.stringify(facts) },
+  ];
+
+  if (useGroq) {
+    const result = await groqChatJson({ messages, timeoutMs: aiTimeoutMs });
+    if (!result.ok) {
+      return { itinerary: null, error: result.error, model: result.model };
+    }
+    const merged = mergeAiDays(result.parsed, baseItinerary);
+    const notes = [result.note, merged.error].filter(Boolean);
+    return {
+      itinerary: merged.itinerary,
+      error: notes.length ? notes.join('; ') : null,
+      model: result.model,
+    };
+  }
+
+  // OpenAI path (optional)
+  const model = process.env.OPENAI_MODEL || 'gpt-4o-mini';
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), aiTimeoutMs);
   try {
-    const res = await fetch(endpoint, {
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${key}`,
         'Content-Type': 'application/json',
         'User-Agent': USER_AGENT,
       },
-      body: JSON.stringify(prompt),
+      body: JSON.stringify({
+        model,
+        temperature: 0.3,
+        response_format: { type: 'json_object' },
+        messages,
+      }),
       signal: ctrl.signal,
     });
     const rawText = await res.text();
     if (!res.ok) {
-      // Never echo Authorization or the key; status + short body snippet only.
       let detail = `HTTP ${res.status}`;
       try {
         const errJson = JSON.parse(rawText);
@@ -235,72 +276,30 @@ Rules:
       } catch {
         if (rawText) detail = `HTTP ${res.status}: ${rawText.slice(0, 120)}`;
       }
-      return { itinerary: null, error: `groq_request_failed (${model}): ${detail}` };
+      return { itinerary: null, error: `openai_request_failed (${model}): ${detail}`, model };
     }
-
     let data;
     try {
       data = JSON.parse(rawText);
     } catch {
-      return { itinerary: null, error: 'groq_response_not_json' };
+      return { itinerary: null, error: 'openai_response_not_json', model };
     }
-
-    let text = data.choices?.[0]?.message?.content || '';
-    if (!text) {
-      return { itinerary: null, error: 'groq_empty_content' };
-    }
-    // Strip accidental markdown fences
-    text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-
+    const text = data.choices?.[0]?.message?.content || '';
+    if (!text) return { itinerary: null, error: 'openai_empty_content', model };
     let parsed;
     try {
-      parsed = JSON.parse(text);
+      parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim());
     } catch {
-      return { itinerary: null, error: 'groq_content_json_parse_failed' };
+      return { itinerary: null, error: 'openai_content_json_parse_failed', model };
     }
-
-    if (!Array.isArray(parsed.days) || !parsed.days.length) {
-      return { itinerary: null, error: 'groq_missing_days_array' };
-    }
-
-    // Normalize to exact draft length (pad from draft / trim) instead of discarding.
-    const daysIn = parsed.days.slice(0, baseItinerary.length);
-    while (daysIn.length < baseItinerary.length) {
-      const i = daysIn.length;
-      daysIn.push({
-        day: i + 1,
-        title: baseItinerary[i]?.title,
-        focus: baseItinerary[i]?.focus,
-        items: baseItinerary[i]?.items,
-        tips: baseItinerary[i]?.tips,
-      });
-    }
-
-    const itinerary = daysIn.map((d, i) => ({
-      ...baseItinerary[i],
-      title: d.title || baseItinerary[i]?.title,
-      items: Array.isArray(d.items) && d.items.length ? d.items : baseItinerary[i]?.items,
-      tips: Array.isArray(d.tips) ? d.tips : baseItinerary[i]?.tips,
-      day: i + 1,
-      segment: baseItinerary[i]?.segment || null,
-      route: baseItinerary[i]?.route || null,
-      routeMeta: baseItinerary[i]?.routeMeta || null,
-      focus: d.focus || baseItinerary[i]?.focus || 'sightseeing',
-    }));
-
-    const mismatch =
-      parsed.days.length !== baseItinerary.length
-        ? `day_count_adjusted (${parsed.days.length}→${baseItinerary.length})`
-        : null;
-
-    return { itinerary, error: mismatch };
+    const merged = mergeAiDays(parsed, baseItinerary);
+    return { itinerary: merged.itinerary, error: merged.error, model };
   } catch (err) {
     const reason =
       err?.name === 'AbortError'
-        ? `groq_timeout (${aiTimeoutMs}ms)`
-        : `groq_exception: ${String(err.message || err).slice(0, 160)}`;
-    console.warn('AI enrich skipped', reason);
-    return { itinerary: null, error: reason };
+        ? `openai_timeout (${aiTimeoutMs}ms)`
+        : `openai_exception: ${String(err.message || err).slice(0, 160)}`;
+    return { itinerary: null, error: reason, model };
   } finally {
     clearTimeout(timer);
   }
@@ -348,17 +347,25 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
   // Surface failure reasons only when AI did not compose; never include secrets.
   const aiError = aiUsed ? null : aiResult?.error || null;
 
+  let aiModel = aiResult?.model || null;
+  if (!aiModel && process.env.GROQ_API_KEY) {
+    try {
+      const { candidates, available } = await resolveGroqModelCandidates();
+      aiModel = pickBestGroqModel(candidates, available);
+    } catch {
+      aiModel = process.env.GROQ_MODEL || null;
+    }
+  } else if (!aiModel && process.env.OPENAI_API_KEY) {
+    aiModel = process.env.OPENAI_MODEL || 'gpt-4o-mini';
+  }
+
   return {
     destination: dest,
     itinerary: aiDays || itinerary,
     aiUsed,
     aiAvailable: Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY),
     aiError,
-    aiModel: process.env.GROQ_API_KEY
-      ? process.env.GROQ_MODEL || 'llama-3.3-70b-versatile'
-      : process.env.OPENAI_API_KEY
-        ? process.env.OPENAI_MODEL || 'gpt-4o-mini'
-        : null,
+    aiModel,
     noVerifiedRouteNote: dest.noVerifiedRouteNote || null,
     elapsedMs: Date.now() - started,
   };

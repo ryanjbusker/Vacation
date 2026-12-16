@@ -1,4 +1,4 @@
-import { handleDiscoverRequest, buildGroundedItinerary } from './server/discover.js';
+import { handleDiscoverRequest, buildGroundedItinerary, getAiStatus } from './server/discover.js';
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -36,7 +36,7 @@ export function discoverApiPlugin() {
           if (req.method === 'OPTIONS' && req.url?.startsWith('/api/')) {
             res.statusCode = 204;
             res.setHeader('Access-Control-Allow-Origin', '*');
-            res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+            res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
             res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
             return res.end();
           }
@@ -52,6 +52,11 @@ export function discoverApiPlugin() {
             const { destination, prefs } = body;
             if (!destination) return send(res, 400, { error: 'Missing destination' });
             const result = await buildGroundedItinerary(destination, prefs || {});
+            return send(res, 200, result);
+          }
+
+          if ((req.url === '/api/ai-status' || req.url?.startsWith('/api/ai-status?')) && req.method === 'GET') {
+            const result = await getAiStatus();
             return send(res, 200, result);
           }
 
