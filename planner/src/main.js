@@ -758,38 +758,112 @@ async function buildItineraryForItem(item) {
 
 let suggestTimer = null;
 
+function patchPlaceSuggestions(suggestions, { loading = false, error = null } = {}) {
+  const wrap = document.querySelector('[data-place-search]');
+  if (!wrap) return;
+
+  let status = wrap.querySelector('.place-search-status');
+  if (loading) {
+    if (!status) {
+      status = document.createElement('p');
+      status.className = 'place-search-status';
+      status.setAttribute('role', 'status');
+      const row = wrap.querySelector('.place-search-row');
+      row?.after(status);
+    }
+    status.textContent = 'Looking up places…';
+  } else {
+    status?.remove();
+  }
+
+  let errEl = wrap.querySelector('.error-line');
+  if (error) {
+    if (!errEl) {
+      errEl = document.createElement('p');
+      errEl.className = 'error-line';
+      wrap.appendChild(errEl);
+    }
+    errEl.textContent = error;
+  } else {
+    errEl?.remove();
+  }
+
+  let list = wrap.querySelector('.place-suggest');
+  if (!suggestions?.length) {
+    list?.remove();
+    const input = wrap.querySelector('#place-search');
+    if (input) input.setAttribute('aria-expanded', 'false');
+    return;
+  }
+
+  if (!list) {
+    list = document.createElement('ul');
+    list.className = 'place-suggest';
+    list.id = 'place-search-list';
+    list.setAttribute('role', 'listbox');
+    wrap.appendChild(list);
+  }
+
+  list.innerHTML = suggestions
+    .map(
+      (s, i) => `
+      <li role="option">
+        <button type="button" class="place-suggest-item" data-action="lookup-pick" data-index="${i}">
+          <strong>${escapeHtml(s.title || s.wikiTitle)}</strong>
+          <span>${escapeHtml(s.description || s.kind || '')}</span>
+        </button>
+      </li>`,
+    )
+    .join('');
+
+  const input = wrap.querySelector('#place-search');
+  if (input) input.setAttribute('aria-expanded', 'true');
+
+  list.querySelectorAll('[data-action="lookup-pick"]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.index);
+      const s = state.placeSearch.suggestions[idx];
+      if (!s) return;
+      state.placeSearch.query = s.title || s.wikiTitle;
+      resolveLookup({
+        wikiTitle: s.wikiTitle || s.title,
+        kind: s.kind,
+        qid: s.qid,
+      });
+    });
+  });
+}
+
 async function fetchSuggestions(query) {
-  const requested = String(query || '');
-  const q = requested.trim();
+  const q = String(query || '').trim();
   // Never overwrite state.placeSearch.query here — the input handler owns it.
-  // A stale debounce must not clobber characters typed after the timer started.
+  // Do not full-render while typing; patch the suggestion list in place so the
+  // input element (and focus/caret) stay intact.
   if (q.length < 2) {
     if (state.placeSearch.query.trim() !== q) return;
     state.placeSearch.suggestions = [];
     state.placeSearch.open = false;
     state.placeSearch.loading = false;
-    render();
+    patchPlaceSuggestions([]);
     return;
   }
   state.placeSearch.loading = true;
   state.placeSearch.open = true;
   state.placeSearch.error = null;
-  render();
+  patchPlaceSuggestions(state.placeSearch.suggestions, { loading: true });
   try {
     const data = await lookupPlace({ query: q, suggestOnly: true });
-    // Drop if the user kept typing (or cleared) while we were in flight
     if (state.placeSearch.query.trim() !== q) return;
     state.placeSearch.suggestions = data.suggestions || [];
     state.placeSearch.open = true;
+    state.placeSearch.loading = false;
+    patchPlaceSuggestions(state.placeSearch.suggestions);
   } catch (err) {
     if (state.placeSearch.query.trim() !== q) return;
     state.placeSearch.error = err.message || 'Search failed';
     state.placeSearch.suggestions = [];
-  } finally {
-    if (state.placeSearch.query.trim() === q) {
-      state.placeSearch.loading = false;
-      render();
-    }
+    state.placeSearch.loading = false;
+    patchPlaceSuggestions([], { error: state.placeSearch.error });
   }
 }
 
