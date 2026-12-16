@@ -1,0 +1,38 @@
+# Publish layout:
+#   /              → Colorado Springs trip page (site/index.html)
+#   /planner/      → built WanderWeight Vite app (site/planner/)
+#   /api/*         → Netlify functions
+
+[build]
+  command = "bash scripts/netlify-build.sh"
+  publish = "site"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+  included_files = ["planner/server/**", "planner/src/data/destinations.js"]
+
+# Pretty URL without trailing slash → built index (do NOT force /planner/ → /planner/,
+# which Netlify treats as a redirect loop when trailing slashes are normalized).
+[[redirects]]
+  from = "/planner"
+  to = "/planner/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/api/discover"
+  to = "/.netlify/functions/discover"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/itinerary"
+  to = "/.netlify/functions/itinerary"
+  status = 200
+  force = true
+
+# SPA fallback only when the asset/file is missing (no force → real assets win)
+[[redirects]]
+  from = "/planner/*"
+  to = "/planner/index.html"
+  status = 200

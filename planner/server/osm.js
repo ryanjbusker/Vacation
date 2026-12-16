@@ -1,0 +1,236 @@
+/**
+ * OpenStreetMap Overpass helpers — named hiking routes, trailheads, camps.
+ * Uses multiple public mirrors with backoff (no API key).
+ */
+
+import { USER_AGENT } from './wikidata.js';
+
+const OVERPASS_MIRRORS = [
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+  'https://overpass-api.de/api/interpreter',
+];
+
+function bboxAround(lat, lon, padDeg = 0.18) {
+  return {
+    south: lat - padDeg,
+    west: lon - padDeg,
+    north: lat + padDeg,
+    east: lon + padDeg,
+  };
+}
+
+/** Miles between two WGS84 points */
+export function haversineMi(a, b) {
+  if (a?.lat == null || b?.lat == null) return Infinity;
+  const R = 3958.8;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLon = toRad(b.lon - a.lon);
+  const lat1 = toRad(a.lat);
+  const lat2 = toRad(b.lat);
+  const h =
+    Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+
+function padForPlace(nameHint = '') {
+  const n = nameHint.toLowerCase();
+  // Keep OSM pulls inside ~10–15 mi of the park/city center
+  if (n.includes('yosemite')) return 0.16; // ~11 mi
+  if (n.includes('smoky') || n.includes('smokies')) return 0.2;
+  if (n.includes('zion') || n.includes('banff')) return 0.18;
+  return 0.14;
+}
+
+async function postOverpass(query, timeoutMs = 55000) {
+  let lastErr;
+  // Prefer the reliable mirror; retry it once before falling back.
+  const mirrors = [...OVERPASS_MIRRORS, OVERPASS_MIRRORS[0]];
+  for (const mirror of mirrors) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(mirror, {
+        method: 'POST',
+        headers: {
+          'User-Agent': USER_AGENT,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: `data=${encodeURIComponent(query)}`,
+        signal: ctrl.signal,
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        lastErr = new Error(`Overpass ${res.status} @ ${mirror}`);
+        continue;
+      }
+      if (/^\s*</.test(text)) {
+        lastErr = new Error(`Overpass HTML @ ${mirror}`);
+        continue;
+      }
+      try {
+        return JSON.parse(text);
+      } catch {
+        lastErr = new Error(`Overpass non-JSON @ ${mirror}`);
+        continue;
+      }
+    } catch (err) {
+      lastErr = err;
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  throw lastErr || new Error('All Overpass mirrors failed');
+}
+
+const osmCache = new Map();
+const OSM_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function parseDistanceKm(raw) {
+  if (raw == null) return null;
+  const s = String(raw).trim().toLowerCase();
+  const m = s.match(/([\d.]+)/);
+  if (!m) return null;
+  let n = Number(m[1]);
+  if (!Number.isFinite(n)) return null;
+  if (s.includes('mi')) n *= 1.60934;
+  return n;
+}
+
+function parseAscentM(raw) {
+  if (raw == null) return null;
+  const s = String(raw).trim().toLowerCase();
+  const m = s.match(/([\d.]+)/);
+  if (!m) return null;
+  let n = Number(m[1]);
+  if (!Number.isFinite(n)) return null;
+  if (s.includes('ft')) n *= 0.3048;
+  return n;
+}
+
+/**
+ * Query OSM around a lat/lon for hiking routes, path ways, trailheads, camps.
+ */
+export async function fetchOsmTrailFeatures({ lat, lon, nameHint = '' }) {
+  if (lat == null || lon == null) return { routes: [], trailheads: [], camps: [] };
+  const cacheKey = `${Number(lat).toFixed(2)},${Number(lon).toFixed(2)}:${nameHint}`;
+  const cached = osmCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < OSM_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const origin = { lat: Number(lat), lon: Number(lon) };
+  const maxMi = nameHint.toLowerCase().includes('yosemite') ? 14 : 12;
+  const b = bboxAround(origin.lat, origin.lon, padForPlace(nameHint));
+  const box = `${b.south},${b.west},${b.north},${b.east}`;
+
+  const routeQuery = `
+[out:json][timeout:45];
+(
+  relation["route"="hiking"]["name"](${box});
+  relation["route"="foot"]["name"](${box});
+  way["highway"~"path|footway"]["name"]["sac_scale"](${box});
+);
+out tags center 60;
+`;
+  const accessQuery = `
+[out:json][timeout:45];
+(
+  node["highway"="trailhead"]["name"](${box});
+  node["information"="trailhead"]["name"](${box});
+  node["tourism"="camp_site"]["name"](${box});
+  node["tourism"="alpine_hut"]["name"](${box});
+  node["tourism"="wilderness_hut"]["name"](${box});
+);
+out tags center 60;
+`;
+
+  try {
+    const [routeData, accessData] = await Promise.all([
+      postOverpass(routeQuery),
+      postOverpass(accessQuery),
+    ]);
+    const elements = [...(routeData.elements || []), ...(accessData.elements || [])];
+    const routes = [];
+    const trailheads = [];
+    const camps = [];
+
+    for (const el of elements) {
+      const tags = el.tags || {};
+      const n = tags.name;
+      if (!n) continue;
+      const center = el.center || { lat: el.lat, lon: el.lon };
+      if (el.type === 'relation' || tags.route === 'hiking' || tags.route === 'foot') {
+        const km = parseDistanceKm(tags.distance || tags.length);
+        const ascentM = parseAscentM(tags.ascent || tags.ele);
+        routes.push({
+          source: 'osm',
+          name: n,
+          kind: 'route',
+          distanceMi: km != null ? Math.round((km / 1.60934) * 10) / 10 : null,
+          elevationFt: ascentM != null ? Math.round(ascentM / 0.3048) : null,
+          difficulty: tags.sac_scale || tags.difficulty || null,
+          lat: center.lat,
+          lon: center.lon,
+          osmId: el.id,
+        });
+      } else if (tags.highway === 'path' || tags.highway === 'footway') {
+        routes.push({
+          source: 'osm',
+          name: n,
+          kind: 'path',
+          distanceMi: null,
+          elevationFt: null,
+          difficulty: tags.sac_scale || null,
+          lat: center.lat,
+          lon: center.lon,
+          osmId: el.id,
+        });
+      } else if (tags.highway === 'trailhead' || tags.information === 'trailhead') {
+        trailheads.push({ source: 'osm', name: n, lat: center.lat, lon: center.lon });
+      } else if (
+        tags.tourism === 'camp_site' ||
+        tags.tourism === 'alpine_hut' ||
+        tags.tourism === 'wilderness_hut'
+      ) {
+        camps.push({
+          source: 'osm',
+          name: n,
+          kind: tags.tourism,
+          lat: center.lat,
+          lon: center.lon,
+        });
+      }
+    }
+
+    const dedupe = (arr) => {
+      const seen = new Set();
+      return arr.filter((x) => {
+        const k = x.name.toLowerCase();
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+    };
+
+    const near = (arr) =>
+      dedupe(arr)
+        .map((x) => ({ ...x, distanceFromCenterMi: haversineMi(origin, x) }))
+        .filter((x) => x.distanceFromCenterMi <= maxMi)
+        .sort((a, b) => a.distanceFromCenterMi - b.distanceFromCenterMi);
+
+    const value = {
+      routes: near(routes).sort((a, b) => (b.distanceMi || 0) - (a.distanceMi || 0)),
+      trailheads: near(trailheads),
+      camps: near(camps),
+      origin,
+      maxMi,
+    };
+    osmCache.set(cacheKey, { at: Date.now(), value });
+    return value;
+  } catch (err) {
+    console.warn('OSM fetch failed', err.message);
+    if (cached?.value) return cached.value;
+    return { routes: [], trailheads: [], camps: [], error: err.message };
+  }
+}
