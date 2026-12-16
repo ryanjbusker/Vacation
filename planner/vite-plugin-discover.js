@@ -1,4 +1,9 @@
-import { handleDiscoverRequest, buildGroundedItinerary, getAiStatus } from './server/discover.js';
+import {
+  handleDiscoverRequest,
+  handleLookupRequest,
+  buildGroundedItinerary,
+  getAiStatus,
+} from './server/discover.js';
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -58,6 +63,13 @@ export function discoverApiPlugin() {
           if ((req.url === '/api/ai-status' || req.url?.startsWith('/api/ai-status?')) && req.method === 'GET') {
             const result = await getAiStatus();
             return send(res, 200, result);
+          }
+
+          if (req.url === '/api/lookup' && req.method === 'POST') {
+            const body = await readBody(req);
+            const result = await handleLookupRequest(body);
+            const status = result.error && !result.destination ? 404 : 200;
+            return send(res, status, result);
           }
 
           return next();

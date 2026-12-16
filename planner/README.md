@@ -18,6 +18,7 @@ The Vite dev server mounts:
 
 - `POST /api/discover` — live destination discovery (Wikidata + Wikipedia photos)
 - `POST /api/itinerary` — trail-grounded itinerary; optional AI final composition if a key is set
+- `POST /api/lookup` — search a place by name (`{ query }` or `{ wikiTitle }`); `{ suggestOnly: true }` for autocomplete
 - `GET /api/ai-status` — which AI model would be used + available Groq model ids (never the key)
 
 Production build (local):
@@ -33,7 +34,7 @@ The repo root stays the Colorado Springs trip page. Netlify builds the planner a
 
 - Build command: `bash scripts/netlify-build.sh` (see `netlify.toml`)
 - Publish directory: `site/` (root `index.html` + `site/planner/` from Vite `dist`)
-- Functions: `/api/discover`, `/api/itinerary`, `/api/ai-status` → `netlify/functions/*`
+- Functions: `/api/discover`, `/api/itinerary`, `/api/lookup`, `/api/ai-status` → `netlify/functions/*`
 
 On Netlify, Vite `base` is `/planner/` so JS/CSS/images load correctly from the subpath.
 ## How discovery & itineraries work

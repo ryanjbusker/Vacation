@@ -12,6 +12,75 @@ export function normalizeWeights(weights) {
   return Object.fromEntries(entries.map(([k, v]) => [k, (Number(v) / sum) * 100]));
 }
 
+const ACTIVITY_IDS = ['sightseeing', 'hiking', 'outdoors', 'city', 'backpacking'];
+
+/**
+ * Invert a destination's activity profile into slider weights + region + budget band.
+ * Uses the same normalizeWeights / scoreDestination model as the recommender.
+ */
+export function suggestPrefsForDestination(dest, nights = 4) {
+  const nightsSafe = Math.max(1, Math.min(14, Number(nights) || 4));
+  const scores = dest?.scores || {};
+  const raw = {};
+  for (const id of ACTIVITY_IDS) {
+    const s = Number(scores[id]) || 0;
+    // Soft-threshold: keep profile shape but drop near-zeros so sliders stay readable
+    raw[id] = s >= 18 ? s : s > 0 ? Math.max(5, Math.round(s / 2)) : 0;
+  }
+  if (Object.values(raw).every((v) => v <= 0)) {
+    for (const id of ACTIVITY_IDS) raw[id] = 20;
+  }
+
+  const normalized = normalizeWeights(raw);
+  // Round to slider steps of 5, then re-normalize
+  const stepped = {};
+  for (const id of ACTIVITY_IDS) {
+    stepped[id] = Math.round((normalized[id] || 0) / 5) * 5;
+  }
+  if (Object.values(stepped).every((v) => v <= 0)) stepped.sightseeing = 100;
+  const weights = normalizeWeights(stepped);
+  const weightsForSliders = Object.fromEntries(
+    ACTIVITY_IDS.map((id) => [id, Math.round(weights[id] || 0)]),
+  );
+
+  const region =
+    dest.country === 'US' ? 'US' : dest.country === 'INTL' ? 'INTL' : 'ANY';
+
+  const cost = estimateTripCost(dest, nightsSafe);
+  // Sensible budget band: estimated total + ~15%, rounded to $100
+  const budget = Math.max(400, Math.ceil((cost.total * 1.15) / 100) * 100);
+
+  const prefs = {
+    budget,
+    region,
+    nights: nightsSafe,
+    weights: weightsForSliders,
+  };
+
+  const scored = scoreDestination(dest, prefs);
+  const weightSummary = ACTIVITY_IDS.filter((id) => (weightsForSliders[id] || 0) >= 5)
+    .sort((a, b) => weightsForSliders[b] - weightsForSliders[a])
+    .slice(0, 4)
+    .map((id) => {
+      const label = id === 'city' ? 'City' : id.charAt(0).toUpperCase() + id.slice(1);
+      return `${label} ${weightsForSliders[id]}%`;
+    })
+    .join(' / ');
+
+  const regionLabel = region === 'US' ? 'US' : region === 'INTL' ? 'International' : 'Anywhere';
+
+  return {
+    prefs,
+    match: scored?.match ?? null,
+    why: scored?.why || [],
+    cost: scored?.cost || cost,
+    budgetNote: scored?.budgetNote || null,
+    weightSummary,
+    regionLabel,
+    blurb: `${weightSummary}, ${regionLabel}, ~$${budget.toLocaleString('en-US')} budget`,
+  };
+}
+
 /** N nights of lodging → N+1 calendar days on the itinerary. */
 export function tripDayCount(nights) {
   return Math.max(1, Number(nights) || 1) + 1;
@@ -105,8 +174,15 @@ export function scoreDestination(dest, prefs) {
     routeFit = 90;
     routeNote = 'Strong trail & outdoors options';
   } else if (outdoorFocus >= 40) {
-    routeFit = 50;
-    routeNote = 'More city/sightseeing than trail-focused';
+    const outdoorProfile =
+      (dest.scores?.hiking || 0) + (dest.scores?.outdoors || 0) + (dest.scores?.backpacking || 0);
+    if (outdoorProfile >= 150) {
+      routeFit = 75;
+      routeNote = 'Strong outdoors profile — trails will be grounded when available';
+    } else {
+      routeFit = 50;
+      routeNote = 'More city/sightseeing than trail-focused';
+    }
   }
 
   const match = activityScore * 0.7 + budgetFit * 0.2 + routeFit * 0.1;

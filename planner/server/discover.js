@@ -11,6 +11,8 @@ import {
   cityCandidates,
   parkSeedCandidates,
   mapCandidateToDestination,
+  searchPlaceSuggestions,
+  resolvePlaceCandidate,
   USER_AGENT,
 } from './wikidata.js';
 import {
@@ -18,7 +20,7 @@ import {
   buildGroundedRoutes,
   buildGroundedIdeas,
 } from './trails.js';
-import { buildItinerary } from '../src/lib/scoring.js';
+import { buildItinerary, suggestPrefsForDestination } from '../src/lib/scoring.js';
 import { groqChatJson, getAiStatus, resolveGroqModelCandidates, pickBestGroqModel } from './groq.js';
 
 export { getAiStatus };
@@ -473,4 +475,153 @@ export async function handleDiscoverRequest(body = {}) {
     weights: body.weights || {},
   };
   return discoverDestinations(prefs);
+}
+
+const CURATED_STOP = new Set([
+  'national',
+  'park',
+  'the',
+  'and',
+  'of',
+  'de',
+  'del',
+  'la',
+  'el',
+  'san',
+  'santa',
+  'mount',
+  'mountain',
+  'mountains',
+  'city',
+  'coast',
+]);
+
+function findCuratedMatch(queryOrTitle) {
+  const q = String(queryOrTitle || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!q) return null;
+
+  const scored = CURATED.map((d) => {
+    const name = d.name.toLowerCase();
+    const region = String(d.region || '').toLowerCase();
+    let score = 0;
+    if (name === q) score = 100;
+    else if (name.startsWith(q) || q.startsWith(name)) score = 90;
+    else if (name.includes(q) || q.includes(name)) score = 80;
+    else {
+      const tokens = q.split(' ').filter((t) => t.length > 2 && !CURATED_STOP.has(t));
+      if (!tokens.length) return { dest: d, score: 0 };
+      const hits = tokens.filter((t) => name.includes(t)).length;
+      // Require at least one distinctive token hit (not only "national"/"park")
+      if (hits === tokens.length && hits >= 1) score = 75;
+      else if (hits >= 1) score = 50 + hits * 10;
+      // Region-only hits are not enough to claim a curated match
+      if (!hits && tokens.some((t) => region.includes(t))) score = 20;
+    }
+    return { dest: d, score };
+  })
+    .filter((x) => x.score >= 70)
+    .sort((a, b) => b.score - a.score);
+
+  return scored[0]?.dest || null;
+}
+
+/**
+ * POST /api/lookup
+ * - { query, suggestOnly: true } → { suggestions }
+ * - { query } | { wikiTitle } → { destination, suggested, meta } (discover-shaped destination)
+ */
+export async function handleLookupRequest(body = {}) {
+  const started = Date.now();
+  const query = String(body.query || '').trim();
+  const wikiTitle = String(body.wikiTitle || '').trim();
+  const nights = Math.max(1, Math.min(14, Number(body.nights) || 4));
+  const suggestOnly = Boolean(body.suggestOnly);
+
+  if (!query && !wikiTitle) {
+    return { error: 'Missing query', suggestions: [], destinations: [] };
+  }
+
+  if (suggestOnly || (query && !wikiTitle && query.length < 3 && !body.resolve)) {
+    const suggestions = await searchPlaceSuggestions(query || wikiTitle, {
+      limit: 8,
+      timeoutMs: 8000,
+    });
+    // Also surface curated name hits at the top
+    const curatedHits = CURATED.filter((d) =>
+      d.name.toLowerCase().includes((query || '').toLowerCase()),
+    )
+      .slice(0, 3)
+      .map((d) => ({
+        title: d.name,
+        wikiTitle: d.name,
+        description: d.short || d.region,
+        kind: d.kind || (d.scores?.city >= 70 ? 'city' : 'park'),
+        curatedId: d.id,
+      }));
+
+    const merged = [];
+    const seen = new Set();
+    for (const s of [...curatedHits, ...suggestions]) {
+      const key = (s.wikiTitle || s.title || '').toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      merged.push(s);
+    }
+
+    return {
+      suggestions: merged.slice(0, 8),
+      meta: { elapsedMs: Date.now() - started, mode: 'suggest' },
+    };
+  }
+
+  // Prefer curated when the typed name clearly matches a seed place
+  const curated = findCuratedMatch(wikiTitle || query);
+  let destination = null;
+
+  if (curated && (!wikiTitle || curated.name.toLowerCase().includes(wikiTitle.toLowerCase().split(',')[0]) || wikiTitle.toLowerCase().includes(curated.name.toLowerCase().split(',')[0]))) {
+    destination = { ...curated, live: false, source: 'curated' };
+  }
+
+  if (!destination) {
+    const candidate = await resolvePlaceCandidate({
+      query: wikiTitle ? undefined : query,
+      wikiTitle: wikiTitle || undefined,
+      qid: body.qid || null,
+      kind: body.kind || null,
+    });
+    if (!candidate) {
+      return {
+        error: 'No matching place found',
+        suggestions: await searchPlaceSuggestions(query || wikiTitle, { limit: 6, timeoutMs: 8000 }),
+        destinations: [],
+        meta: { elapsedMs: Date.now() - started },
+      };
+    }
+    destination = await mapCandidateToDestination(candidate);
+    if (!destination) {
+      return {
+        error: 'Could not enrich that place',
+        suggestions: [],
+        destinations: [],
+        meta: { elapsedMs: Date.now() - started },
+      };
+    }
+  }
+
+  const suggested = suggestPrefsForDestination(destination, nights);
+
+  return {
+    destination,
+    destinations: [destination],
+    suggested,
+    meta: {
+      elapsedMs: Date.now() - started,
+      source: destination.source || (destination.live ? 'live' : 'curated'),
+      aiAvailable: Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY),
+    },
+  };
 }

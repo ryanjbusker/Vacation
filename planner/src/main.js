@@ -6,12 +6,14 @@ import {
   formatMoney,
   normalizeWeights,
   tripDayCount,
+  suggestPrefsForDestination,
+  scoreDestination,
 } from './lib/scoring.js';
 import { assetUrl } from './lib/assets.js';
-import { discoverDestinations, fetchAiItinerary } from './lib/api.js';
+import { discoverDestinations, fetchAiItinerary, lookupPlace } from './lib/api.js';
 
 const state = {
-  step: 'home', // home | prefs | results | itinerary | loading
+  step: 'home', // home | prefs | results | itinerary | loading | lookup
   prefs: {
     budget: 2500,
     region: 'ANY',
@@ -33,6 +35,15 @@ const state = {
   error: null,
   aiUsed: false,
   routeNote: null,
+  placeSearch: {
+    query: '',
+    suggestions: [],
+    open: false,
+    loading: false,
+    error: null,
+  },
+  lookup: null, // { dest, suggested }
+  nightsPrompt: false,
 };
 
 const FEATURED = ['banff', 'zion', 'barcelona', 'patagonia'];
@@ -103,15 +114,30 @@ function render() {
       ${state.step !== 'home' ? renderBrandBar() : ''}
       ${state.step === 'home' ? renderHome() : ''}
       ${state.step === 'prefs' ? renderPrefs() : ''}
+      ${state.step === 'lookup' ? renderLookup() : ''}
       ${state.step === 'loading' ? renderLoading() : ''}
       ${state.step === 'results' ? renderResults() : ''}
       ${state.step === 'itinerary' ? renderItinerary() : ''}
+      ${state.nightsPrompt ? renderNightsPrompt() : ''}
     </div>
   `;
+  const hadSearchFocus = document.activeElement?.id === 'place-search';
+  const caret = hadSearchFocus ? document.activeElement.selectionStart : null;
   bindEvents();
   app.querySelectorAll('img[data-fallback]').forEach((img) => {
     attachImageFallback(img, img.dataset.fallback);
   });
+  // Restore focus only when the search field was already focused (avoid focus→render loops)
+  const searchInput = app.querySelector('#place-search');
+  if (searchInput && hadSearchFocus) {
+    searchInput.focus({ preventScroll: true });
+    const pos = caret ?? searchInput.value.length;
+    try {
+      searchInput.setSelectionRange(pos, pos);
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 function renderLoading() {
@@ -133,7 +159,7 @@ function renderBrandBar() {
     { id: 'results', label: 'Places' },
     { id: 'itinerary', label: 'Itinerary' },
   ];
-  const order = { prefs: 0, results: 1, itinerary: 2 };
+  const order = { prefs: 0, lookup: 0, results: 1, itinerary: 2 };
   const current = order[state.step] ?? 0;
 
   return `
@@ -141,16 +167,74 @@ function renderBrandBar() {
       <button class="btn btn-text" type="button" data-action="home" aria-label="Back to home">
         <h1 class="brand">Wander<em>Weight</em></h1>
       </button>
-      <nav class="step-pills" aria-label="Progress">
-        ${steps
-          .map((s, i) => {
-            const cls = i === current ? 'active' : i < current ? 'done' : '';
-            return `<span class="step-pill ${cls}">${s.label}</span>`;
-          })
-          .join('')}
+      <nav class="brand-nav" aria-label="Primary">
+        <button class="btn btn-nav" type="button" data-action="focus-search">Search a place</button>
+        <div class="step-pills" aria-label="Progress">
+          ${steps
+            .map((s, i) => {
+              const cls = i === current ? 'active' : i < current ? 'done' : '';
+              return `<span class="step-pill ${cls}">${s.label}</span>`;
+            })
+            .join('')}
+        </div>
       </nav>
     </header>
   `;
+}
+
+function renderPlaceSearch({ variant = 'hero' } = {}) {
+  const ps = state.placeSearch;
+  const listId = 'place-search-list';
+  return `
+    <div class="place-search place-search--${variant}" data-place-search>
+      <label class="place-search-label" for="place-search">Search a place</label>
+      <div class="place-search-row">
+        <input
+          id="place-search"
+          type="search"
+          name="place-search"
+          autocomplete="off"
+          placeholder="Yosemite, Kyoto, Amalfi Coast…"
+          value="${escapeAttr(ps.query)}"
+          aria-autocomplete="list"
+          aria-controls="${listId}"
+          aria-expanded="${ps.open && ps.suggestions.length ? 'true' : 'false'}"
+        />
+        <button class="btn btn-primary" type="button" data-action="lookup-submit">Search</button>
+      </div>
+      ${ps.loading ? `<p class="place-search-status" role="status">Looking up places…</p>` : ''}
+      ${ps.error ? `<p class="error-line">${escapeHtml(ps.error)}</p>` : ''}
+      ${
+        ps.open && ps.suggestions.length
+          ? `<ul class="place-suggest" id="${listId}" role="listbox">
+              ${ps.suggestions
+                .map(
+                  (s, i) => `
+                <li role="option">
+                  <button type="button" class="place-suggest-item" data-action="lookup-pick" data-index="${i}">
+                    <strong>${escapeHtml(s.title || s.wikiTitle)}</strong>
+                    <span>${escapeHtml(s.description || s.kind || '')}</span>
+                  </button>
+                </li>`,
+                )
+                .join('')}
+            </ul>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function escapeAttr(str) {
+  return escapeHtml(str).replace(/'/g, '&#39;');
 }
 
 function renderHome() {
@@ -162,9 +246,12 @@ function renderHome() {
       <div class="hero-panel" style="--hero-image: url('${heroBg}')">
         <div class="hero-inner">
           <p class="hero-brand">Wander<em>Weight</em></p>
-          <p class="hero-lead">Tell us your budget, nights, and what matters most — we’ll rank real places and build a day-by-day plan.</p>
+          <p class="hero-lead">Tell us your budget, nights, and what matters most — or search a place you already have in mind.</p>
+          <div class="hero-search-wrap">
+            ${renderPlaceSearch({ variant: 'hero' })}
+          </div>
           <div class="hero-actions">
-            <button class="btn btn-primary" type="button" data-action="start">Plan a trip</button>
+            <button class="btn btn-primary" type="button" data-action="start">Plan by preferences</button>
             <button class="btn btn-ghost" type="button" data-action="start-outdoors">Try outdoors-heavy demo</button>
           </div>
         </div>
@@ -172,7 +259,7 @@ function renderHome() {
 
       <section class="home-section how-section" aria-label="How it works">
         <h2>How it works</h2>
-        <p class="section-lead">Three steps from preferences to a concrete plan. Destinations are pulled live from Wikidata & Wikipedia — no paid keys required.</p>
+        <p class="section-lead">Weight what matters, discover live places, or search one you already know — then get a grounded day-by-day plan.</p>
         <ol class="how-grid">
           <li>
             <span class="how-num">1</span>
@@ -225,9 +312,11 @@ function renderPrefs() {
     <section class="panel active">
       <div class="form-card">
         <h2>Your trip preferences</h2>
-        <p class="sub">Slide what matters most. We’ll use those weights to score destinations.</p>
+        <p class="sub">Slide what matters most — or search a place you already have in mind.</p>
 
-        <div class="form-grid two">
+        ${renderPlaceSearch({ variant: 'panel' })}
+
+        <div class="form-grid two" style="margin-top:1.35rem">
           <div class="field">
             <label for="budget">Total budget (USD)</label>
             <input id="budget" name="budget" type="number" min="200" step="50" value="${budget}" />
@@ -276,6 +365,97 @@ function renderPrefs() {
         </div>
       </div>
     </section>
+  `;
+}
+
+function renderLookup() {
+  const item = state.lookup;
+  if (!item?.dest) {
+    return `
+      <section class="panel active">
+        <div class="form-card">
+          <h2>Search a place</h2>
+          <p class="sub">Type a destination you already have in mind.</p>
+          ${renderPlaceSearch({ variant: 'panel' })}
+          <div class="form-actions">
+            <button class="btn btn-secondary" type="button" data-action="home">Back</button>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  const { dest, suggested } = item;
+  const prefs = suggested.prefs;
+  const weightRows = ACTIVITY_KEYS.map((a) => {
+    const pct = prefs.weights[a.id] || 0;
+    return `
+      <div class="suggest-weight-row">
+        <span>${a.label}</span>
+        <div class="suggest-bar" aria-hidden="true"><i style="width:${pct}%"></i></div>
+        <strong>${pct}%</strong>
+      </div>`;
+  }).join('');
+
+  return `
+    <section class="panel active">
+      <article class="lookup-card">
+        <div class="lookup-media">
+          <img
+            src="${destImage(dest)}"
+            data-fallback="${dest.imageFallback || ''}"
+            alt="${escapeAttr(dest.name)}"
+            width="900"
+            height="600"
+            decoding="async"
+            referrerpolicy="no-referrer"
+          />
+        </div>
+        <div class="lookup-body">
+          <p class="lookup-kicker">Place search</p>
+          <h2>${escapeHtml(dest.name)}</h2>
+          <p class="dest-region">${escapeHtml(dest.region)}</p>
+          <p class="dest-short">${escapeHtml(dest.short || dest.extract?.slice(0, 180) || '')}</p>
+          <div class="suggest-box">
+            <h3>Weights that would recommend this</h3>
+            <p class="suggest-blurb">${escapeHtml(suggested.blurb)}</p>
+            <div class="suggest-weights">${weightRows}</div>
+            <p class="suggest-match"><strong>${suggested.match}%</strong> match at these weights
+              · Est. ${formatMoney(suggested.cost.total)} for ${prefs.nights} nights</p>
+            <ul class="why-list">${(suggested.why || []).map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul>
+            <div class="dest-actions lookup-actions">
+              <button class="btn btn-secondary" type="button" data-action="use-weights">Use these weights</button>
+              <button class="btn btn-primary" type="button" data-action="lookup-itinerary">Build itinerary</button>
+            </div>
+          </div>
+          <div class="form-actions" style="margin-top:1rem">
+            <button class="btn btn-secondary" type="button" data-action="focus-search">Search another</button>
+            <button class="btn btn-secondary" type="button" data-action="prefs">Open preferences</button>
+          </div>
+        </div>
+      </article>
+    </section>
+  `;
+}
+
+function renderNightsPrompt() {
+  const nights = state.prefs.nights || 4;
+  const days = tripDayCount(nights);
+  return `
+    <div class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="nights-prompt-title">
+      <div class="modal-card">
+        <h2 id="nights-prompt-title">How many nights?</h2>
+        <p class="nights-prompt-hint">We’ll plan <strong data-nights-days>${days}</strong> days from your lodging nights, then build a grounded itinerary.</p>
+        <div class="field">
+          <label for="lookup-nights">Number of nights</label>
+          <input id="lookup-nights" type="number" min="1" max="14" value="${nights}" />
+        </div>
+        <div class="form-actions">
+          <button class="btn btn-primary" type="button" data-action="confirm-nights">Continue</button>
+          <button class="btn btn-secondary" type="button" data-action="cancel-nights">Cancel</button>
+        </div>
+      </div>
+    </div>
   `;
 }
 
@@ -529,9 +709,15 @@ async function runSearch() {
 async function selectDestination(id) {
   const item = state.results.find((r) => r.dest.id === id);
   if (!item) return;
+  await buildItineraryForItem(item);
+}
+
+async function buildItineraryForItem(item) {
+  if (!item?.dest) return;
   state.selected = item;
   state.aiUsed = false;
   state.routeNote = null;
+  state.nightsPrompt = false;
   state.loading = true;
   state.loadingMessage = item.dest.live
     ? `Pulling real trails and attractions for ${item.dest.name} from OpenStreetMap, Wikipedia, and Wikivoyage…`
@@ -544,13 +730,11 @@ async function selectDestination(id) {
   try {
     const grounded = await fetchAiItinerary(item.dest, state.prefs);
     if (grounded?.destination) {
-      // Keep match/cost from ranking; swap in trail-grounded destination fields
       state.selected = {
         ...item,
         dest: { ...item.dest, ...grounded.destination },
       };
-      // Also refresh the card in results pool
-      const idx = state.results.findIndex((r) => r.dest.id === id);
+      const idx = state.results.findIndex((r) => r.dest.id === item.dest.id);
       if (idx >= 0) {
         state.results[idx] = { ...state.results[idx], dest: state.selected.dest };
       }
@@ -570,6 +754,220 @@ async function selectDestination(id) {
   state.itinerary = itinerary;
   state.loading = false;
   setStep('itinerary');
+}
+
+let suggestTimer = null;
+
+function patchPlaceSuggestions(suggestions, { loading = false, error = null } = {}) {
+  const wrap = document.querySelector('[data-place-search]');
+  if (!wrap) return;
+
+  let status = wrap.querySelector('.place-search-status');
+  if (loading) {
+    if (!status) {
+      status = document.createElement('p');
+      status.className = 'place-search-status';
+      status.setAttribute('role', 'status');
+      const row = wrap.querySelector('.place-search-row');
+      row?.after(status);
+    }
+    status.textContent = 'Looking up places…';
+  } else {
+    status?.remove();
+  }
+
+  let errEl = wrap.querySelector('.error-line');
+  if (error) {
+    if (!errEl) {
+      errEl = document.createElement('p');
+      errEl.className = 'error-line';
+      wrap.appendChild(errEl);
+    }
+    errEl.textContent = error;
+  } else {
+    errEl?.remove();
+  }
+
+  let list = wrap.querySelector('.place-suggest');
+  if (!suggestions?.length) {
+    list?.remove();
+    const input = wrap.querySelector('#place-search');
+    if (input) input.setAttribute('aria-expanded', 'false');
+    return;
+  }
+
+  if (!list) {
+    list = document.createElement('ul');
+    list.className = 'place-suggest';
+    list.id = 'place-search-list';
+    list.setAttribute('role', 'listbox');
+    wrap.appendChild(list);
+  }
+
+  list.innerHTML = suggestions
+    .map(
+      (s, i) => `
+      <li role="option">
+        <button type="button" class="place-suggest-item" data-action="lookup-pick" data-index="${i}">
+          <strong>${escapeHtml(s.title || s.wikiTitle)}</strong>
+          <span>${escapeHtml(s.description || s.kind || '')}</span>
+        </button>
+      </li>`,
+    )
+    .join('');
+
+  const input = wrap.querySelector('#place-search');
+  if (input) input.setAttribute('aria-expanded', 'true');
+
+  list.querySelectorAll('[data-action="lookup-pick"]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.index);
+      const s = state.placeSearch.suggestions[idx];
+      if (!s) return;
+      state.placeSearch.query = s.title || s.wikiTitle;
+      resolveLookup({
+        wikiTitle: s.wikiTitle || s.title,
+        kind: s.kind,
+        qid: s.qid,
+      });
+    });
+  });
+}
+
+async function fetchSuggestions(query) {
+  const q = String(query || '').trim();
+  // Never overwrite state.placeSearch.query here — the input handler owns it.
+  // Do not full-render while typing; patch the suggestion list in place so the
+  // input element (and focus/caret) stay intact.
+  if (q.length < 2) {
+    if (state.placeSearch.query.trim() !== q) return;
+    state.placeSearch.suggestions = [];
+    state.placeSearch.open = false;
+    state.placeSearch.loading = false;
+    patchPlaceSuggestions([]);
+    return;
+  }
+  state.placeSearch.loading = true;
+  state.placeSearch.open = true;
+  state.placeSearch.error = null;
+  patchPlaceSuggestions(state.placeSearch.suggestions, { loading: true });
+  try {
+    const data = await lookupPlace({ query: q, suggestOnly: true });
+    if (state.placeSearch.query.trim() !== q) return;
+    state.placeSearch.suggestions = data.suggestions || [];
+    state.placeSearch.open = true;
+    state.placeSearch.loading = false;
+    patchPlaceSuggestions(state.placeSearch.suggestions);
+  } catch (err) {
+    if (state.placeSearch.query.trim() !== q) return;
+    state.placeSearch.error = err.message || 'Search failed';
+    state.placeSearch.suggestions = [];
+    state.placeSearch.loading = false;
+    patchPlaceSuggestions([], { error: state.placeSearch.error });
+  }
+}
+
+async function resolveLookup({ query, wikiTitle, kind, qid } = {}) {
+  const q = (wikiTitle || query || state.placeSearch.query || '').trim();
+  if (!q) return;
+  state.placeSearch.open = false;
+  state.placeSearch.loading = false;
+  state.loading = true;
+  state.loadingMessage = `Looking up ${q} on Wikipedia & Wikidata…`;
+  state.error = null;
+  state.step = 'loading';
+  render();
+
+  try {
+    const data = await lookupPlace({
+      query: wikiTitle ? undefined : q,
+      wikiTitle: wikiTitle || undefined,
+      kind: kind || undefined,
+      qid: qid || undefined,
+      nights: state.prefs.nights,
+      resolve: true,
+    });
+    if (!data.destination) {
+      state.placeSearch.error = data.error || 'No matching place found';
+      state.placeSearch.suggestions = data.suggestions || [];
+      state.placeSearch.open = Boolean(data.suggestions?.length);
+      state.placeSearch.query = q;
+      state.loading = false;
+      setStep(state.step === 'prefs' ? 'prefs' : 'home');
+      return;
+    }
+
+    const suggested =
+      data.suggested || suggestPrefsForDestination(data.destination, state.prefs.nights);
+    state.lookup = { dest: data.destination, suggested };
+    state.placeSearch.query = data.destination.name;
+    state.placeSearch.suggestions = [];
+    state.loading = false;
+    setStep('lookup');
+  } catch (err) {
+    state.loading = false;
+    state.placeSearch.error = err.message || 'Lookup failed';
+    setStep('home');
+  }
+}
+
+function useSuggestedWeights() {
+  const suggested = state.lookup?.suggested;
+  if (!suggested?.prefs) return;
+  state.prefs = {
+    ...state.prefs,
+    ...suggested.prefs,
+    weights: { ...suggested.prefs.weights },
+  };
+  setStep('prefs');
+}
+
+function startLookupItinerary() {
+  if (!state.lookup?.dest) return;
+  // Ask for nights if user hasn't explicitly set them on prefs this session —
+  // we always confirm when coming from place search so trip length is intentional.
+  state.nightsPrompt = true;
+  render();
+}
+
+async function confirmLookupNights() {
+  const input = document.querySelector('#lookup-nights');
+  const nights = Math.max(1, Math.min(14, Number(input?.value || state.prefs.nights) || 4));
+  const dest = state.lookup?.dest;
+  if (!dest) {
+    state.nightsPrompt = false;
+    render();
+    return;
+  }
+
+  // Refresh suggested prefs at the chosen nights (budget band scales with trip length)
+  const suggested = suggestPrefsForDestination(dest, nights);
+  state.prefs = {
+    ...state.prefs,
+    nights,
+    budget: suggested.prefs.budget,
+    region: suggested.prefs.region,
+    // Keep current slider weights if user already applied them; else use suggested
+    weights: state.lookup?.weightsApplied
+      ? state.prefs.weights
+      : suggested.prefs.weights,
+  };
+  state.lookup = { ...state.lookup, suggested };
+  state.nightsPrompt = false;
+
+  const scored = scoreDestination(dest, state.prefs);
+  const item = {
+    dest,
+    match: scored?.match ?? suggested.match,
+    cost: scored?.cost ?? suggested.cost,
+    why: scored?.why ?? suggested.why,
+    budgetNote: scored?.budgetNote ?? suggested.budgetNote,
+  };
+  // Ensure results list can navigate back
+  if (!state.results.find((r) => r.dest.id === dest.id)) {
+    state.results = [item, ...state.results];
+  }
+  await buildItineraryForItem(item);
 }
 
 function updateWeightLabels() {
@@ -602,7 +1000,10 @@ function bindEvents() {
   app.querySelectorAll('[data-action]').forEach((el) => {
     el.addEventListener('click', () => {
       const action = el.dataset.action;
-      if (action === 'home') setStep('home');
+      if (action === 'home') {
+        state.nightsPrompt = false;
+        setStep('home');
+      }
       if (action === 'start') setStep('prefs');
       if (action === 'start-outdoors') {
         state.prefs = {
@@ -623,6 +1024,41 @@ function bindEvents() {
       if (action === 'search') runSearch();
       if (action === 'results') setStep('results');
       if (action === 'select') selectDestination(el.dataset.id);
+      if (action === 'focus-search') {
+        state.lookup = null;
+        state.placeSearch.open = true;
+        state.placeSearch.error = null;
+        if (state.step === 'home' || state.step === 'prefs' || state.step === 'lookup') {
+          render();
+        } else {
+          setStep('lookup');
+        }
+      }
+      if (action === 'lookup-submit') {
+        resolveLookup({ query: state.placeSearch.query });
+      }
+      if (action === 'lookup-pick') {
+        const idx = Number(el.dataset.index);
+        const s = state.placeSearch.suggestions[idx];
+        if (s) {
+          state.placeSearch.query = s.title || s.wikiTitle;
+          resolveLookup({
+            wikiTitle: s.wikiTitle || s.title,
+            kind: s.kind,
+            qid: s.qid,
+          });
+        }
+      }
+      if (action === 'use-weights') {
+        if (state.lookup) state.lookup.weightsApplied = true;
+        useSuggestedWeights();
+      }
+      if (action === 'lookup-itinerary') startLookupItinerary();
+      if (action === 'confirm-nights') confirmLookupNights();
+      if (action === 'cancel-nights') {
+        state.nightsPrompt = false;
+        render();
+      }
     });
   });
 
@@ -633,6 +1069,39 @@ function bindEvents() {
   const nightsEl = document.querySelector('#nights');
   if (nightsEl) {
     nightsEl.addEventListener('input', updateNightsHint);
+  }
+
+  const searchInput = document.querySelector('#place-search');
+  if (searchInput) {
+    searchInput.addEventListener('input', (e) => {
+      const value = e.target.value;
+      state.placeSearch.query = value;
+      clearTimeout(suggestTimer);
+      // Capture latest value at fire time, not at schedule time
+      suggestTimer = setTimeout(() => {
+        fetchSuggestions(state.placeSearch.query);
+      }, 280);
+    });
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        clearTimeout(suggestTimer);
+        resolveLookup({ query: e.target.value });
+      }
+      if (e.key === 'Escape') {
+        state.placeSearch.open = false;
+        render();
+      }
+    });
+  }
+
+  const lookupNights = document.querySelector('#lookup-nights');
+  if (lookupNights) {
+    lookupNights.addEventListener('input', () => {
+      const n = Math.max(1, Math.min(14, Number(lookupNights.value) || 1));
+      const el = document.querySelector('[data-nights-days]');
+      if (el) el.textContent = String(tripDayCount(n));
+    });
   }
 }
 
