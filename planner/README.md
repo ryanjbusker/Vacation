@@ -18,6 +18,7 @@ The Vite dev server mounts:
 
 - `POST /api/discover` — live destination discovery (Wikidata + Wikipedia photos)
 - `POST /api/itinerary` — trail-grounded itinerary; optional AI final composition if a key is set
+- `GET /api/ai-status` — which AI model would be used + available Groq model ids (never the key)
 
 Production build (local):
 
@@ -32,7 +33,7 @@ The repo root stays the Colorado Springs trip page. Netlify builds the planner a
 
 - Build command: `bash scripts/netlify-build.sh` (see `netlify.toml`)
 - Publish directory: `site/` (root `index.html` + `site/planner/` from Vite `dist`)
-- Functions: `/api/discover` and `/api/itinerary` → `netlify/functions/*`
+- Functions: `/api/discover`, `/api/itinerary`, `/api/ai-status` → `netlify/functions/*`
 
 On Netlify, Vite `base` is `/planner/` so JS/CSS/images load correctly from the subpath.
 ## How discovery & itineraries work
@@ -55,7 +56,9 @@ No key is required. When a key is set, the server uses it for **final day-by-day
 - `aiAvailable` — key present
 - `aiUsed` — Groq/OpenAI composed the days
 - `aiError` — safe failure reason when `aiUsed` is false (never includes the key)
-- `aiModel` — model id used
+- `aiModel` — model id actually used
+
+`GET /api/ai-status` returns `{ aiAvailable, model, models, preferred, provider, error }` (never the key). Useful to see which Groq models the key can access.
 
 **Locally** — export before `npm run dev`:
 
@@ -65,13 +68,16 @@ export GROQ_API_KEY=your_key_here   # preferred (free-tier friendly)
 export OPENAI_API_KEY=your_key_here
 ```
 
-Optional overrides: `GROQ_MODEL` (default `llama-3.3-70b-versatile`), `OPENAI_MODEL` (default `gpt-4o-mini`), `AI_TIMEOUT_MS` (default `12000`).
+Optional: `GROQ_MODEL` (pin a model; otherwise auto-pick from Groq `/models` against a preference list such as `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `llama-3.1-8b-instant`, …), `OPENAI_MODEL` (default `gpt-4o-mini`), `AI_TIMEOUT_MS` (default `12000`).
+
+On HTTP 404 / decommissioned model, the server retries once with the next preferred model. If `response_format: json_object` is unsupported, it falls back to prompt-only JSON and parses the first object in the reply.
 
 **Netlify** — Site configuration → Environment variables → Add:
 
 | Variable | Where |
 | --- | --- |
 | `GROQ_API_KEY` or `OPENAI_API_KEY` | [Netlify Dashboard](https://app.netlify.com) → your site → **Site configuration** → **Environment variables** → **Add a variable** (scope: **Functions**, and include **Deploy Previews** if you want AI on PR previews) |
+| `GROQ_MODEL` (optional) | Same place — pin a model your key can access |
 
 Redeploy after adding the key so `netlify/functions/itinerary.mjs` (proxied at `/api/itinerary`) can read it. `netlify.toml` does not store secrets.
 

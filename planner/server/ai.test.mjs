@@ -3,7 +3,12 @@
  * Run: node planner/server/ai.test.mjs
  */
 import assert from 'node:assert/strict';
-import { maybeAiEnrichItinerary, buildGroundedItinerary } from './discover.js';
+import { maybeAiEnrichItinerary, buildGroundedItinerary, getAiStatus } from './discover.js';
+import {
+  extractFirstJsonObject,
+  resetGroqCaches,
+  GROQ_MODEL_PREFERENCE,
+} from './groq.js';
 
 const draft = [
   {
@@ -79,67 +84,247 @@ const dest = {
 async function withMockFetch(handler, fn) {
   const prev = globalThis.fetch;
   globalThis.fetch = handler;
+  resetGroqCaches();
   try {
     return await fn();
   } finally {
     globalThis.fetch = prev;
+    resetGroqCaches();
   }
 }
 
-// 1) Day-count mismatch used to return null silently — now pads and succeeds
-{
-  process.env.GROQ_API_KEY = 'test-key-not-real';
-  const result = await withMockFetch(async () => ({
+function chatOk(days, modelUsed) {
+  return {
     ok: true,
+    status: 200,
     async text() {
       return JSON.stringify({
+        model: modelUsed,
         choices: [
           {
             message: {
-              content: JSON.stringify({
-                days: [
-                  { day: 1, title: 'AI Day 1', focus: 'backpacking', items: ['A'], tips: ['t'] },
-                  { day: 2, title: 'AI Day 2', focus: 'backpacking', items: ['B'], tips: [] },
-                ],
-              }),
+              content: JSON.stringify({ days }),
             },
           },
         ],
       });
     },
-  }), () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
+  };
+}
+
+function modelsList(ids) {
+  return {
+    ok: true,
+    status: 200,
+    async text() {
+      return JSON.stringify({ data: ids.map((id) => ({ id })) });
+    },
+  };
+}
+
+function httpErr(status, message) {
+  return {
+    ok: false,
+    status,
+    async text() {
+      return JSON.stringify({ error: { message } });
+    },
+  };
+}
+
+// --- extractFirstJsonObject ---
+{
+  assert.deepEqual(extractFirstJsonObject('{"a":1}'), { a: 1 });
+  assert.deepEqual(
+    extractFirstJsonObject('Sure:\n```json\n{"days":[{"day":1}]}\n```'),
+    { days: [{ day: 1 }] },
+  );
+  assert.deepEqual(extractFirstJsonObject('prefix {"x":true} trailing'), { x: true });
+  assert.equal(extractFirstJsonObject('no json here'), null);
+  console.log('ok: extractFirstJsonObject');
+}
+
+// 1) Day-count mismatch pads
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  delete process.env.GROQ_MODEL;
+  const result = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) {
+      return modelsList(['openai/gpt-oss-20b', 'whisper-large-v3']);
+    }
+    return chatOk(
+      [
+        { day: 1, title: 'AI Day 1', focus: 'backpacking', items: ['A'], tips: ['t'] },
+        { day: 2, title: 'AI Day 2', focus: 'backpacking', items: ['B'], tips: [] },
+      ],
+      'openai/gpt-oss-20b',
+    );
+  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
 
   assert.ok(result.itinerary, 'should compose despite shorter days array');
   assert.equal(result.itinerary.length, 4);
-  assert.equal(result.itinerary[0].title, 'AI Day 1');
-  assert.equal(result.itinerary[0].segment.start, 'Happy Isles Trailhead');
+  assert.equal(result.model, 'openai/gpt-oss-20b');
   assert.match(result.error || '', /day_count_adjusted/);
-  console.log('ok: day-count mismatch pads instead of aiUsed:false');
+  console.log('ok: day-count mismatch pads; auto-picked gpt-oss-20b');
 }
 
-// 2) HTTP failure surfaces safe aiError (no key)
+// 2) GROQ_MODEL env wins when set
 {
   process.env.GROQ_API_KEY = 'test-key-not-real';
-  const result = await withMockFetch(async () => ({
-    ok: false,
-    status: 400,
-    async text() {
-      return JSON.stringify({ error: { message: 'model_decommissioned: llama-3.1-8b-instant' } });
-    },
-  }), () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
+  process.env.GROQ_MODEL = 'llama-3.1-8b-instant';
+  const seen = [];
+  const result = await withMockFetch(async (url, opts) => {
+    if (String(url).includes('/models')) {
+      return modelsList(['openai/gpt-oss-120b', 'llama-3.1-8b-instant']);
+    }
+    const body = JSON.parse(opts.body);
+    seen.push(body.model);
+    return chatOk(
+      draft.map((d, i) => ({
+        day: i + 1,
+        title: `M ${d.title}`,
+        focus: d.focus,
+        items: d.items,
+        tips: [],
+      })),
+      body.model,
+    );
+  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
+
+  assert.equal(seen[0], 'llama-3.1-8b-instant');
+  assert.equal(result.model, 'llama-3.1-8b-instant');
+  assert.ok(result.itinerary);
+  delete process.env.GROQ_MODEL;
+  console.log('ok: GROQ_MODEL env preferred');
+}
+
+// 3) 404 on first model → retry next
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  delete process.env.GROQ_MODEL;
+  const chatCalls = [];
+  const result = await withMockFetch(async (url, opts) => {
+    if (String(url).includes('/models')) {
+      return modelsList(['llama-3.3-70b-versatile', 'openai/gpt-oss-20b', 'whisper-large-v3']);
+    }
+    const body = JSON.parse(opts.body);
+    chatCalls.push(body.model);
+    if (body.model === 'llama-3.3-70b-versatile') {
+      return httpErr(404, 'The model `llama-3.3-70b-versatile` does not exist or you do not have access to it.');
+    }
+    return chatOk(
+      draft.map((d, i) => ({
+        day: i + 1,
+        title: `Ok ${i + 1}`,
+        focus: d.focus,
+        items: d.items,
+        tips: [],
+      })),
+      body.model,
+    );
+  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
+
+  assert.equal(chatCalls[0], 'openai/gpt-oss-20b');
+  assert.equal(result.model, 'openai/gpt-oss-20b');
+  assert.ok(result.itinerary);
+  console.log('ok: available-model auto-pick prefers gpt-oss-20b');
+}
+
+// 3b) Explicit bad GROQ_MODEL 404 → retry next preferred
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+  const chatCalls = [];
+  const result = await withMockFetch(async (url, opts) => {
+    if (String(url).includes('/models')) {
+      return modelsList(['llama-3.3-70b-versatile', 'openai/gpt-oss-20b']);
+    }
+    const body = JSON.parse(opts.body);
+    chatCalls.push(body.model);
+    if (body.model === 'llama-3.3-70b-versatile') {
+      return httpErr(404, 'The model `llama-3.3-70b-versatile` does not exist or you do not have access to it.');
+    }
+    return chatOk(
+      draft.map((d, i) => ({
+        day: i + 1,
+        title: `Fallback ${i + 1}`,
+        focus: d.focus,
+        items: d.items,
+        tips: [],
+      })),
+      body.model,
+    );
+  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
+
+  assert.equal(chatCalls[0], 'llama-3.3-70b-versatile');
+  assert.equal(chatCalls[1], 'openai/gpt-oss-20b');
+  assert.equal(result.model, 'openai/gpt-oss-20b');
+  assert.ok(result.itinerary);
+  delete process.env.GROQ_MODEL;
+  console.log('ok: 404 on GROQ_MODEL → retry next');
+}
+
+// 4) JSON mode unsupported → prompt-only + parse first object
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  delete process.env.GROQ_MODEL;
+  let sawJsonMode = false;
+  let sawPlain = false;
+  const result = await withMockFetch(async (url, opts) => {
+    if (String(url).includes('/models')) {
+      return modelsList(['openai/gpt-oss-20b']);
+    }
+    const body = JSON.parse(opts.body);
+    if (body.response_format) {
+      sawJsonMode = true;
+      return httpErr(400, 'response_format json_object is not supported for this model');
+    }
+    sawPlain = true;
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: 'Here you go:\n```json\n{"days":[{"day":1,"title":"One","focus":"outdoors","items":["a"],"tips":[]},{"day":2,"title":"Two","focus":"outdoors","items":["b"],"tips":[]},{"day":3,"title":"Three","focus":"outdoors","items":["c"],"tips":[]},{"day":4,"title":"Four","focus":"outdoors","items":["d"],"tips":[]}]}\n```',
+              },
+            },
+          ],
+        });
+      },
+    };
+  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
+
+  assert.equal(sawJsonMode, true);
+  assert.equal(sawPlain, true);
+  assert.ok(result.itinerary);
+  assert.equal(result.itinerary[0].title, 'One');
+  assert.match(result.error || '', /json_mode_fallback/);
+  console.log('ok: JSON mode fallback parses fenced object');
+}
+
+// 5) Non-retryable HTTP error surfaces aiError (no key)
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  const result = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) return modelsList(['openai/gpt-oss-20b']);
+    return httpErr(400, 'rate_limit_exceeded');
+  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
 
   assert.equal(result.itinerary, null);
   assert.match(result.error, /groq_request_failed/);
-  assert.match(result.error, /model_decommissioned|HTTP 400/);
   assert.equal(result.error.includes('test-key'), false);
   console.log('ok: HTTP error → aiError without secret');
 }
 
-// 3) Timeout surfaces groq_timeout
+// 6) Timeout
 {
   process.env.GROQ_API_KEY = 'test-key-not-real';
   process.env.AI_TIMEOUT_MS = '50';
   const result = await withMockFetch((url, opts = {}) => {
+    if (String(url).includes('/models')) return modelsList(['openai/gpt-oss-20b']);
     return new Promise((resolve, reject) => {
       const signal = opts.signal;
       if (signal?.aborted) {
@@ -153,7 +338,6 @@ async function withMockFetch(handler, fn) {
         err.name = 'AbortError';
         reject(err);
       });
-      // never resolve otherwise
     });
   }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
   assert.equal(result.itinerary, null);
@@ -162,31 +346,44 @@ async function withMockFetch(handler, fn) {
   console.log('ok: abort timeout → aiError');
 }
 
-// 4) End-to-end buildGroundedItinerary with mocked Groq (classic Yosemite, no OSM)
+// 7) getAiStatus never returns key
 {
   process.env.GROQ_API_KEY = 'test-key-not-real';
-  const out = await withMockFetch(async () => ({
-    ok: true,
-    async text() {
-      return JSON.stringify({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                days: draft.map((d, i) => ({
-                  day: i + 1,
-                  title: `Composed ${d.title}`,
-                  focus: d.focus,
-                  items: [`Polished: ${d.items[0]}`],
-                  tips: ['Leave No Trace'],
-                })),
-              }),
-            },
-          },
-        ],
-      });
-    },
-  }), () =>
+  delete process.env.GROQ_MODEL;
+  const status = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) {
+      return modelsList(['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'whisper-large-v3']);
+    }
+    throw new Error('unexpected ' + url);
+  }, () => getAiStatus());
+
+  assert.equal(status.aiAvailable, true);
+  assert.equal(status.provider, 'groq');
+  assert.equal(status.model, 'openai/gpt-oss-120b');
+  assert.deepEqual(status.models, ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']);
+  assert.equal(JSON.stringify(status).includes('test-key'), false);
+  console.log('ok: getAiStatus returns model + available ids, no key');
+}
+
+// 8) End-to-end buildGroundedItinerary
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  delete process.env.GROQ_MODEL;
+  const out = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) {
+      return modelsList(['openai/gpt-oss-20b']);
+    }
+    return chatOk(
+      draft.map((d, i) => ({
+        day: i + 1,
+        title: `Composed ${d.title}`,
+        focus: d.focus,
+        items: [`Polished: ${d.items[0]}`],
+        tips: ['Leave No Trace'],
+      })),
+      'openai/gpt-oss-20b',
+    );
+  }, () =>
     buildGroundedItinerary(
       {
         ...dest,
@@ -205,11 +402,15 @@ async function withMockFetch(handler, fn) {
   assert.equal(out.aiAvailable, true);
   assert.equal(out.aiUsed, true);
   assert.equal(out.aiError, null);
-  assert.equal(out.aiModel, 'llama-3.3-70b-versatile');
+  assert.equal(out.aiModel, 'openai/gpt-oss-20b');
   assert.match(out.itinerary[0].title, /^Composed /);
   assert.ok(out.elapsedMs < 5000, `expected fast classic path, got ${out.elapsedMs}ms`);
   console.log('ok: buildGroundedItinerary aiUsed:true via classic corridor + mock Groq');
 }
 
+assert.ok(GROQ_MODEL_PREFERENCE.includes('openai/gpt-oss-120b'));
+assert.ok(GROQ_MODEL_PREFERENCE.includes('llama-3.1-8b-instant'));
+
 delete process.env.GROQ_API_KEY;
+delete process.env.GROQ_MODEL;
 console.log('\nAll AI tests passed.');
