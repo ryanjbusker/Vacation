@@ -12,12 +12,12 @@
   node_bundler = "esbuild"
   included_files = ["planner/server/**", "planner/src/data/destinations.js"]
 
-# Trailing slash so Vite absolute /planner/ assets resolve correctly
+# Pretty URL without trailing slash → built index (do NOT force /planner/ → /planner/,
+# which Netlify treats as a redirect loop when trailing slashes are normalized).
 [[redirects]]
   from = "/planner"
-  to = "/planner/"
-  status = 301
-  force = true
+  to = "/planner/index.html"
+  status = 200
 
 [[redirects]]
   from = "/api/discover"
@@ -31,7 +31,7 @@
   status = 200
   force = true
 
-# SPA fallback only when the file is missing (force omitted → assets win)
+# SPA fallback only when the asset/file is missing (no force → real assets win)
 [[redirects]]
   from = "/planner/*"
   to = "/planner/index.html"
