@@ -1,12 +1,34 @@
 /**
  * Well-known multi-night backpacking corridors for major parks.
- * Used when OSM stitching cannot produce a geographically credible chain.
+ * Matched by destination id / exact aliases — never loose single-token substrings.
  * Distances/elevation are published planning figures (verify permits/season).
  */
 
-function matchPlace(name, patterns) {
-  const n = String(name || '').toLowerCase();
-  return patterns.some((p) => n.includes(p));
+/** Normalize for alias comparison */
+export function normalizePlaceKey(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/\(.*?\)/g, ' ')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * True when `alias` appears as a whole phrase in `name` (word boundaries),
+ * or when they are equal after normalization. Rejects accidental substring hits
+ * (e.g. never match "glacier" alone against Yosemite's "Glacier Point").
+ */
+export function placeAliasMatches(placeName, alias) {
+  const n = normalizePlaceKey(placeName);
+  const a = normalizePlaceKey(alias);
+  if (!n || !a) return false;
+  if (n === a) return true;
+  // Curated aliases only — match as whole words/phrases (never raw substring).
+  // "glacier" alone must NOT match via this helper against unrelated text; callers
+  // pass full aliases like "glacier national park".
+  const escaped = a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+  return new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`).test(n);
 }
 
 /** Haversine miles */
@@ -23,23 +45,34 @@ export function milesBetween(a, b) {
   return R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
 }
 
+function corridorCentroid(corridor) {
+  const pts = (corridor.stops || []).filter((s) => s.lat != null && s.lon != null);
+  if (!pts.length && corridor.lat != null) return { lat: corridor.lat, lon: corridor.lon };
+  if (!pts.length) return null;
+  return {
+    lat: pts.reduce((a, s) => a + s.lat, 0) / pts.length,
+    lon: pts.reduce((a, s) => a + s.lon, 0) / pts.length,
+  };
+}
+
 /**
- * Classic corridors keyed by park matchers.
- * Each stop has optional lat/lon for proximity checks.
- * Segments are built between consecutive overnight stops.
+ * Classic corridors keyed by destination ids + exact aliases.
+ * `match` kept as alias list for backwards compatibility.
  */
 const CLASSIC = [
   {
-    match: ['yosemite'],
+    match: ['yosemite national park', 'yosemite'],
+    ids: ['yosemite', 'live-yosemite-national-park'],
     id: 'yosemite-jmt-corridor',
     name: 'John Muir Trail — Happy Isles to Tuolumne',
     activity: 'backpacking',
+    lat: 37.8651,
+    lon: -119.5383,
     transport: {
       airport: 'FAT (Fresno Yosemite International) or MMH (Mammoth Yosemite)',
       drive: 'Drive ~1.5–3 hr via CA-41 / CA-140 / CA-120 to Yosemite Valley',
       entrance: 'Yosemite Valley — Happy Isles Trailhead (Valley shuttle)',
     },
-    // Ordered overnight corridor along the JMT / High Sierra Camps spine
     stops: [
       {
         name: 'Happy Isles Trailhead',
@@ -88,13 +121,83 @@ const CLASSIC = [
       { name: 'Half Dome (permit)', distanceMi: 14.2, elevationFt: 4800 },
       { name: 'Clouds Rest', distanceMi: 14.5, elevationFt: 3100 },
       { name: 'Panorama Trail', distanceMi: 8.5, elevationFt: 1200 },
+      { name: 'Glacier Point (road / 4-Mile Trail)', distanceMi: 9.6, elevationFt: 3200 },
     ],
   },
   {
-    match: ['great smoky', 'smoky mountains', 'smokies'],
+    match: [
+      'glacier national park',
+      'glacier national park u s',
+      'glacier np',
+    ],
+    ids: [
+      'glacier',
+      'live-glacier-national-park',
+      'live-glacier-national-park-u-s',
+      'live-glacier-national-park-us',
+    ],
+    id: 'glacier-highline-many-glacier',
+    name: 'Highline / Many Glacier corridor',
+    activity: 'backpacking',
+    lat: 48.7596,
+    lon: -113.787,
+    transport: {
+      airport: 'FCA (Glacier Park International / Kalispell) or GPI',
+      drive: 'Drive ~0.5–2 hr to West Glacier or St. Mary; Going-to-the-Sun Road seasonal',
+      entrance: 'Logan Pass, Many Glacier, or Apgar / Lake McDonald',
+    },
+    stops: [
+      {
+        name: 'Logan Pass Trailhead',
+        kind: 'trailhead',
+        lat: 48.6953,
+        lon: -113.7181,
+      },
+      {
+        name: 'Granite Park Chalet area',
+        kind: 'camp',
+        lat: 48.7694,
+        lon: -113.7267,
+        fromPrev: { distanceMi: 7.6, elevationFt: 800, via: 'Highline Trail' },
+      },
+      {
+        name: 'Many Glacier / Swiftcurrent',
+        kind: 'camp',
+        lat: 48.7967,
+        lon: -113.6556,
+        fromPrev: { distanceMi: 7.5, elevationFt: 1200, via: 'Swiftcurrent Pass / Highline connector' },
+      },
+      {
+        name: 'Iceberg Lake trail junction camps',
+        kind: 'camp',
+        lat: 48.825,
+        lon: -113.7417,
+        fromPrev: { distanceMi: 5.0, elevationFt: 900, via: 'Iceberg Lake Trail corridor' },
+      },
+      {
+        name: 'Many Glacier Hotel / trailhead',
+        kind: 'trailhead',
+        lat: 48.7969,
+        lon: -113.6542,
+        fromPrev: { distanceMi: 4.5, elevationFt: 400, via: 'Many Glacier valley trails' },
+      },
+    ],
+    dayHikes: [
+      { name: 'Highline Trail (Logan Pass toward Granite Park)', distanceMi: 11.8, elevationFt: 800 },
+      { name: 'Grinnell Glacier Trail', distanceMi: 10.6, elevationFt: 1600 },
+      { name: 'Iceberg Lake Trail', distanceMi: 9.7, elevationFt: 1200 },
+      { name: 'Avalanche Lake Trail', distanceMi: 4.6, elevationFt: 500 },
+      { name: 'Hidden Lake Overlook', distanceMi: 2.7, elevationFt: 500 },
+    ],
+  },
+  {
+    match: ['great smoky mountains national park', 'great smoky', 'smoky mountains', 'smokies'],
+    ids: ['smokies', 'great-smoky', 'live-great-smoky-mountains-national-park'],
     id: 'smokies-at-fontana',
     name: 'Appalachian Trail — Fontana to Newfound Gap',
     activity: 'backpacking',
+    lat: 35.6111,
+    lon: -83.4895,
     transport: {
       airport: 'TYS (McGhee Tyson / Knoxville) or AVL (Asheville)',
       drive: 'Drive ~1–2 hr to Fontana Dam or Newfound Gap Road (US-441)',
@@ -151,10 +254,13 @@ const CLASSIC = [
     ],
   },
   {
-    match: ['zion'],
+    match: ['zion national park', 'zion'],
+    ids: ['zion', 'live-zion-national-park'],
     id: 'zion-west-rim',
     name: 'West Rim Trail — Lava Point to The Grotto',
     activity: 'backpacking',
+    lat: 37.2982,
+    lon: -113.0263,
     transport: {
       airport: 'SGU (St. George Regional) or LAS (Las Vegas)',
       drive: 'Drive to Zion Canyon Visitor Center; shuttle or private vehicle to trailheads',
@@ -192,8 +298,44 @@ const CLASSIC = [
   },
 ];
 
-export function findClassicCorridor(placeName) {
-  return CLASSIC.find((c) => matchPlace(placeName, c.match)) || null;
+/** Max miles from corridor centroid to accept a lat/lon-tagged destination */
+const MAX_CORRIDOR_MI = 80;
+
+/**
+ * Find classic corridor for a destination by id or exact alias — never by
+ * ambiguous single-token substring (e.g. "glacier" alone).
+ */
+export function findClassicCorridor(placeName, dest = null) {
+  const id = dest?.id || null;
+  if (id) {
+    const byId = CLASSIC.find((c) => (c.ids || []).includes(id) || c.id === id);
+    if (byId && latLonCompatible(dest, byId)) return byId;
+  }
+
+  // Prefer longer alias matches first
+  let best = null;
+  let bestLen = 0;
+  for (const c of CLASSIC) {
+    const aliases = c.match || [];
+    for (const alias of aliases) {
+      if (!placeAliasMatches(placeName, alias)) continue;
+      if (alias.length >= bestLen) {
+        best = c;
+        bestLen = alias.length;
+      }
+    }
+  }
+  if (best && !latLonCompatible(dest, best)) return null;
+  return best;
+}
+
+function latLonCompatible(dest, corridor) {
+  if (dest?.lat == null || dest?.lon == null) return true;
+  const center = corridorCentroid(corridor);
+  if (!center) return true;
+  const mi = milesBetween(dest, center);
+  if (mi == null) return true;
+  return mi <= MAX_CORRIDOR_MI;
 }
 
 /**
@@ -203,7 +345,6 @@ export function findClassicCorridor(placeName) {
 function pickCampsAlongCorridor(camps, n) {
   if (n >= camps.length) return [...camps];
   if (n <= 1) return [camps[0]];
-  // Short trips: first camp + a mid/upper camp (Yosemite: LYV + Sunrise, skip Merced).
   if (n === 2 && camps.length >= 3) {
     return [camps[0], camps[Math.min(2, camps.length - 1)]];
   }
@@ -219,7 +360,6 @@ function pickCampsAlongCorridor(camps, n) {
     seen.add(c.name);
     deduped.push(c);
   }
-  // Fill if dedupe shortened the list
   for (const c of camps) {
     if (deduped.length >= n) break;
     if (!seen.has(c.name)) {
@@ -227,7 +367,6 @@ function pickCampsAlongCorridor(camps, n) {
       deduped.push(c);
     }
   }
-  // Keep corridor order
   return camps.filter((c) => seen.has(c.name)).slice(0, n);
 }
 
@@ -258,9 +397,13 @@ const DIRECT_HOPS = {
     elevationFt: 2600,
     via: 'John Muir Trail via Sunrise',
   },
+  'Granite Park Chalet area|Iceberg Lake trail junction camps': {
+    distanceMi: 11,
+    elevationFt: 1500,
+    via: 'Swiftcurrent / Iceberg Lake corridor',
+  },
 };
 
-/** Sum published hop distances between two stops in the full corridor list */
 function hopMeta(stops, fromName, toName) {
   const direct = DIRECT_HOPS[`${fromName}|${toName}`];
   if (direct) return { ...direct };
@@ -269,7 +412,6 @@ function hopMeta(stops, fromName, toName) {
   const i1 = stops.findIndex((s) => s.name === toName);
   if (i0 < 0 || i1 <= i0) return null;
 
-  // Adjacent stop — use fromPrev on the destination
   if (i1 === i0 + 1) {
     const meta = stops[i1].fromPrev || {};
     return {
@@ -288,7 +430,6 @@ function hopMeta(stops, fromName, toName) {
     elevationFt += meta.elevationFt || 1000;
     if (meta.via) vias.push(meta.via);
   }
-  // Cap combined skip-days so we never claim a 17+ mi / 3800 ft mash-up day
   if (distanceMi > 14) {
     const scale = 12 / distanceMi;
     distanceMi = 12;
@@ -369,8 +510,8 @@ export function classicRouteForNights(corridor, trailNights, placeName) {
 }
 
 /** Known airport / access blurbs when Wikivoyage is messy */
-export function classicTransportBlurb(placeName) {
-  const c = findClassicCorridor(placeName);
+export function classicTransportBlurb(placeName, dest = null) {
+  const c = findClassicCorridor(placeName, dest);
   if (c?.transport) {
     const t = c.transport;
     return [
@@ -381,15 +522,14 @@ export function classicTransportBlurb(placeName) {
       .filter(Boolean)
       .join(' ');
   }
-  // City fallthrough — keep short and clean
-  const n = String(placeName || '').toLowerCase();
-  if (n.includes('dubrovnik')) {
+  const n = normalizePlaceKey(placeName);
+  if (placeAliasMatches(n, 'dubrovnik')) {
     return 'Fly into Dubrovnik Airport (DBV). Take the airport shuttle or taxi to Pile Gate (Old Town).';
   }
-  if (n.includes('prague')) {
+  if (placeAliasMatches(n, 'prague')) {
     return 'Fly into Prague (PRG). Take the airport bus or taxi to the Old Town / New Town center.';
   }
-  if (n.includes('barcelona')) {
+  if (placeAliasMatches(n, 'barcelona')) {
     return 'Fly into Barcelona (BCN). Take the Aerobus or metro to the city center.';
   }
   return null;
@@ -397,8 +537,8 @@ export function classicTransportBlurb(placeName) {
 
 /** City day themes for major destinations */
 export function cityDayThemes(placeName) {
-  const n = String(placeName || '').toLowerCase();
-  if (n.includes('dubrovnik')) {
+  const n = normalizePlaceKey(placeName);
+  if (placeAliasMatches(n, 'dubrovnik')) {
     return [
       {
         title: 'Old Town walls & Pile Gate',
@@ -422,7 +562,7 @@ export function cityDayThemes(placeName) {
       },
     ];
   }
-  if (n.includes('prague')) {
+  if (placeAliasMatches(n, 'prague')) {
     return [
       { title: 'Old Town & Astronomical Clock', items: ['Old Town Square', 'Astronomical Clock', 'Týn Church'] },
       { title: 'Charles Bridge & Lesser Town', items: ['Charles Bridge', 'Malá Strana', 'Kampa Island'] },
@@ -430,7 +570,7 @@ export function cityDayThemes(placeName) {
       { title: 'Jewish Quarter & river', items: ['Josefov', 'Vltava river walk', 'Petrín Hill'] },
     ];
   }
-  if (n.includes('barcelona')) {
+  if (placeAliasMatches(n, 'barcelona')) {
     return [
       { title: 'Gothic Quarter', items: ['Barri Gòtic', 'Barcelona Cathedral', 'Plaça Reial'] },
       { title: 'Gaudí day', items: ['Sagrada Família', 'Park Güell', 'Casa Batlló'] },
@@ -439,4 +579,70 @@ export function cityDayThemes(placeName) {
     ];
   }
   return null;
+}
+
+/** Distinctive tokens that belong to a specific classic park — used to reject cross-park leaks */
+export const PARK_EXCLUSIVE_TOKENS = {
+  yosemite: [
+    'mist trail',
+    'vernal fall',
+    'nevada fall',
+    'half dome',
+    'happy isles',
+    'little yosemite',
+    'tuolumne',
+    'clouds rest',
+    'panorama trail',
+    'glacier point',
+    'ostrander',
+    'taft point',
+    'john muir trail',
+    'high sierra camp',
+    'merced lake',
+    'cathedral lakes',
+  ],
+  glacier: [
+    'highline trail',
+    'grinnell',
+    'iceberg lake',
+    'avalanche lake',
+    'hidden lake',
+    'logan pass',
+    'many glacier',
+    'going-to-the-sun',
+    'granite park',
+    'swiftcurrent',
+  ],
+  zion: ['angels landing', 'the narrows', 'observation point', 'west rim', 'lava point', 'the grotto'],
+  smokies: ['alum cave', 'leconte', 'chimney tops', 'charlies bunion', 'fontana', 'newfound gap', 'silers bald'],
+};
+
+export function exclusiveTokensForCorridor(corridor) {
+  if (!corridor) return [];
+  if (corridor.id?.includes('yosemite')) return PARK_EXCLUSIVE_TOKENS.yosemite;
+  if (corridor.id?.includes('glacier')) return PARK_EXCLUSIVE_TOKENS.glacier;
+  if (corridor.id?.includes('zion')) return PARK_EXCLUSIVE_TOKENS.zion;
+  if (corridor.id?.includes('smokies')) return PARK_EXCLUSIVE_TOKENS.smokies;
+  return [];
+}
+
+/**
+ * Reject trail/attraction names that clearly belong to a different classic park.
+ */
+export function nameBelongsToOtherPark(featureName, destName, dest = null) {
+  const feature = normalizePlaceKey(featureName);
+  if (!feature) return false;
+
+  const own = findClassicCorridor(destName, dest);
+  const ownId = own?.id || '';
+
+  for (const [park, tokens] of Object.entries(PARK_EXCLUSIVE_TOKENS)) {
+    const isOwn =
+      ownId.includes(park) || (park === 'smokies' && ownId.includes('smokies'));
+    if (isOwn) continue;
+    for (const token of tokens) {
+      if (feature.includes(token)) return true;
+    }
+  }
+  return false;
 }
