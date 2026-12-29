@@ -10,6 +10,8 @@ import {
   classicRouteForNights,
   classicTransportBlurb,
   cityDayThemes,
+  cityOutdoorGuide,
+  knownPlacePoints,
   nameBelongsToOtherPark,
   normalizePlaceKey,
   milesBetween,
@@ -332,16 +334,33 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
 
   // Classic corridors already ship named camps/trails/transport — skip network I/O.
   if (hasClassic) {
+    const corridor = findClassicCorridor(name, dest);
     return {
       trails: [],
       trailheads: [],
       camps: [],
-      attractions: [],
+      attractions: (corridor.sights || []).map((s) => s.name),
+      points: knownPlacePoints(name, dest),
       transport: classicTransportBlurb(name, dest),
       osmError: null,
       voyageTitle: null,
       themes: cityDayThemes(name),
       classic: true,
+    };
+  }
+
+  const guide = cityOutdoorGuide(name);
+  if (guide) {
+    return {
+      trails: guide.hikes.map((h) => ({ ...h, source: 'guide', kind: 'trail' })),
+      trailheads: [],
+      camps: [],
+      attractions: (cityDayThemes(name) || []).flatMap((th) => th.items),
+      transport: classicTransportBlurb(name, dest),
+      osmError: null,
+      voyageTitle: null,
+      themes: cityDayThemes(name),
+      points: knownPlacePoints(name, dest),
     };
   }
 
@@ -412,15 +431,15 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
   });
 
   const noiseAttraction = (n) =>
-    /picnic area|landscape viewing|dalmatinerbahn|scenery stop|gateway town dinner|stargazing|recovery/i.test(
+    /picnic area|landscape viewing|dalmatinerbahn|scenery stop|gateway town dinner|stargazing|recovery|\boffice\b|\bprefecture\b|\bagency\b|\buniversity\b|\brailway station\b/i.test(
       n,
-    );
+    ) || n.toLowerCase().replace(/[^a-z0-9]+/g, '') === placeKey;
 
   const attractions = [
     ...voyage.see,
     ...wikiMentions.filter((x) => x.kind === 'attraction').map((x) => x.name),
   ]
-    .map((n) => stripWikiMarkup(n))
+    .map((n) => stripWikiMarkup(n).replace(/[,;:.\s]+$/, ''))
     .filter((n) => n && n.length > 2 && n.length < 80 && !noiseAttraction(n))
     .filter((n) => !nameBelongsToOtherPark(n, name, dest))
     .filter((n, i, arr) => arr.findIndex((x) => x.toLowerCase() === n.toLowerCase()) === i);
@@ -436,6 +455,11 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
     osmError: osm.error || null,
     voyageTitle: voyage.title,
     themes: cityDayThemes(name),
+    points: Object.fromEntries(
+      [...trails, ...(osm.trailheads || []), ...(osm.camps || [])]
+        .filter((f) => f.name && f.lat != null && f.lon != null)
+        .map((f) => [f.name, { lat: f.lat, lon: f.lon }]),
+    ),
   };
 }
 
@@ -546,6 +570,10 @@ function segmentsFromChain(chain, viaName, placeName, transportIn) {
       title: `${prev.name} → ${cur.name} via ${viaName}`,
       start: prev.name,
       end: cur.name,
+      startLat: prev.lat,
+      startLon: prev.lon,
+      lat: cur.lat,
+      lon: cur.lon,
       distanceMi: trailMi,
       elevationFt: estimateElevation(trailMi),
       sleep: isLast ? `Gateway lodging near ${placeName}` : cur.name,
@@ -586,11 +614,13 @@ export function buildGroundedRoutes(dest, features, nights) {
         nights: 0,
         distanceMi: dh.distanceMi,
         elevationFt: dh.elevationFt,
-        difficulty: dh.distanceMi >= 10 ? 'Hard' : 'Moderate',
+        lat: dh.lat,
+        lon: dh.lon,
+        difficulty: dh.distanceMi >= 10 ? 'Hard' : dh.distanceMi >= 4 ? 'Moderate' : 'Easy',
         summary: `Named day hike associated with ${dest.name}.`,
         transport: {
-          toTrailhead: classic.transport.toTrailhead,
-          fromTrailhead: classic.transport.fromTrailhead,
+          toTrailhead: `Drive or take the park shuttle to the ${dh.name} trailhead.`,
+          fromTrailhead: 'Return to your lodging by the same route.',
           notes: 'Start early; carry water.',
         },
         verified: true,
@@ -602,7 +632,7 @@ export function buildGroundedRoutes(dest, features, nights) {
     const dayHikeNames = trails.filter(
       (t) =>
         (t.distanceMi == null || t.distanceMi <= 16) &&
-        /trail|path|falls|dome|loop|creek|rim|walk|lake|overlook/i.test(t.name),
+        (t.source === 'guide' || /trail|hike|path|falls|dome|loop|creek|rim|walk|lake|overlook/i.test(t.name)),
     );
     const via =
       trails.find((t) => /appalachian|west rim|highline|continental divide|pct/i.test(t.name))?.name ||
@@ -644,11 +674,13 @@ export function buildGroundedRoutes(dest, features, nights) {
         nights: 0,
         distanceMi: mi,
         elevationFt: t.elevationFt || estimateElevation(mi),
-        difficulty: t.difficulty || (mi >= 8 ? 'Hard' : 'Moderate'),
-        summary: `Named trail from open data (${t.source}).`,
+        lat: t.lat,
+        lon: t.lon,
+        difficulty: mi >= 10 ? 'Hard' : mi >= 4 ? 'Moderate' : 'Easy',
+        summary: `Named day hike near ${dest.name}.`,
         transport: {
-          toTrailhead: transportIn,
-          fromTrailhead: `Return to ${trailhead}.`,
+          toTrailhead: `Take local transit or a short drive from ${dest.name} to the start of ${t.name}.`,
+          fromTrailhead: `Return to ${dest.name} the same way.`,
           notes: 'Start early; carry water.',
         },
         verified: true,
@@ -686,7 +718,14 @@ export function buildGroundedIdeas(dest, features, routes) {
   const hikeList = [...new Set([...dayHikes, ...trails])].slice(0, 8);
   // Flatten themed items first so we have more unique attractions
   const themedItems = themes ? themes.flatMap((t) => t.items) : [];
-  const sightList = [...new Set([...themedItems, ...attractions])].slice(0, 16);
+  const sightList = [...new Set([...themedItems, ...attractions])].slice(0, 24);
+  const guide = cityOutdoorGuide(dest.name);
+  const pick = (re, fallback) => {
+    const hits = sightList.filter((s) => re.test(s));
+    return hits.length >= 2 ? hits : fallback;
+  };
+  const cityList = guide?.city || pick(/museum|market|gallery|district|quarter|old town|street|neighbo|plaza|square|night|food|caf|village/i, sightList);
+  const outdoorList = guide?.outdoors || pick(/lake|park|garden|river|falls|meadow|beach|grove|forest|island|cove|canyon|view/i, sightList.slice(0, 6));
 
   return {
     highlights: [...sightList.slice(0, 2), ...hikeList.slice(0, 2)].slice(0, 3),
@@ -694,8 +733,8 @@ export function buildGroundedIdeas(dest, features, routes) {
     itineraryIdeas: {
       sightseeing: sightList,
       hiking: hikeList.length ? hikeList : [`Day hike near ${dest.name}`],
-      outdoors: sightList.slice(0, 4),
-      city: sightList,
+      outdoors: outdoorList,
+      city: cityList,
       backpacking: hikeList.slice(0, 2),
     },
     noVerifiedRouteNote: null,

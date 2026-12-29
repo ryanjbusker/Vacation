@@ -1,22 +1,28 @@
 /**
- * Saved trips (localStorage) + shareable URL hash payloads.
- * Capacitor-ready: same API can later swap to Preferences / filesystem.
+ * Saved trips (localStorage) and shareable URL hash payloads.
  */
 
 const STORAGE_KEY = 'wanderweight.trips.v1';
 
-function safeParse(raw, fallback) {
+function storage() {
   try {
-    return JSON.parse(raw);
+    return globalThis.localStorage || null;
   } catch {
-    return fallback;
+    return null;
   }
 }
 
 export function listTrips() {
-  if (typeof localStorage === 'undefined') return [];
-  const data = safeParse(localStorage.getItem(STORAGE_KEY), []);
-  return Array.isArray(data) ? data : [];
+  try {
+    const data = JSON.parse(storage()?.getItem(STORAGE_KEY) || '[]');
+    return Array.isArray(data) ? data.filter((t) => t?.id && t.dest?.name) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeTrips(trips) {
+  storage()?.setItem(STORAGE_KEY, JSON.stringify(trips));
 }
 
 export function saveTrip(trip) {
@@ -33,8 +39,7 @@ export function saveTrip(trip) {
     cost: trip.cost,
     aiUsed: Boolean(trip.aiUsed),
   };
-  const next = [entry, ...trips.filter((t) => t.id !== id)].slice(0, 40);
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  writeTrips([entry, ...trips.filter((t) => t.id !== id)].slice(0, 40));
   return entry;
 }
 
@@ -44,24 +49,23 @@ export function getTrip(id) {
 
 export function deleteTrip(id) {
   const next = listTrips().filter((t) => t.id !== id);
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  writeTrips(next);
   return next;
 }
 
-/** Compact share payload in location.hash (#trip=base64url…) */
+const DEST_FIELDS = [
+  'id', 'name', 'region', 'country', 'lat', 'lon', 'image', 'imageFallback', 'short', 'tags',
+  'scores', 'nightlyLodging', 'dailyFood', 'dailyActivities', 'transportIn', 'kind', 'live',
+];
+
+const str = (v) => (v == null ? '' : String(v));
+const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+const list = (v) => (Array.isArray(v) ? v.map(str) : []);
+
 export function encodeShareHash({ dest, prefs, itinerary, match, cost }) {
   const payload = {
     v: 1,
-    dest: {
-      id: dest?.id,
-      name: dest?.name,
-      region: dest?.region,
-      country: dest?.country,
-      lat: dest?.lat,
-      lon: dest?.lon,
-      image: dest?.image,
-      short: dest?.short,
-    },
+    dest: Object.fromEntries(DEST_FIELDS.filter((k) => dest?.[k] != null).map((k) => [k, dest[k]])),
     prefs,
     itinerary: (itinerary || []).map((d) => ({
       day: d.day,
@@ -70,40 +74,114 @@ export function encodeShareHash({ dest, prefs, itinerary, match, cost }) {
       items: d.items,
       tips: d.tips,
       pacing: d.pacing,
-      segment: d.segment
+      segment: d.segment || null,
+      route: d.route
         ? {
-            start: d.segment.start,
-            end: d.segment.end,
-            distanceMi: d.segment.distanceMi,
-            elevationFt: d.segment.elevationFt,
-            sleep: d.segment.sleep,
+            name: d.route.name,
+            distanceMi: d.route.distanceMi,
+            elevationFt: d.route.elevationFt,
+            difficulty: d.route.difficulty,
+            transport: d.route.transport,
           }
         : null,
+      routeMeta: d.routeMeta || null,
+      stops: d.stops,
     })),
     match,
     cost,
   };
-  const json = JSON.stringify(payload);
-  const b64 =
-    typeof btoa === 'function'
-      ? btoa(unescape(encodeURIComponent(json)))
-      : Buffer.from(json, 'utf8').toString('base64');
-  return `#trip=${b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  const b64 = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `#trip=${b64}`;
 }
 
-export function decodeShareHash(hash = typeof location !== 'undefined' ? location.hash : '') {
-  const m = String(hash || '').match(/#trip=([A-Za-z0-9_-]+)/);
+/** Decode and normalize an untrusted share payload. */
+export function decodeShareHash(hash = '') {
+  const m = String(hash || '').match(/^#trip=([A-Za-z0-9_-]+)$/);
   if (!m) return null;
   try {
     const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
-    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
-    const json =
-      typeof atob === 'function'
-        ? decodeURIComponent(escape(atob(b64 + pad)))
-        : Buffer.from(b64 + pad, 'base64').toString('utf8');
-    const data = JSON.parse(json);
-    if (!data?.dest?.name || !Array.isArray(data.itinerary)) return null;
-    return data;
+    const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+    const data = JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
+    if (!data?.dest?.name || !Array.isArray(data.itinerary) || !data.itinerary.length) return null;
+    const d = data.dest;
+    const dest = {
+      id: str(d.id || d.name),
+      name: str(d.name),
+      region: str(d.region),
+      country: d.country === 'US' ? 'US' : 'INTL',
+      lat: d.lat == null ? null : num(d.lat),
+      lon: d.lon == null ? null : num(d.lon),
+      image: str(d.image),
+      imageFallback: str(d.imageFallback),
+      short: str(d.short),
+      tags: list(d.tags),
+      scores: Object.fromEntries(Object.entries(d.scores || {}).map(([k, v]) => [k, num(v)])),
+      nightlyLodging: num(d.nightlyLodging),
+      dailyFood: num(d.dailyFood),
+      dailyActivities: num(d.dailyActivities),
+      transportIn: num(d.transportIn),
+      kind: str(d.kind),
+      live: Boolean(d.live),
+      routes: [],
+      itineraryIdeas: {},
+    };
+    const itinerary = data.itinerary.slice(0, 15).map((day, i) => ({
+      day: i + 1,
+      title: str(day.title),
+      focus: str(day.focus || 'sightseeing'),
+      items: list(day.items),
+      tips: list(day.tips),
+      pacing: str(day.pacing),
+      segment: day.segment
+        ? {
+            start: str(day.segment.start),
+            end: str(day.segment.end),
+            distanceMi: num(day.segment.distanceMi),
+            elevationFt: num(day.segment.elevationFt),
+            sleep: str(day.segment.sleep),
+            notes: str(day.segment.notes),
+          }
+        : null,
+      route: day.route
+        ? {
+            name: str(day.route.name),
+            distanceMi: num(day.route.distanceMi),
+            elevationFt: num(day.route.elevationFt),
+            difficulty: str(day.route.difficulty),
+            transport: {
+              toTrailhead: str(day.route.transport?.toTrailhead),
+              fromTrailhead: str(day.route.transport?.fromTrailhead),
+            },
+          }
+        : null,
+      routeMeta: day.routeMeta
+        ? {
+            name: str(day.routeMeta.name),
+            kind: str(day.routeMeta.kind),
+            difficulty: str(day.routeMeta.difficulty),
+            transport: str(day.routeMeta.transport),
+          }
+        : null,
+      stops: Array.isArray(day.stops)
+        ? day.stops.map((s) => ({ name: str(s.name), lat: num(s.lat), lon: num(s.lon) }))
+        : [],
+    }));
+    const p = data.prefs || {};
+    return {
+      dest,
+      itinerary,
+      match: num(data.match),
+      prefs: {
+        nights: Math.max(1, Math.min(14, num(p.nights) || itinerary.length - 1 || 1)),
+        budget: num(p.budget),
+        region: ['US', 'INTL', 'ANY'].includes(p.region) ? p.region : 'ANY',
+        homeAirport: str(p.homeAirport || 'IAH'),
+        weights: Object.fromEntries(Object.entries(p.weights || {}).map(([k, v]) => [k, num(v)])),
+      },
+    };
   } catch {
     return null;
   }
@@ -111,6 +189,5 @@ export function decodeShareHash(hash = typeof location !== 'undefined' ? locatio
 
 export function shareUrlForTrip(trip) {
   const hash = encodeShareHash(trip);
-  if (typeof location === 'undefined') return hash;
   return `${location.origin}${location.pathname}${hash}`;
 }

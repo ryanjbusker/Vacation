@@ -70,7 +70,7 @@ export function defaultPrefs(destination = null, prefs = {}) {
  * Invert a destination's activity profile into slider weights + region + budget band.
  * Uses the same normalizeWeights / scoreDestination model as the recommender.
  */
-export function suggestPrefsForDestination(dest, nights = 4) {
+export function suggestPrefsForDestination(dest, nights = 4, homeAirport = 'IAH') {
   const nightsSafe = Math.max(1, Math.min(14, Number(nights) || 4));
   const scores = dest?.scores || {};
   const raw = {};
@@ -98,8 +98,8 @@ export function suggestPrefsForDestination(dest, nights = 4) {
   const region =
     dest.country === 'US' ? 'US' : dest.country === 'INTL' ? 'INTL' : 'ANY';
 
-  const cost = estimateTripCost(dest, nightsSafe, { homeAirport: 'IAH' });
-  // Sensible budget band: estimated total (incl. flights from IAH) + ~15%, rounded to $100
+  const cost = estimateTripCost(dest, nightsSafe, { homeAirport });
+  // Sensible budget band: estimated total (incl. flights) + ~15%, rounded to $100
   const budget = Math.max(400, Math.ceil((cost.total * 1.15) / 100) * 100);
 
   const prefs = {
@@ -109,7 +109,7 @@ export function suggestPrefsForDestination(dest, nights = 4) {
     weights: weightsForSliders,
   };
 
-  const scored = scoreDestination(dest, prefs);
+  const scored = scoreDestination(dest, { ...prefs, homeAirport });
   const weightSummary = ACTIVITY_IDS.filter((id) => (weightsForSliders[id] || 0) >= 5)
     .sort((a, b) => weightsForSliders[b] - weightsForSliders[a])
     .slice(0, 4)
@@ -150,6 +150,18 @@ export const HOME_AIRPORTS = {
   LAX: { code: 'LAX', city: 'Los Angeles', lat: 33.9425, lon: -118.408 },
   ATL: { code: 'ATL', city: 'Atlanta', lat: 33.6407, lon: -84.4277 },
   MIA: { code: 'MIA', city: 'Miami', lat: 25.7959, lon: -80.287 },
+  HOU: { code: 'HOU', city: 'Houston Hobby', lat: 29.6454, lon: -95.2789 },
+  AUS: { code: 'AUS', city: 'Austin', lat: 30.1975, lon: -97.6664 },
+  SAT: { code: 'SAT', city: 'San Antonio', lat: 29.5337, lon: -98.4698 },
+  BOS: { code: 'BOS', city: 'Boston', lat: 42.3656, lon: -71.0096 },
+  PHX: { code: 'PHX', city: 'Phoenix', lat: 33.4342, lon: -112.0116 },
+  MSP: { code: 'MSP', city: 'Minneapolis', lat: 44.8848, lon: -93.2223 },
+  CLT: { code: 'CLT', city: 'Charlotte', lat: 35.214, lon: -80.9431 },
+  IAD: { code: 'IAD', city: 'Washington Dulles', lat: 38.9531, lon: -77.4565 },
+  SLC: { code: 'SLC', city: 'Salt Lake City', lat: 40.7899, lon: -111.9791 },
+  PDX: { code: 'PDX', city: 'Portland', lat: 45.5898, lon: -122.5951 },
+  LAS: { code: 'LAS', city: 'Las Vegas', lat: 36.084, lon: -115.1537 },
+  MCO: { code: 'MCO', city: 'Orlando', lat: 28.4312, lon: -81.3081 },
 };
 
 function haversineMi(a, b) {
@@ -167,40 +179,43 @@ function haversineMi(a, b) {
 /**
  * Demo flight estimate from home airport. Not a live fare quote.
  */
+export function normalizeAirportCode(code) {
+  const c = String(code || '').trim().toUpperCase();
+  return HOME_AIRPORTS[c] ? c : 'IAH';
+}
+
 export function estimateFlightCost(dest, homeAirport = 'IAH') {
-  const home = HOME_AIRPORTS[String(homeAirport || 'IAH').toUpperCase()] || HOME_AIRPORTS.IAH;
+  const home = HOME_AIRPORTS[normalizeAirportCode(homeAirport)];
   const destPt =
-    dest?.lat != null
+    dest?.lat != null && dest?.lon != null
       ? { lat: dest.lat, lon: dest.lon }
       : dest?.country === 'INTL'
         ? { lat: 48.8, lon: 2.3 }
         : { lat: 39.8, lon: -101.5 };
   const mi = haversineMi(home, destPt);
   let roundTrip;
-  if (mi == null) {
-    roundTrip = dest?.country === 'INTL' ? 900 : 380;
+  if (mi < 150) {
+    roundTrip = 0;
   } else if (dest?.country === 'INTL' || mi > 2500) {
-    roundTrip = Math.round(Math.min(1600, Math.max(550, mi * 0.18)));
-  } else if (mi < 400) {
-    roundTrip = 180;
+    roundTrip = Math.min(1800, Math.max(350, 150 + mi * 0.16));
   } else {
-    roundTrip = Math.round(Math.min(650, Math.max(220, mi * 0.14)));
+    roundTrip = Math.min(700, Math.max(180, 120 + mi * 0.15));
   }
   return {
-    flights: roundTrip,
+    flights: Math.round(roundTrip / 10) * 10,
     homeAirport: home.code,
     homeCity: home.city,
-    estimatedMiles: mi != null ? Math.round(mi) : null,
+    estimatedMiles: Math.round(mi),
   };
 }
 
 export function estimateTripCost(dest, nights, opts = {}) {
   const nightsSafe = Math.max(1, Number(nights) || 1);
   const days = tripDayCount(nightsSafe);
-  const lodging = dest.nightlyLodging * nightsSafe;
-  const food = dest.dailyFood * days;
-  const activities = dest.dailyActivities * nightsSafe;
-  const localTransport = dest.transportIn;
+  const lodging = (Number(dest.nightlyLodging) || 0) * nightsSafe;
+  const food = (Number(dest.dailyFood) || 0) * days;
+  const activities = (Number(dest.dailyActivities) || 0) * nightsSafe;
+  const localTransport = Number(dest.transportIn) || 0;
   const flight = estimateFlightCost(dest, opts.homeAirport || 'IAH');
   const subtotalGround = lodging + food + activities + localTransport;
   const total = subtotalGround + flight.flights;
@@ -230,7 +245,7 @@ export function budgetComparison(cost, budget) {
     return { status: 'unknown', delta: 0, label: 'Set a budget to compare', pct: null };
   }
   const delta = total - b;
-  if (delta <= -b * 0.1) {
+  if (delta < 0) {
     return {
       status: 'under',
       delta,
@@ -264,6 +279,7 @@ export function budgetComparison(cost, budget) {
 
 export const HARD_HIKE_MI = 10;
 export const EASY_HIKE_MI = 6;
+export const MAX_DAY_HIKE_MI = 15;
 
 export function routeMileage(routeOrName, routes = []) {
   if (routeOrName && typeof routeOrName === 'object') {
@@ -290,7 +306,7 @@ export function scoreDestination(dest, prefs) {
   const breakdown = [];
   for (const [key, weightPct] of Object.entries(weights)) {
     if (weightPct <= 0) continue;
-    const destScore = dest.scores[key] ?? 0;
+    const destScore = dest.scores?.[key] ?? 0;
     const contribution = (destScore * weightPct) / 100;
     activityScore += contribution;
     breakdown.push({
@@ -397,20 +413,17 @@ export function pickRoutesForTrip(dest, prefs) {
   const weights = normalizeWeights(prefs.weights);
   const routes = [...(dest.routes || [])];
   const wantsBackpacking = (weights.backpacking || 0) >= 15;
-  const wantsHiking = (weights.hiking || 0) >= 15 || (weights.outdoors || 0) >= 25;
+  const wantsHiking =
+    (weights.hiking || 0) >= 10 || (weights.outdoors || 0) >= 15 || (weights.backpacking || 0) >= 10;
 
-  let selected = [];
+  const selected = [];
   if (wantsBackpacking) {
     const bp = pickBackpackingRoute(dest, prefs.nights);
     if (bp) selected.push(bp);
   }
   if (wantsHiking) {
-    const dayHikes = routes.filter(
-      (r) => r.activity === 'hiking' && !selected.find((s) => s.id === r.id),
-    );
-    selected.push(...dayHikes.slice(0, 2));
+    selected.push(...routes.filter((r) => r.activity === 'hiking'));
   }
-  if (!selected.length && routes.length) selected = routes.slice(0, 2);
   return selected;
 }
 
@@ -446,120 +459,182 @@ export function pickBackpackingRoute(dest, nights) {
   return scored[0]?.route || null;
 }
 
+/**
+ * Assign each day a focus in proportion to the user's weights.
+ * A 5% interest on a 5-day trip gets no day; a 60% interest gets about three.
+ */
+export function allocateDayFocus(weights, count) {
+  const entries = Object.entries(normalizeWeights(weights)).filter(([, w]) => w > 0);
+  const total = entries.reduce((a, [, w]) => a + w, 0);
+  const quotas = entries.map(([key, w]) => {
+    const exact = (w / total) * count;
+    return { key, w, exact, n: Math.floor(exact) };
+  });
+  let left = count - quotas.reduce((a, q) => a + q.n, 0);
+  const byRemainder = [...quotas].sort(
+    (a, b) => b.exact - b.n - (a.exact - a.n) || b.w - a.w,
+  );
+  for (const q of byRemainder) {
+    if (left <= 0) break;
+    q.n += 1;
+    left -= 1;
+  }
+  // Interleave so the same focus is spread across the trip.
+  const placed = Object.fromEntries(quotas.map((q) => [q.key, 0]));
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const candidates = quotas.filter((q) => placed[q.key] < q.n);
+    candidates.sort((a, b) => {
+      const da = ((i + 1) * a.n) / count - placed[a.key];
+      const db = ((i + 1) * b.n) / count - placed[b.key];
+      return db - da || b.w - a.w;
+    });
+    const pick = candidates[0]?.key || 'sightseeing';
+    placed[pick] = (placed[pick] || 0) + 1;
+    out.push(pick);
+  }
+  return out;
+}
+
+function makePlanState(dest, routes, weights) {
+  const allHikes = (dest.routes || []).filter((r) => r.activity === 'hiking');
+  return {
+    dest,
+    weights,
+    hikes: routes.filter((r) => r.activity === 'hiking'),
+    hikeByKey: new Map(allHikes.map((r) => [attractionKey(r.name), r])),
+    used: new Set(),
+    usedThemes: new Set(),
+  };
+}
+
 export function buildItinerary(dest, prefs) {
   const nights = Math.max(1, Number(prefs.nights) || 1);
   const days = tripDayCount(nights);
   const weights = normalizeWeights(prefs.weights);
   const routes = pickRoutesForTrip(dest, prefs);
-  const orderedTypes = Object.entries(weights)
-    .filter(([, w]) => w > 0)
-    .sort((a, b) => b[1] - a[1])
-    .map(([k]) => k);
 
   const bpRoute = routes.find((r) => r.activity === 'backpacking');
+  const bp = weights.backpacking || 0;
+  const topOther = Math.max(0, ...Object.entries(weights).filter(([k]) => k !== 'backpacking').map(([, w]) => w));
 
-  if (bpRoute && (weights.backpacking || 0) >= 25) {
-    return buildBackpackingItinerary(dest, bpRoute, nights, days, orderedTypes, routes, weights);
-  }
-
-  const usedRouteIds = new Set();
-  const usedAttractions = new Set();
-  let routeCursor = 0;
-  const daysOut = [];
-  let prevHardHike = false;
-  for (let d = 1; d <= days; d++) {
-    // Skip hard day hikes the day after another hard hike (realistic pacing)
-    const routePool = prevHardHike ? routes.filter((r) => !isHardHike(r)) : routes;
-    const day = makeVarietyDay(
-      dest,
-      d,
-      days,
-      orderedTypes,
-      routePool,
-      weights,
-      routeCursor,
-      usedRouteIds,
-      usedAttractions,
-    );
-    if (day._routeUsed && day.route) {
-      usedRouteIds.add(day.route.id);
-      routeCursor++;
-      prevHardHike = isHardHike(day.route);
-    } else {
-      prevHardHike = false;
+  let out;
+  if (bpRoute && bp >= 25 && bp >= topOther * 0.6) {
+    out = buildBackpackingItinerary(dest, bpRoute, nights, days, routes, weights);
+  } else {
+    const plan = makePlanState(dest, routes, weights);
+    const focusList = allocateDayFocus(weights, days);
+    out = [];
+    let prevHard = false;
+    for (let d = 1; d <= days; d++) {
+      const travel = days >= 3 && (d === 1 || d === days);
+      const day = makeVarietyDay(plan, d, days, focusList[d - 1], {
+        maxMi: travel || prevHard ? EASY_HIKE_MI : MAX_DAY_HIKE_MI,
+        light: travel,
+      });
+      prevHard = Boolean(day.route && isHardHike(day.route));
+      if (travel) day.pacing = 'travel';
+      out.push(day);
     }
-    for (const a of day._usedAttractions || []) usedAttractions.add(a);
-    daysOut.push(day);
   }
-  return daysOut.map(({ _routeUsed, _usedAttractions, ...rest }, i) => ({ ...rest, day: i + 1 }));
+  return attachMapStops(dest, out.map((d, i) => ({ ...d, day: i + 1 })));
 }
 
-function buildBackpackingItinerary(dest, route, nights, days, orderedTypes, routes, weights) {
-  const segments = route.segments?.length
-    ? route.segments
-    : synthesizeSegments(route);
+/** Attach coordinates for each day's stops and route segment where they are known. */
+export function attachMapStops(dest, itinerary) {
+  const points = new Map();
+  const add = (name, p) => {
+    if (name && p?.lat != null && p?.lon != null) points.set(attractionKey(name), { name, lat: p.lat, lon: p.lon });
+  };
+  for (const [name, p] of Object.entries(dest.placePoints || {})) add(name, p);
+  for (const r of dest.routes || []) add(r.name, r);
+  const entries = [...points.entries()].filter(([k]) => k.length >= 4);
 
+  return itinerary.map((day) => {
+    const stops = [];
+    const seen = new Set();
+    const push = (p) => {
+      if (!p || seen.has(p.name)) return;
+      seen.add(p.name);
+      stops.push({ name: p.name, lat: p.lat, lon: p.lon });
+    };
+    if (day.segment?.lat != null) {
+      if (day.segment.startLat != null) {
+        push({ name: day.segment.start, lat: day.segment.startLat, lon: day.segment.startLon });
+      }
+      push({ name: day.segment.end, lat: day.segment.lat, lon: day.segment.lon });
+    } else {
+      if (day.route?.lat != null) push({ name: day.route.name, lat: day.route.lat, lon: day.route.lon });
+      for (const item of day.items || []) {
+        if (/^(getting|trailhead transport)/i.test(String(item))) continue;
+        const key = attractionKey(item);
+        const exact = points.get(key);
+        if (exact) push(exact);
+        else {
+          const hit = entries.find(([k]) => key.includes(k));
+          if (hit) push(hit[1]);
+        }
+      }
+    }
+    return stops.length ? { ...day, stops: stops.slice(0, 5) } : day;
+  });
+}
+
+function buildBackpackingItinerary(dest, route, nights, days, routes, weights) {
+  const segments = route.segments?.length ? route.segments : synthesizeSegments(route);
   const daysOut = [];
 
-  // Fit segments into available days: prefer using all segments when days >= segments.
-  // Extra days become pre-trip staging and/or post-trek recovery.
   let preDays = 0;
   let postDays = 0;
   if (days > segments.length) {
     const extra = days - segments.length;
-    // Keep at least one recovery/town day after when we have room; otherwise front-load staging.
+    // Always keep a recovery day after the trek when there is room.
     postDays = Math.min(extra, Math.max(1, Math.ceil(extra / 2)));
     preDays = extra - postDays;
   }
 
   let segSlice = segments;
   if (days < segments.length) {
-    // Trip too short for full route — compress by taking a contiguous window of days
-    // that still starts with trailhead access and ends with an exit-ish day.
     segSlice = compressSegments(segments, days);
-    preDays = 0;
-    postDays = 0;
   }
 
-  let dayNum = 1;
+  const plan = makePlanState(dest, routes, weights);
+  const place = dest.name.split('&')[0].trim();
+  const logistics = String(route.transport?.notes || 'Check permits and weather before you set out.');
+
   for (let i = 0; i < preDays; i++) {
+    const items = [
+      i === 0 ? `Settle in near the gateway for ${route.name}.` : 'Repack food and fuel for the trail.',
+      logistics,
+      i === 0 ? `Trailhead transport plan: ${route.transport?.toTrailhead || 'Local transfer to trailhead.'}` : null,
+      ...takeIdeas(plan, ['sightseeing', 'outdoors', 'city'], 1),
+    ].filter(Boolean);
     daysOut.push({
-      day: dayNum++,
-      title: i === 0 ? `Arrive ${dest.name.split('&')[0].trim()}` : 'Gear check & staging',
+      title: i === 0 ? `Arrive in ${place}` : 'Gear check & staging',
       focus: 'backpacking',
-      items: [
-        `Settle in near the gateway for ${route.name}.`,
-        `Confirm permits, weather, and ${route.transport?.notes || 'logistics'}.`,
-        `Trailhead transport plan: ${route.transport?.toTrailhead || 'Local transfer to trailhead.'}`,
-        ...(dest.itineraryIdeas.city || dest.itineraryIdeas.sightseeing || []).slice(0, 1),
-      ],
+      items,
       segment: null,
-      routeMeta: {
-        name: route.name,
-        kind: 'staging',
-        transport: route.transport?.toTrailhead,
-      },
+      routeMeta: { name: route.name, kind: 'staging', transport: route.transport?.toTrailhead },
       tips: ['Double-check hut/camp reservations.', 'Buy any last fuel or food.'],
+      pacing: 'travel',
     });
   }
 
   segSlice.forEach((seg, idx) => {
     const isFirst = idx === 0;
     const isLast = idx === segSlice.length - 1;
+    plan.used.add(attractionKey(seg.start));
+    plan.used.add(attractionKey(seg.end));
     daysOut.push({
-      day: dayNum++,
       title: seg.title,
       focus: 'backpacking',
       items: [
         `${seg.start} → ${seg.end}`,
+        `${seg.distanceMi} mi, ${Number(seg.elevationFt || 0).toLocaleString()} ft gain`,
         `Sleep: ${seg.sleep}`,
         seg.notes,
-        isFirst && route.transport?.toTrailhead
-          ? `Getting there: ${route.transport.toTrailhead}`
-          : null,
-        isLast && route.transport?.fromTrailhead
-          ? `Getting out: ${route.transport.fromTrailhead}`
-          : null,
+        isFirst && route.transport?.toTrailhead ? `Getting there: ${route.transport.toTrailhead}` : null,
+        isLast && route.transport?.fromTrailhead ? `Getting out: ${route.transport.fromTrailhead}` : null,
       ].filter(Boolean),
       segment: seg,
       routeMeta: {
@@ -573,102 +648,42 @@ function buildBackpackingItinerary(dest, route, nights, days, orderedTypes, rout
       tips: isLast
         ? ['Build buffer before transfers.', 'Confirm shuttle/bus schedules.']
         : ['Camp early if weather builds.', 'Practice Leave No Trace.'],
+      pacing: 'trek',
     });
   });
 
-  const usedOnTrail = new Set(
-    daysOut.flatMap((d) => (d.items || []).map((x) => String(x).toLowerCase().replace(/[^a-z0-9]+/g, ''))),
-  );
-  const dayHikeRoutes = (dest.routes || []).filter((r) => r.activity === 'hiking');
-  const easyHikeNames = dayHikeRoutes
-    .filter((r) => (r.distanceMi || 0) > 0 && (r.distanceMi || 0) < EASY_HIKE_MI)
-    .map((r) => r.name);
-  const hardHikeNames = dayHikeRoutes.filter((r) => isHardHike(r)).map((r) => r.name);
-  const softAttractions = [
-    ...(dest.itineraryIdeas?.sightseeing || []),
-    ...(dest.itineraryIdeas?.outdoors || []),
-    ...(dest.itineraryIdeas?.city || []),
-  ].filter((name, idx, arr) => {
-    const key = String(name).toLowerCase().replace(/[^a-z0-9]+/g, '');
-    if (!key || usedOnTrail.has(key)) return false;
-    // Don't treat hard hike names as "recovery attractions"
-    if (hardHikeNames.some((h) => h.toLowerCase() === String(name).toLowerCase())) return false;
-    return arr.findIndex((x) => String(x).toLowerCase().replace(/[^a-z0-9]+/g, '') === key) === idx;
-  });
-
-  // Last trek segment mileage — if long, first post day must be rest-only
-  const lastSegMi = Number(segSlice[segSlice.length - 1]?.distanceMi) || 0;
-  const needHardRest = lastSegMi >= HARD_HIKE_MI || segSlice.length >= 2;
-
+  // Post-trek days follow the remaining interests, with no big hikes.
+  const restWeights = { ...weights, backpacking: 0 };
+  if ((weights.backpacking || 0) > 0) restWeights.outdoors = (restWeights.outdoors || 0) + weights.backpacking / 2;
+  const postFocus = allocateDayFocus(restWeights, Math.max(1, postDays - 1));
   for (let i = 0; i < postDays; i++) {
-    const isRestDay = i === 0 && needHardRest;
-    let picks = [];
-    let title;
-    let focus;
-    if (isRestDay) {
-      // No big hike the day after a multi-day trek
-      picks = [
-        'Shower, laundry, and a big meal after the trek.',
-        ...softAttractions.splice(0, 2),
-        ...easyHikeNames.splice(0, 1),
-      ].filter(Boolean);
-      title = 'Rest & recovery day';
-      focus = 'outdoors';
-    } else if (i === 1 && hardHikeNames.length && (weights.hiking || 0) >= 20) {
-      // Hard day hikes only after at least one rest day
-      picks = [hardHikeNames.shift(), ...softAttractions.splice(0, 2)].filter(Boolean);
-      title = picks[0] || 'Scenic day hike';
-      focus = 'hiking';
-    } else {
-      picks = [
-        ...easyHikeNames.splice(0, 1),
-        ...softAttractions.splice(0, 2),
-      ].filter(Boolean);
-      title = picks[0] || 'Easy explore day';
-      focus = orderedTypes[i % orderedTypes.length] || 'sightseeing';
+    const dayNum = daysOut.length + 1;
+    if (i === 0) {
+      const last = dayNum === days;
+      daysOut.push({
+        title: last ? 'Recovery & departure' : 'Rest & recovery day',
+        focus: 'outdoors',
+        items: [
+          'Shower, laundry, and a big meal after the trek.',
+          ...takeIdeas(plan, ['outdoors', 'sightseeing', 'city'], 2),
+        ],
+        segment: null,
+        routeMeta: null,
+        tips: ['Rest day after the trek — skip long day hikes.', 'Stretch and rehydrate.'],
+        pacing: 'rest',
+      });
+      continue;
     }
-    daysOut.push({
-      day: dayNum++,
-      title,
-      focus,
-      items: picks.length ? picks : ['Easy town / valley time — keep mileage low.'],
-      segment: null,
-      routeMeta: null,
-      tips: isRestDay
-        ? ['Rest day after the trek — skip long day hikes.', 'Stretch and rehydrate.']
-        : ['Keep daily mileage realistic.', 'Practice Leave No Trace.'],
-      pacing: isRestDay ? 'rest' : 'light',
+    const last = dayNum === days;
+    const day = makeVarietyDay(plan, dayNum, days, postFocus[i - 1] || 'outdoors', {
+      maxMi: last ? 3 : EASY_HIKE_MI,
+      light: last,
     });
-  }
-
-  // Guarantee exact day count — never attach hard day hikes immediately after trek
-  const usedRouteIds = new Set(
-    (routes || []).filter((r) => r.activity === 'backpacking').map((r) => r.id),
-  );
-  const usedAttractionsPad = new Set(usedOnTrail);
-  while (daysOut.length < days) {
-    const day = makeVarietyDay(
-      dest,
-      daysOut.length + 1,
-      days,
-      needHardRest
-        ? orderedTypes.filter((t) => t !== 'hiking' && t !== 'backpacking')
-        : orderedTypes,
-      routes.filter((r) => !isHardHike(r)),
-      weights,
-      0,
-      usedRouteIds,
-      usedAttractionsPad,
-    );
-    if (day.route) usedRouteIds.add(day.route.id);
-    for (const a of day._usedAttractions || []) usedAttractionsPad.add(a);
+    day.pacing = last ? 'travel' : 'light';
     daysOut.push(day);
   }
 
-  return daysOut.slice(0, days).map(({ _routeUsed, _usedAttractions, ...rest }, i) => ({
-    ...rest,
-    day: i + 1,
-  }));
+  return daysOut.slice(0, days);
 }
 
 function compressSegments(segments, targetDays) {
@@ -730,136 +745,131 @@ function synthesizeSegments(route) {
 function attractionKey(name) {
   return String(name || '')
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '');
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
-function makeVarietyDay(
-  dest,
-  dayNum,
-  totalDays,
-  orderedTypes,
-  routes,
-  weights,
-  routeCursor = 0,
-  usedRouteIds = new Set(),
-  usedAttractions = new Set(),
-) {
-  const focus = orderedTypes[(dayNum - 1) % orderedTypes.length] || 'sightseeing';
-  const themes = dest.dayThemes || [];
-  const urbanBias =
-    (weights.city || 0) + (weights.sightseeing || 0);
-  const trailBias =
-    (weights.hiking || 0) + (weights.outdoors || 0) + (weights.backpacking || 0);
-  // Day themes are city/sightseeing narratives — only use when urban weights win
-  const useTheme =
-    themes.length &&
-    urbanBias >= trailBias &&
-    (focus === 'city' || focus === 'sightseeing');
-  const theme = useTheme ? themes[(dayNum - 1) % themes.length] : null;
+function takeIdeas(plan, keys, count, { allowHikes = false } = {}) {
+  const out = [];
+  for (const key of keys) {
+    for (const idea of plan.dest.itineraryIdeas?.[key] || []) {
+      if (out.length >= count) return out;
+      const k = attractionKey(idea);
+      if (!k || plan.used.has(k)) continue;
+      if (!allowHikes && plan.hikeByKey.has(k)) continue;
+      plan.used.add(k);
+      out.push(idea);
+    }
+  }
+  return out;
+}
 
-  const ideas = theme
-    ? [...theme.items]
-    : [...(dest.itineraryIdeas[focus] || dest.itineraryIdeas.sightseeing || [])];
+const FOCUS_FALLBACKS = {
+  sightseeing: ['sightseeing', 'city', 'outdoors'],
+  city: ['city', 'sightseeing', 'outdoors'],
+  outdoors: ['outdoors', 'sightseeing', 'city'],
+  hiking: ['hiking', 'outdoors', 'sightseeing'],
+  backpacking: ['backpacking', 'hiking', 'outdoors', 'sightseeing'],
+};
 
+function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_MI, light = false } = {}) {
+  const { dest } = plan;
   const items = [];
-  const claimed = [];
-
   let route = null;
-  let _routeUsed = false;
-  if ((focus === 'hiking' || focus === 'outdoors') && routes.length && !theme) {
-    const dayHikes = routes.filter((r) => r.activity === 'hiking');
-    const pool = dayHikes.length ? dayHikes : routes.filter((r) => r.activity !== 'backpacking');
-    const unused = pool.filter((r) => !usedRouteIds.has(r.id));
-    if (unused.length) {
-      route = unused[routeCursor % unused.length];
-      _routeUsed = true;
+  let theme = null;
+
+  const trailFocus = focus === 'hiking' || focus === 'backpacking';
+  if (trailFocus || focus === 'outdoors') {
+    const cap = trailFocus ? maxMi : Math.min(maxMi, 4);
+    const available = plan.hikes.filter(
+      (r) => !plan.used.has(attractionKey(r.name)) && (r.distanceMi || 0) <= cap,
+    );
+    route = available[0] || null;
+    if (route) {
+      plan.used.add(attractionKey(route.name));
       items.push(
-        `${route.name} — ${route.distanceMi} mi, ${route.elevationFt.toLocaleString()} ft gain, ${route.difficulty}`,
+        `${route.name} — ${route.distanceMi} mi, ${Number(route.elevationFt || 0).toLocaleString()} ft gain, ${route.difficulty}`,
       );
-      items.push(route.summary);
-      items.push(`Getting there: ${route.transport.toTrailhead}`);
+      if (route.summary && !/^Named day hike/.test(route.summary)) items.push(route.summary);
     }
   }
 
-  // Each attraction appears at most once across the trip
-  const freshIdeas = ideas.filter((idea) => {
-    const key = attractionKey(idea);
-    if (!key || usedAttractions.has(key)) return false;
-    // Also skip if already claimed this day
-    if (claimed.includes(key)) return false;
-    return true;
-  });
+  if (focus === 'city' || focus === 'sightseeing') {
+    const themes = dest.dayThemes || [];
+    theme = themes.find((th, i) => !plan.usedThemes.has(i) && th.items.some((x) => !plan.used.has(attractionKey(x)))) || null;
+    if (theme) {
+      plan.usedThemes.add(themes.indexOf(theme));
+      for (const idea of theme.items) {
+        const k = attractionKey(idea);
+        if (plan.used.has(k)) continue;
+        plan.used.add(k);
+        items.push(idea);
+      }
+    }
+  }
 
-  // Prefer idea pool matching focus; fall back to sightseeing/city for padding
-  const focusPool = dest.itineraryIdeas?.[focus] || [];
-  const pool = [
-    ...freshIdeas,
-    ...focusPool,
-    ...(focus === 'city' || focus === 'sightseeing'
-      ? [...(dest.itineraryIdeas?.sightseeing || []), ...(dest.itineraryIdeas?.city || [])]
-      : [...(dest.itineraryIdeas?.outdoors || []), ...(dest.itineraryIdeas?.hiking || [])]),
-  ].filter((idea, idx, arr) => {
-    const key = attractionKey(idea);
-    if (!key || usedAttractions.has(key) || claimed.includes(key)) return false;
-    if (arr.findIndex((x) => attractionKey(x) === key) !== idx) return false;
-    return true;
-  });
-
-  const take = route ? 2 : 3;
-  for (const idea of pool) {
-    if (claimed.length >= take) break;
-    const key = attractionKey(idea);
-    claimed.push(key);
-    items.push(idea);
+  if (!theme) {
+    if (trailFocus && !route) {
+      items.push(...takeIdeas(plan, ['hiking', 'backpacking'], 1));
+      if (items.length) items.push(...takeIdeas(plan, ['outdoors', 'sightseeing'], 1));
+      else items.push(...takeIdeas(plan, ['outdoors', 'sightseeing'], light ? 1 : 2));
+    } else if (route) {
+      if (!isHardHike(route)) items.push(...takeIdeas(plan, ['outdoors', 'sightseeing', 'city'], 1));
+    } else {
+      items.push(...takeIdeas(plan, FOCUS_FALLBACKS[focus] || FOCUS_FALLBACKS.sightseeing, light ? 2 : 3));
+    }
   }
 
   if (!items.length) {
-    items.push(`Explore ${dest.name}`);
+    const filler = {
+      hiking: `Guided or self-paced day hike near ${dest.name} — ask the visitor center for a current pick.`,
+      backpacking: `Trail-skills or overnight-prep outing near ${dest.name}.`,
+      outdoors: `Open-air afternoon in the parks and green spaces around ${dest.name}.`,
+      city: `Neighborhood wandering, local food, and a museum in ${dest.name}.`,
+      sightseeing: `Museum or landmark visit in ${dest.name}.`,
+    };
+    items.push(filler[focus] || filler.sightseeing);
   }
 
-  const title = theme
+  // A trail day with no trail left is really an outdoors or sightseeing day.
+  let shownFocus = focus === 'backpacking' ? 'hiking' : focus;
+  if (trailFocus && !route && !(dest.itineraryIdeas?.hiking || []).includes(items[0]) && !(dest.itineraryIdeas?.backpacking || []).includes(items[0]) && !items[0].startsWith('Guided') && !items[0].startsWith('Trail-skills')) {
+    shownFocus = (dest.itineraryIdeas?.outdoors || []).includes(items[0]) ? 'outdoors' : 'sightseeing';
+  }
+
+  const title = theme && dayNum !== 1 && dayNum !== totalDays
     ? theme.title
-    : dayTitle(dest, dayNum, totalDays, focus, route, items);
+    : dayTitle(dest, dayNum, totalDays, shownFocus, route, theme ? [theme.title] : items);
 
   return {
     day: dayNum,
     title,
-    focus,
+    focus: shownFocus,
     items: items.slice(0, 5),
     route,
     segment: null,
-    routeMeta: route
-      ? {
-          name: route.name,
-          kind: 'day-hike',
-          difficulty: route.difficulty,
-        }
-      : null,
-    tips: tipForFocus(focus),
-    _routeUsed,
-    _usedAttractions: claimed,
+    routeMeta: route ? { name: route.name, kind: 'day-hike', difficulty: route.difficulty } : null,
+    tips: tipForFocus(shownFocus),
+    pacing: route && isHardHike(route) ? 'hard' : 'normal',
   };
 }
 
 function dayTitle(dest, dayNum, totalDays, focus, route, ideaSlice) {
-  if (dayNum === 1) {
-    const place = dest.highlights?.[0] || dest.name.split('&')[0].trim();
-    return `Arrive — ${place}`;
-  }
-  if (dayNum === totalDays) {
-    const last = ideaSlice[0] || dest.highlights?.[1] || 'Departure';
-    return `Last day — ${shortLabel(last)}`;
-  }
+  const place = dest.name.split('&')[0].trim();
+  if (dayNum === 1) return `Arrive in ${place}`;
+  if (dayNum === totalDays) return `Departure from ${place}`;
   if (route) return shortLabel(route.name);
-  if (ideaSlice[0]) return shortLabel(ideaSlice[0]);
-  const fallback = {
-    sightseeing: dest.highlights?.[0] || 'Sightseeing',
+  const labels = {
+    sightseeing: 'Sightseeing day',
     hiking: 'Trail day',
-    outdoors: dest.highlights?.[1] || 'Outdoors',
-    city: dest.itineraryIdeas?.city?.[0] || 'City explore',
-    backpacking: 'On trail',
+    outdoors: 'Outdoors day',
+    city: 'Neighborhoods & culture',
+    backpacking: 'Trail day',
   };
-  return shortLabel(fallback[focus] || 'Explore');
+  const first = String(ideaSlice[0] || '');
+  if (first && first.length <= 48) return `${labels[focus] || 'Explore'}: ${first}`;
+  return labels[focus] || 'Explore';
 }
 
 function shortLabel(text) {

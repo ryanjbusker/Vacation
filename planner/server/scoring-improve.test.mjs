@@ -1,5 +1,5 @@
 /**
- * Search ranking helpers, itinerary pacing, cost/flights, and weight→focus.
+ * Search ranking, itinerary pacing, costs, weight-driven focus, and sharing.
  * Run: node planner/server/scoring-improve.test.mjs
  */
 import assert from 'node:assert/strict';
@@ -7,241 +7,209 @@ import {
   buildItinerary,
   estimateTripCost,
   budgetComparison,
-  HARD_HIKE_MI,
+  allocateDayFocus,
   isHardHike,
+  rankDestinations,
+  EASY_HIKE_MI,
 } from '../src/lib/scoring.js';
-import { scorePlaceSuggestion as scoreWiki, QUERY_PLACE_ALIASES } from './wikidata.js';
+import { scorePlaceSuggestion, QUERY_PLACE_ALIASES, foldPlace } from './wikidata.js';
+import { buildGroundedItinerary, maybeAiEnrichItinerary } from './discover.js';
+import { resetGroqCaches } from './groq.js';
+import { DESTINATIONS } from '../src/data/destinations.js';
+import { encodeShareHash, decodeShareHash } from '../src/lib/trips.js';
+
+delete process.env.GROQ_API_KEY;
+delete process.env.OPENAI_API_KEY;
+
+const rank = (items, q) =>
+  items
+    .map((i) => ({ ...i, score: scorePlaceSuggestion(i, q, { instances: i.instances || [], aliasTitles: QUERY_PLACE_ALIASES[q] || [], order: i.order ?? null }) }))
+    .sort((a, b) => b.score - a.score)
+    .map((i) => i.title);
 
 {
-  assert.ok(QUERY_PLACE_ALIASES.glacier?.length);
-  assert.ok(QUERY_PLACE_ALIASES.yosemite?.length);
-  const glacier = {
-    title: 'Glacier National Park (U.S.)',
-    description: 'national park in Montana',
-    kind: 'park',
-  };
-  const concept = {
-    title: 'Glacier',
-    description: 'persistent body of dense ice',
-    kind: 'other',
-  };
-  const g = scoreWiki(glacier, 'glacier', {
-    instances: ['national park', 'protected area'],
-    aliasTitles: QUERY_PLACE_ALIASES.glacier,
-  });
-  const c = scoreWiki(concept, 'glacier', {
-    instances: ['glacier'],
-    aliasTitles: QUERY_PLACE_ALIASES.glacier,
-  });
-  assert.ok(g > c, `place (${g}) should rank above concept (${c})`);
-  console.log('ok: glacier place ranks above glacier concept', g, '>', c);
+  const cases = [
+    ['glacier', 'Glacier National Park (U.S.)', 'Glacier', 'large persistent body of ice'],
+    ['zion', 'Zion National Park', 'Zion', 'Wikimedia disambiguation page'],
+    ['banff', 'Banff National Park', 'Banff', 'general term'],
+    ['smoky', 'Great Smoky Mountains National Park', 'Smoky', 'general term'],
+  ];
+  for (const [q, place, concept, desc] of cases) {
+    const order = rank([
+      { title: concept, description: desc, order: 0 },
+      { title: place, description: 'national park', order: 3 },
+    ], q);
+    assert.equal(order[0], place, `${q}: ${order}`);
+  }
+  const yose = rank([
+    { title: 'Yosemite Sam', description: 'Looney Tunes character', order: 0 },
+    { title: 'Yosemite National Park', description: 'national park in California', order: 1 },
+  ], 'yosemite');
+  assert.equal(yose[0], 'Yosemite National Park');
+  const full = rank([
+    { title: 'Yosemite National Park MPS', description: 'multiple listing', order: 0 },
+    { title: 'Yosemite National Park', description: 'national park', order: 1 },
+  ], 'yosemite national park');
+  assert.equal(full[0], 'Yosemite National Park');
+  const paris = rank([
+    { title: 'Paris, Texas', description: 'city in Texas', instances: ['Q1093829'], order: 1 },
+    { title: 'Paris', description: 'capital of France', instances: ['Q515'], order: 0 },
+  ], 'paris');
+  assert.equal(paris[0], 'Paris');
+  assert.equal(foldPlace('Kyōto'), 'kyoto');
+  assert.doesNotThrow(() => scorePlaceSuggestion({ title: 'x' }, '(a'));
+  console.log('ok: search ranking puts travel destinations first');
 }
 
+const costs = { nightlyLodging: 160, dailyFood: 55, dailyActivities: 40, transportIn: 120 };
+
 {
-  const yose = scoreWiki(
-    { title: 'Yosemite National Park', description: 'national park in California', kind: 'park' },
-    'yosemite',
-    { instances: ['national park'], aliasTitles: QUERY_PLACE_ALIASES.yosemite },
-  );
-  const sam = scoreWiki(
-    { title: 'Yosemite Sam', description: 'Looney Tunes character', kind: 'other' },
-    'yosemite',
-    { instances: ['fictional character'], aliasTitles: QUERY_PLACE_ALIASES.yosemite },
-  );
-  assert.ok(yose > sam, `Yosemite NP (${yose}) > Yosemite Sam (${sam})`);
-  console.log('ok: Yosemite NP ranks above Yosemite Sam');
+  const dest = { name: 'Yosemite', country: 'US', lat: 37.8651, lon: -119.5383, ...costs };
+  const iah = estimateTripCost(dest, 4);
+  const sfo = estimateTripCost(dest, 4, { homeAirport: 'SFO' });
+  assert.equal(iah.homeAirport, 'IAH');
+  assert.ok(iah.flights > sfo.flights, 'home airport drives flight estimate');
+  assert.equal(iah.total, iah.flights + iah.lodging + iah.food + iah.activities + iah.transport);
+  assert.equal(budgetComparison(iah, iah.total + 100).status, 'under');
+  assert.equal(budgetComparison(iah, iah.total - 100).status, 'over');
+  const ranked = rankDestinations(DESTINATIONS, { nights: 4, budget: 3000, region: 'ANY', homeAirport: 'DEN', weights: { hiking: 50, city: 50 } });
+  assert.equal(ranked.length, DESTINATIONS.length);
+  assert.ok(ranked.every((r) => r.cost.homeAirport === 'DEN' && r.dest.lat != null));
+  console.log('ok: cost breakdown and budget comparison');
 }
 
-{
-  // Cost includes flights from IAH by default
-  const dest = {
-    name: 'Yosemite National Park',
-    country: 'US',
-    lat: 37.8651,
-    lon: -119.5383,
-    nightlyLodging: 160,
-    dailyFood: 55,
-    dailyActivities: 40,
-    transportIn: 120,
-  };
-  const cost = estimateTripCost(dest, 4, { homeAirport: 'IAH' });
-  assert.ok(cost.flights > 0, 'expected flight estimate');
-  assert.equal(cost.homeAirport, 'IAH');
-  assert.ok(cost.total > cost.subtotalGround);
-  const under = budgetComparison(cost, cost.total + 500);
-  assert.ok(under.status === 'under' || under.status === 'fits');
-  const over = budgetComparison(cost, Math.max(200, cost.total - 800));
-  assert.ok(over.status === 'over' || over.status === 'well_over');
-  console.log('ok: trip cost includes IAH flights', cost.flights, 'total', cost.total);
-}
+const yosemite = {
+  id: 'live-yosemite-national-park',
+  name: 'Yosemite National Park',
+  live: true,
+  kind: 'park',
+  country: 'US',
+  region: 'California',
+  lat: 37.8651,
+  lon: -119.5383,
+  scores: { sightseeing: 70, hiking: 95, outdoors: 98, city: 15, backpacking: 85 },
+  tags: ['hiking'],
+  routes: [],
+  itineraryIdeas: {},
+  ...costs,
+};
 
 {
-  // Pacing: after multi-day trek, first post day is rest — no hard hike
-  const dest = {
-    name: 'Yosemite National Park',
-    country: 'US',
-    scores: { sightseeing: 40, hiking: 90, outdoors: 95, city: 10, backpacking: 80 },
-    nightlyLodging: 160,
-    dailyFood: 55,
-    dailyActivities: 40,
-    transportIn: 120,
-    highlights: ['Valley'],
-    itineraryIdeas: {
-      sightseeing: ['Valley View', 'Museum'],
-      outdoors: ['Meadow stroll'],
-      hiking: [],
-      city: ['Gateway town dinner'],
-      backpacking: [],
-    },
-    routes: [
-      {
-        id: 'jmt-lite',
-        name: 'High Sierra Loop',
-        activity: 'backpacking',
-        nights: 2,
-        distanceMi: 28,
-        elevationFt: 4000,
-        difficulty: 'strenuous',
-        summary: 'Classic loop',
-        transport: { toTrailhead: 'Drive', fromTrailhead: 'Drive' },
-        segments: [
-          {
-            title: 'Day 1',
-            start: 'TH',
-            end: 'Camp A',
-            distanceMi: 10,
-            elevationFt: 2000,
-            sleep: 'Camp A',
-            notes: '',
-          },
-          {
-            title: 'Day 2',
-            start: 'Camp A',
-            end: 'Camp B',
-            distanceMi: 11,
-            elevationFt: 1500,
-            sleep: 'Camp B',
-            notes: '',
-          },
-          {
-            title: 'Day 3',
-            start: 'Camp B',
-            end: 'TH',
-            distanceMi: 7,
-            elevationFt: 500,
-            sleep: 'Town',
-            notes: '',
-          },
-        ],
-      },
-      {
-        id: 'clouds-rest',
-        name: 'Clouds Rest',
-        activity: 'hiking',
-        distanceMi: 14.5,
-        elevationFt: 3000,
-        difficulty: 'strenuous',
-        summary: 'Long hard day hike',
-        transport: { toTrailhead: 'Drive', fromTrailhead: 'Drive' },
-      },
-      {
-        id: 'mist',
-        name: 'Mist Trail',
-        activity: 'hiking',
-        distanceMi: 5.5,
-        elevationFt: 1000,
-        difficulty: 'moderate',
-        summary: 'Falls hike',
-        transport: { toTrailhead: 'Shuttle', fromTrailhead: 'Shuttle' },
-      },
-    ],
-  };
-
-  const days = buildItinerary(dest, {
-    nights: 5,
+  const out = await buildGroundedItinerary(yosemite, {
+    nights: 7,
     budget: 3000,
-    region: 'US',
     weights: { backpacking: 50, hiking: 30, outdoors: 15, sightseeing: 5, city: 0 },
   });
-  assert.ok(days.length >= 5, `expected >=5 days, got ${days.length}`);
-  const trekEndIdx = days.findLastIndex((d) => d.segment);
-  assert.ok(trekEndIdx >= 0, 'expected trek segments');
-  if (trekEndIdx < days.length - 1) {
-    const next = days[trekEndIdx + 1];
-    const hardInNext = (next.items || []).some(
-      (it) => /clouds rest/i.test(it) || isHardHike({ distanceMi: HARD_HIKE_MI + 1 }),
-    );
-    assert.equal(next.pacing === 'rest' || !/clouds rest/i.test(JSON.stringify(next)), true);
-    assert.ok(!hardInNext || next.pacing === 'rest' || !/Clouds Rest/i.test(JSON.stringify(next)));
-    assert.ok(
-      !/Clouds Rest/i.test(JSON.stringify(next)),
-      `rest day after trek must not include Clouds Rest: ${JSON.stringify(next)}`,
-    );
+  const days = out.itinerary;
+  assert.equal(days.length, 8);
+  const lastTrek = days.findLastIndex((d) => d.segment);
+  assert.ok(lastTrek >= 0 && lastTrek < days.length - 1, 'trek followed by a recovery day');
+  assert.equal(days[lastTrek + 1].pacing, 'rest');
+  for (const d of days.slice(lastTrek + 1)) {
+    const text = JSON.stringify(d.items);
+    assert.doesNotMatch(text, /Clouds Rest|Half Dome|Panorama Trail/, text);
+    if (d.route) assert.ok(d.route.distanceMi <= EASY_HIKE_MI);
   }
-  console.log('ok: rest after trek — no Clouds Rest on recovery day');
+  for (const d of days.filter((x) => x.segment)) {
+    assert.ok(d.segment.distanceMi <= 14);
+    assert.equal(d.stops?.length, 2, 'trek segment has mapped endpoints');
+  }
+  console.log('ok: rest after trek and no big hikes afterwards');
 }
 
 {
-  // Same place, different weights → meaningfully different day focus
-  const dest = {
-    name: 'Kyoto',
-    country: 'INTL',
-    scores: { sightseeing: 90, hiking: 40, outdoors: 45, city: 85, backpacking: 5 },
-    nightlyLodging: 140,
-    dailyFood: 50,
-    dailyActivities: 45,
-    transportIn: 80,
-    highlights: ['Gion', 'Fushimi'],
-    dayThemes: [
-      { title: 'Temples east', items: ['Kiyomizu-dera', 'Sannenzaka'] },
-      { title: 'Arashiyama', items: ['Bamboo grove', 'Tenryu-ji'] },
-      { title: 'Downtown', items: ['Nishiki Market', 'Pontocho'] },
-    ],
-    itineraryIdeas: {
-      sightseeing: ['Fushimi Inari', 'Kinkaku-ji', 'Philosopher Path'],
-      hiking: ['Kurama to Kibune', 'Daimonji'],
-      outdoors: ['Arashiyama bamboo', 'Botanical garden'],
-      city: ['Nishiki Market', 'Gion evening', 'Pontocho alleys', 'Downtown cafe hop'],
-      backpacking: [],
-    },
-    routes: [
-      {
-        id: 'kurama',
-        name: 'Kurama to Kibune',
-        activity: 'hiking',
-        distanceMi: 5,
-        elevationFt: 1200,
-        difficulty: 'moderate',
-        summary: 'Forest traverse',
-        transport: { toTrailhead: 'Train', fromTrailhead: 'Train' },
-      },
-    ],
+  const out = await buildGroundedItinerary(yosemite, {
+    nights: 6,
+    budget: 3000,
+    weights: { hiking: 80, outdoors: 10, sightseeing: 10, city: 0, backpacking: 0 },
+  });
+  const days = out.itinerary;
+  const hikes = out.destination.routes.filter((r) => r.activity === 'hiking');
+  days.forEach((d, i) => {
+    const text = d.items.join(' ');
+    assert.ok(hikes.filter((h) => text.includes(h.name)).length <= 1, `one hike per day: ${text}`);
+    if (i > 0 && days[i - 1].route && isHardHike(days[i - 1].route)) {
+      assert.ok(!d.route || !isHardHike(d.route), 'no consecutive hard hikes');
+    }
+  });
+  assert.ok(!days[0].route || !isHardHike(days[0].route), 'arrival day stays light');
+  assert.ok(!days.at(-1).route || !isHardHike(days.at(-1).route), 'departure day stays light');
+  console.log('ok: daily mileage stays realistic');
+}
+
+const kyoto = {
+  id: 'live-kyoto',
+  name: 'Kyoto',
+  live: true,
+  kind: 'city',
+  country: 'INTL',
+  region: 'Japan',
+  lat: 35.0116,
+  lon: 135.7681,
+  scores: { sightseeing: 90, hiking: 40, outdoors: 45, city: 85, backpacking: 5 },
+  tags: ['city'],
+  routes: [],
+  itineraryIdeas: {},
+  ...costs,
+};
+const hikeWeights = { hiking: 60, outdoors: 25, sightseeing: 10, city: 5, backpacking: 0 };
+const cityWeights = { city: 50, sightseeing: 40, outdoors: 5, hiking: 5, backpacking: 0 };
+
+{
+  assert.deepEqual(allocateDayFocus({ hiking: 100 }, 4), ['hiking', 'hiking', 'hiking', 'hiking']);
+  const hike = (await buildGroundedItinerary(kyoto, { nights: 4, budget: 2500, weights: hikeWeights })).itinerary;
+  const city = (await buildGroundedItinerary(kyoto, { nights: 4, budget: 2500, weights: cityWeights })).itinerary;
+  const count = (days, set) => days.filter((d) => set.includes(d.focus)).length;
+  assert.ok(count(hike, ['hiking', 'outdoors']) >= 4, hike.map((d) => d.focus).join());
+  assert.ok(count(city, ['city', 'sightseeing']) >= 4, city.map((d) => d.focus).join());
+  assert.ok(hike.filter((d) => d.route).length >= 3, 'hiking weights produce trail days');
+  assert.equal(city.filter((d) => d.route).length, 0, 'city weights produce no trail days');
+  assert.match(city.flatMap((d) => d.items).join(' '), /Museum|Gion|Market/);
+  console.log('ok: same place, different weights → different day focus');
+}
+
+{
+  // The AI prompt carries the user's weights, and AI output cannot override them.
+  const out = await buildGroundedItinerary(kyoto, { nights: 4, budget: 2500, weights: cityWeights });
+  const base = buildItinerary(out.destination, { nights: 4, weights: cityWeights });
+  let sent = null;
+  const prevFetch = globalThis.fetch;
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  resetGroqCaches();
+  globalThis.fetch = async (url, init) => {
+    const body = String(url).includes('/models')
+      ? { data: [{ id: 'openai/gpt-oss-120b' }] }
+      : ((sent = JSON.parse(init.body)), {
+          model: 'openai/gpt-oss-120b',
+          choices: [{ message: { content: JSON.stringify({ days: base.map((d) => ({ day: d.day, title: 'Hike', focus: 'hiking', items: ['Mount Hiei hike from Shugakuin'], tips: [] })) }) } }],
+        });
+    return { ok: true, status: 200, text: async () => JSON.stringify(body) };
   };
+  try {
+    const ai = await maybeAiEnrichItinerary(out.destination, { nights: 4, weights: cityWeights }, base);
+    const facts = JSON.parse(sent.messages[1].content);
+    assert.equal(Math.round(facts.userWeights.city), 50);
+    assert.equal(facts.orderedFocus[0].focus, 'city');
+    assert.match(sent.messages[0].content, /userWeights/);
+    assert.deepEqual(ai.itinerary.map((d) => d.focus), base.map((d) => d.focus));
+    assert.ok(ai.itinerary.every((d) => !d.items.includes('Mount Hiei hike from Shugakuin')));
+  } finally {
+    globalThis.fetch = prevFetch;
+    delete process.env.GROQ_API_KEY;
+    resetGroqCaches();
+  }
+  console.log('ok: AI prompt honors user weights');
+}
 
-  const hikeDays = buildItinerary(dest, {
-    nights: 4,
-    budget: 2500,
-    region: 'INTL',
-    weights: { hiking: 55, outdoors: 25, sightseeing: 15, city: 5, backpacking: 0 },
-  });
-  const cityDays = buildItinerary(dest, {
-    nights: 4,
-    budget: 2500,
-    region: 'INTL',
-    weights: { city: 50, sightseeing: 35, outdoors: 10, hiking: 5, backpacking: 0 },
-  });
-
-  const hikeFocus = hikeDays.map((d) => d.focus);
-  const cityFocus = cityDays.map((d) => d.focus);
-  const hikeTrailish = hikeFocus.filter((f) => f === 'hiking' || f === 'outdoors').length;
-  const cityUrban = cityFocus.filter((f) => f === 'city' || f === 'sightseeing').length;
-  assert.ok(
-    hikeTrailish >= 2 || hikeFocus.join() !== cityFocus.join(),
-    `hike focus should differ: hike=${hikeFocus} city=${cityFocus}`,
-  );
-  assert.ok(cityUrban >= 2, `city weights should yield city/sightseeing days: ${cityFocus}`);
-  assert.notDeepEqual(hikeFocus, cityFocus, 'focus sequences must differ by weights');
-  console.log('ok: same place different weights → different focus', hikeFocus, 'vs', cityFocus);
+{
+  const itinerary = buildItinerary({ ...kyoto, itineraryIdeas: { city: ['Gion'] } }, { nights: 2, weights: cityWeights });
+  const hash = encodeShareHash({ dest: { ...kyoto, name: 'Kyōto' }, prefs: { nights: 2, budget: 2000, weights: cityWeights }, itinerary, match: 90 });
+  const back = decodeShareHash(hash);
+  assert.equal(back.dest.name, 'Kyōto');
+  assert.equal(back.itinerary.length, 3);
+  assert.equal(back.prefs.budget, 2000);
+  assert.equal(decodeShareHash('#trip=@@@'), null);
+  console.log('ok: share link round-trips');
 }
 
 console.log('\nAll scoring-improve tests passed.');

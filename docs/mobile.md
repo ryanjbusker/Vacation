@@ -1,27 +1,18 @@
-# Mobile & App Store path
+# Mobile and App Store path
 
-WanderWeight’s planner (`planner/`) is a **mobile-first Progressive Web App**:
+WanderWeight is currently an installable Progressive Web App. The planner in `planner/` ships a web app manifest, PNG icons, and a service worker that caches the app shell for offline use. Saved trips stay available offline; discovery and itinerary generation need a network connection.
 
-- Web app manifest (`planner/public/manifest.webmanifest`)
-- Service worker offline shell (`planner/public/sw.js`)
-- Touch-friendly controls and a phone-friendly step / bottom-sheet layout
+## How the frontend is prepared
 
-You can install it from the browser (Add to Home Screen / Install app) today.
+- `planner/src/lib/api.js` is the only place that calls the backend. Set `VITE_API_BASE` to the deployed Netlify origin when the app runs inside a native shell.
+- `planner/vite.config.js` accepts `VITE_BASE=./` so the build works from a native app bundle.
+- The service worker is skipped inside a Capacitor shell.
+- The layout is mobile-first, with large touch targets and safe-area padding.
 
-## Later: Capacitor → App Store
+## Path to the App Store
 
-Do **not** add Capacitor or native Xcode/Android projects until you are ready to ship a store build. When you are:
-
-1. Build the web app: `cd planner && npm run build` (output in `planner/dist`).
-2. `npm create @capacitor/app` (or `npx cap init`) with **webDir** pointing at `planner/dist`.
-3. `npx cap add ios` (and optionally `android`).
-4. Open the iOS project in Xcode, set signing / bundle ID, icons, and privacy strings.
-5. Test on a device / TestFlight, then submit to App Review.
-
-Keep UI logic in the Vite SPA (no Capacitor plugins required for the core planner). Prefer Capacitor Preferences / Filesystem only if you outgrow `localStorage` for saved trips.
-
-## Design constraints for store readiness
-
-- Bottom navigation / step flows work at ~390px width.
-- Sliders have large touch targets (≥44px).
-- Offline shell loads the app chrome; live discovery still needs network for `/api/*`.
+1. Build the web assets for native use: `cd planner && VITE_BASE=./ VITE_API_BASE=https://buskers-vacation.netlify.app npm run build`.
+2. Add Capacitor (`@capacitor/core`, `@capacitor/cli`, `@capacitor/ios`) with `webDir` set to `dist`, then run `npx cap add ios`.
+3. Allow the Capacitor origin (`capacitor://localhost`) on the `/api/*` functions and add rate limiting for public traffic.
+4. Join the Apple Developer Program, set the bundle ID and signing in Xcode, and add the app icon, privacy policy, and App Store privacy details.
+5. Test on a device and through TestFlight, then submit for App Review.

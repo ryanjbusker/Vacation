@@ -14,6 +14,8 @@ export const ACTIVITY_KEYS = [
 export const DESTINATIONS = [
   {
     id: 'zion',
+    lat: 37.2982,
+    lon: -113.0263,
     name: 'Zion National Park',
     region: 'Utah, USA',
     country: 'US',
@@ -113,6 +115,8 @@ export const DESTINATIONS = [
   },
   {
     id: 'banff',
+    lat: 51.1784,
+    lon: -115.5708,
     name: 'Banff & Lake Louise',
     region: 'Alberta, Canada',
     country: 'INTL',
@@ -168,6 +172,8 @@ export const DESTINATIONS = [
   },
   {
     id: 'nyc',
+    lat: 40.7128,
+    lon: -74.006,
     name: 'New York City',
     region: 'New York, USA',
     country: 'US',
@@ -192,6 +198,8 @@ export const DESTINATIONS = [
   },
   {
     id: 'barcelona',
+    lat: 41.3874,
+    lon: 2.1686,
     name: 'Barcelona',
     region: 'Catalonia, Spain',
     country: 'INTL',
@@ -232,6 +240,8 @@ export const DESTINATIONS = [
   },
   {
     id: 'olympic',
+    lat: 47.8021,
+    lon: -123.6044,
     name: 'Olympic National Park',
     region: 'Washington, USA',
     country: 'US',
@@ -369,6 +379,8 @@ export const DESTINATIONS = [
   },
   {
     id: 'tokyo',
+    lat: 35.6762,
+    lon: 139.6503,
     name: 'Tokyo',
     region: 'Japan',
     country: 'INTL',
@@ -409,6 +421,8 @@ export const DESTINATIONS = [
   },
   {
     id: 'sedona',
+    lat: 34.8697,
+    lon: -111.761,
     name: 'Sedona',
     region: 'Arizona, USA',
     country: 'US',
@@ -449,6 +463,8 @@ export const DESTINATIONS = [
   },
   {
     id: 'patagonia',
+    lat: -50.9423,
+    lon: -73.4068,
     name: 'Torres del Paine',
     region: 'Patagonia, Chile',
     country: 'INTL',
@@ -684,6 +700,8 @@ export const DESTINATIONS = [
   },
   {
     id: 'asheville',
+    lat: 35.5951,
+    lon: -82.5515,
     name: 'Asheville & Blue Ridge',
     region: 'North Carolina, USA',
     country: 'US',
@@ -739,6 +757,8 @@ export const DESTINATIONS = [
   },
   {
     id: 'lisbon',
+    lat: 38.7223,
+    lon: -9.1393,
     name: 'Lisbon',
     region: 'Portugal',
     country: 'INTL',
@@ -779,6 +799,8 @@ export const DESTINATIONS = [
   },
   {
     id: 'grand-canyon',
+    lat: 36.0544,
+    lon: -112.1401,
     name: 'Grand Canyon (South Rim)',
     region: 'Arizona, USA',
     country: 'US',
@@ -863,6 +885,8 @@ export const DESTINATIONS = [
   },
   {
     id: 'reykjavik',
+    lat: 64.1466,
+    lon: -21.9426,
     name: 'Reykjavík & Golden Circle',
     region: 'Iceland',
     country: 'INTL',

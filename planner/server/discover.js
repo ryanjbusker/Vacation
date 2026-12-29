@@ -13,6 +13,7 @@ import {
   mapCandidateToDestination,
   searchPlaceSuggestions,
   resolvePlaceCandidate,
+  foldPlace,
   USER_AGENT,
 } from './wikidata.js';
 import {
@@ -24,7 +25,10 @@ import {
   buildItinerary,
   suggestPrefsForDestination,
   defaultPrefs,
+  attachMapStops,
+  isHardHike,
 } from '../src/lib/scoring.js';
+import { knownPlacePoints } from './classicRoutes.js';
 import { groqChatJson, getAiStatus, resolveGroqModelCandidates, pickBestGroqModel } from './groq.js';
 
 export { getAiStatus };
@@ -106,6 +110,7 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
     routes: grounded.routes,
     itineraryIdeas: ideas.itineraryIdeas,
     dayThemes: ideas.dayThemes || null,
+    placePoints: features.points || {},
     highlights: ideas.highlights.length ? ideas.highlights : dest.highlights,
     transportBlurb: grounded.transportIn,
     trailhead: grounded.trailhead,
@@ -116,6 +121,7 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
       trailNames: features.trails.slice(0, 8).map((t) => t.name),
       attractionNames: features.attractions.slice(0, 8),
       dayThemes: ideas.dayThemes || null,
+    placePoints: features.points || {},
     },
     noVerifiedBackpacking,
     noVerifiedRouteNote: note,
@@ -125,7 +131,8 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
 }
 
 function buildAiFacts(dest, prefs, baseItinerary, features) {
-  const bpRoute = (dest.routes || []).find((r) => r.activity === 'backpacking');
+  const usesTrek = baseItinerary.some((d) => d.segment);
+  const bpRoute = usesTrek ? (dest.routes || []).find((r) => r.activity === 'backpacking') : null;
   const weights = normalizeWeights(prefs.weights || {});
   const orderedFocus = Object.entries(weights)
     .filter(([, w]) => w > 0)
@@ -159,12 +166,16 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
       .filter((r) => r.activity === 'hiking')
       .slice(0, 6)
       .map((r) => ({ name: r.name, distanceMi: r.distanceMi, elevationFt: r.elevationFt })),
-    attractions: [...new Set(dest.itineraryIdeas?.sightseeing || features?.attractions || [])].slice(0, 16),
+    attractions: [...new Set(dest.itineraryIdeas?.sightseeing || features?.attractions || [])].slice(0, 24),
+    ideasByFocus: Object.fromEntries(
+      orderedFocus.map(({ focus }) => [focus, (dest.itineraryIdeas?.[focus] || []).slice(0, 12)]),
+    ),
     dayThemes: dest.dayThemes || features?.themes || null,
     draft: baseItinerary.map((d) => ({
       day: d.day,
       title: d.title,
       focus: d.focus,
+      pacing: d.pacing || 'normal',
       items: (d.items || []).slice(0, 5),
       segment: d.segment
         ? {
@@ -183,8 +194,8 @@ function itinerarySystemPrompt(dayCount) {
   return `You compose the final day-by-day vacation itinerary from retrieved facts only.
 Rules:
 - Honor userWeights / orderedFocus: heavy hiking or backpacking → trail days; heavy city or sightseeing → museums, neighborhoods, culture; heavy outdoors → scenic/nature days that are not necessarily long hikes.
-- Prefer the draft day's focus when present; redistribute only to better match userWeights.
-- After a multi-day trek or hard hike day (≥10 mi), the next day should be rest/easy — no hard day hike.
+- Keep each draft day's focus exactly; fill that day with ideasByFocus items for that focus.
+- Keep each draft day's pacing. On rest, travel, and light days do not add long hikes. Schedule at most one day hike per day and never two hard hikes (≥10 mi) on consecutive days.
 - Use ONLY place names, trails, camps, and attractions present in the facts for THIS destination.
 - Do not invent Camp 1/Camp 2 or landmarks outside the lists.
 - Never borrow trails from another park (e.g. do not use Yosemite's Mist Trail / Glacier Point when the destination is Glacier National Park).
@@ -196,7 +207,12 @@ Rules:
 - The "days" array MUST have exactly ${dayCount} entries (day 1..${dayCount}).`;
 }
 
-function mergeAiDays(parsed, baseItinerary) {
+function mergeAiDays(parsed, baseItinerary, dest = {}) {
+  const hikes = (dest.routes || []).filter((r) => r.activity === 'hiking' && r.name);
+  const hikesIn = (items) => {
+    const text = (items || []).join(' ').toLowerCase();
+    return hikes.filter((h) => text.includes(String(h.name).toLowerCase()));
+  };
   if (!Array.isArray(parsed?.days) || !parsed.days.length) {
     return { itinerary: null, error: 'groq_missing_days_array' };
   }
@@ -213,17 +229,35 @@ function mergeAiDays(parsed, baseItinerary) {
     });
   }
 
-  const itinerary = daysIn.map((d, i) => ({
-    ...baseItinerary[i],
-    title: d.title || baseItinerary[i]?.title,
-    items: Array.isArray(d.items) && d.items.length ? d.items : baseItinerary[i]?.items,
-    tips: Array.isArray(d.tips) ? d.tips : baseItinerary[i]?.tips,
-    day: i + 1,
-    segment: baseItinerary[i]?.segment || null,
-    route: baseItinerary[i]?.route || null,
-    routeMeta: baseItinerary[i]?.routeMeta || null,
-    focus: d.focus || baseItinerary[i]?.focus || 'sightseeing',
-  }));
+  const itinerary = daysIn.map((d, i) => {
+    const base = baseItinerary[i];
+    let items = Array.isArray(d.items) && d.items.length ? d.items : base?.items;
+    let title = d.title || base?.title;
+    // Enforce pacing: the AI may reword, but may not add hikes the plan ruled out.
+    if (!base?.segment) {
+      const allowed = new Set(hikesIn(base?.items).map((h) => h.name));
+      if (base?.route) allowed.add(base.route.name);
+      const extra = hikesIn(items).filter((h) => !allowed.has(h.name));
+      const restricted = ['rest', 'travel', 'light'].includes(base?.pacing);
+      const offFocus = base?.focus === 'city' || base?.focus === 'sightseeing';
+      if (extra.length && (restricted || offFocus || extra.some((h) => isHardHike(h)) || hikesIn(items).length > 1)) {
+        items = base.items;
+        title = base.title;
+      }
+    }
+    const { stops, ...rest } = base || {};
+    return {
+      ...rest,
+      title,
+      items,
+      tips: Array.isArray(d.tips) ? d.tips : base?.tips,
+      day: i + 1,
+      segment: base?.segment || null,
+      route: base?.route || null,
+      routeMeta: base?.routeMeta || null,
+      focus: base?.focus || d.focus || 'sightseeing',
+    };
+  });
 
   const notes = [];
   if (parsed.days.length !== baseItinerary.length) {
@@ -255,7 +289,7 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
     if (!result.ok) {
       return { itinerary: null, error: result.error, model: result.model };
     }
-    const merged = mergeAiDays(result.parsed, baseItinerary);
+    const merged = mergeAiDays(result.parsed, baseItinerary, dest);
     const notes = [result.note, merged.error].filter(Boolean);
     return {
       itinerary: merged.itinerary,
@@ -310,7 +344,7 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
     } catch {
       return { itinerary: null, error: 'openai_content_json_parse_failed', model };
     }
-    const merged = mergeAiDays(parsed, baseItinerary);
+    const merged = mergeAiDays(parsed, baseItinerary, dest);
     return { itinerary: merged.itinerary, error: merged.error, model };
   } catch (err) {
     const reason =
@@ -333,10 +367,12 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
   if (dest?.live) {
     // Cap enrichment so Groq still has budget inside Netlify's ~26–30s limit.
     const enrich = enrichDestinationWithTrails(dest, nights);
+    let timer;
     const timed = await Promise.race([
       enrich.then((v) => ({ ok: true, v })),
-      new Promise((resolve) => setTimeout(() => resolve({ ok: false }), 10000)),
+      new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false }), 10000); }),
     ]);
+    clearTimeout(timer);
     if (timed.ok) {
       dest = timed.v.destination;
       features = timed.v.features;
@@ -345,6 +381,10 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
     }
   }
 
+  if (!dest.placePoints) {
+    const points = knownPlacePoints(dest.name, dest);
+    if (Object.keys(points).length) dest = { ...dest, placePoints: points };
+  }
   const base = buildItinerary(dest, safePrefs);
   const itinerary = [...base];
   if (dest.noVerifiedRouteNote && itinerary[0]) {
@@ -357,6 +397,12 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
   const remainingMs = Math.max(3000, 20000 - (Date.now() - started));
   const prevTimeout = process.env.AI_TIMEOUT_MS;
   if (!prevTimeout) process.env.AI_TIMEOUT_MS = String(Math.min(12000, remainingMs));
+
+  const wantsTrek = (safePrefs.weights.backpacking || 0) >= 15;
+  const routeNote = wantsTrek ? dest.noVerifiedRouteNote || null : null;
+  if (!wantsTrek && dest.noVerifiedRouteNote && itinerary[0]) {
+    itinerary[0] = { ...itinerary[0], tips: (itinerary[0].tips || []).filter((x) => x !== dest.noVerifiedRouteNote) };
+  }
 
   const aiResult = await maybeAiEnrichItinerary(dest, safePrefs, itinerary, features);
   if (!prevTimeout) delete process.env.AI_TIMEOUT_MS;
@@ -380,12 +426,12 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
 
   return {
     destination: dest,
-    itinerary: aiDays || itinerary,
+    itinerary: aiDays ? attachMapStops(dest, aiDays) : itinerary,
     aiUsed,
     aiAvailable: Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY),
     aiError,
     aiModel,
-    noVerifiedRouteNote: dest.noVerifiedRouteNote || null,
+    noVerifiedRouteNote: routeNote,
     elapsedMs: Date.now() - started,
   };
 }
@@ -583,7 +629,7 @@ export async function handleLookupRequest(body = {}) {
     const merged = [];
     const seen = new Set();
     for (const s of [...curatedHits, ...suggestions]) {
-      const key = (s.wikiTitle || s.title || '').toLowerCase();
+      const key = foldPlace(s.wikiTitle || s.title || '');
       if (!key || seen.has(key)) continue;
       seen.add(key);
       merged.push(s);
@@ -596,10 +642,10 @@ export async function handleLookupRequest(body = {}) {
   }
 
   // Prefer curated when the typed name clearly matches a seed place
-  const curated = findCuratedMatch(wikiTitle || query);
+  const curated = CURATED.find((d) => d.id === body.curatedId) || findCuratedMatch(wikiTitle || query);
   let destination = null;
 
-  if (curated && (!wikiTitle || curated.name.toLowerCase().includes(wikiTitle.toLowerCase().split(',')[0]) || wikiTitle.toLowerCase().includes(curated.name.toLowerCase().split(',')[0]))) {
+  if (curated && (body.curatedId === curated.id || !wikiTitle || curated.name.toLowerCase().includes(wikiTitle.toLowerCase().split(',')[0]) || wikiTitle.toLowerCase().includes(curated.name.toLowerCase().split(',')[0]))) {
     destination = { ...curated, live: false, source: 'curated' };
   }
 
@@ -629,7 +675,7 @@ export async function handleLookupRequest(body = {}) {
     }
   }
 
-  const suggested = suggestPrefsForDestination(destination, nights);
+  const suggested = suggestPrefsForDestination(destination, nights, body.homeAirport || 'IAH');
 
   return {
     destination,

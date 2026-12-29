@@ -116,12 +116,24 @@ const CLASSIC = [
         fromPrev: { distanceMi: 3.5, elevationFt: 400, via: 'John Muir Trail' },
       },
     ],
+    sights: [
+      { name: "Tunnel View", lat: 37.7156, lon: -119.6772 },
+      { name: "Yosemite Falls viewpoint", lat: 37.7469, lon: -119.5967 },
+      { name: "Bridalveil Fall", lat: 37.7167, lon: -119.6467 },
+      { name: "Yosemite Valley Visitor Center and Museum", lat: 37.7486, lon: -119.5872 },
+      { name: "Mariposa Grove of Giant Sequoias", lat: 37.5036, lon: -119.6008 },
+      { name: "Cook's Meadow loop", lat: 37.7458, lon: -119.5925 },
+      { name: "Olmsted Point", lat: 37.8108, lon: -119.4853 },
+      { name: "Tenaya Lake", lat: 37.8308, lon: -119.4586 },
+      { name: "Mirror Lake", lat: 37.7486, lon: -119.5483 },
+      { name: "El Capitan Meadow", lat: 37.7264, lon: -119.6369 },
+    ],
     dayHikes: [
-      { name: 'Mist Trail to Vernal Fall', distanceMi: 5.4, elevationFt: 1000 },
-      { name: 'Half Dome (permit)', distanceMi: 14.2, elevationFt: 4800 },
-      { name: 'Clouds Rest', distanceMi: 14.5, elevationFt: 3100 },
-      { name: 'Panorama Trail', distanceMi: 8.5, elevationFt: 1200 },
-      { name: 'Glacier Point (road / 4-Mile Trail)', distanceMi: 9.6, elevationFt: 3200 },
+      { name: 'Mist Trail to Vernal Fall', lat: 37.7274, lon: -119.5439, distanceMi: 5.4, elevationFt: 1000 },
+      { name: 'Half Dome (permit)', lat: 37.7459, lon: -119.5332, distanceMi: 14.2, elevationFt: 4800 },
+      { name: 'Clouds Rest', lat: 37.7677, lon: -119.4894, distanceMi: 14.5, elevationFt: 3100 },
+      { name: 'Panorama Trail', lat: 37.7307, lon: -119.5738, distanceMi: 8.5, elevationFt: 1200 },
+      { name: 'Glacier Point (road / 4-Mile Trail)', lat: 37.7307, lon: -119.5738, distanceMi: 9.6, elevationFt: 3200 },
     ],
   },
   {
@@ -182,12 +194,23 @@ const CLASSIC = [
         fromPrev: { distanceMi: 4.5, elevationFt: 400, via: 'Many Glacier valley trails' },
       },
     ],
+    sights: [
+      { name: "Lake McDonald at Apgar", lat: 48.5267, lon: -113.9875 },
+      { name: "Going-to-the-Sun Road scenic drive", lat: 48.6167, lon: -113.8786 },
+      { name: "Logan Pass Visitor Center", lat: 48.6953, lon: -113.7181 },
+      { name: "Trail of the Cedars", lat: 48.6797, lon: -113.8194 },
+      { name: "Many Glacier Hotel lakeshore", lat: 48.7969, lon: -113.6572 },
+      { name: "St. Mary Lake and Wild Goose Island", lat: 48.6933, lon: -113.5297 },
+      { name: "Two Medicine Lake", lat: 48.4847, lon: -113.3686 },
+      { name: "Bowman Lake", lat: 48.8289, lon: -114.2031 },
+      { name: "Running Eagle Falls", lat: 48.5031, lon: -113.3486 },
+    ],
     dayHikes: [
-      { name: 'Highline Trail (Logan Pass toward Granite Park)', distanceMi: 11.8, elevationFt: 800 },
-      { name: 'Grinnell Glacier Trail', distanceMi: 10.6, elevationFt: 1600 },
-      { name: 'Iceberg Lake Trail', distanceMi: 9.7, elevationFt: 1200 },
-      { name: 'Avalanche Lake Trail', distanceMi: 4.6, elevationFt: 500 },
-      { name: 'Hidden Lake Overlook', distanceMi: 2.7, elevationFt: 500 },
+      { name: 'Highline Trail (Logan Pass toward Granite Park)', lat: 48.6953, lon: -113.7181, distanceMi: 11.8, elevationFt: 800 },
+      { name: 'Grinnell Glacier Trail', lat: 48.7569, lon: -113.7281, distanceMi: 10.6, elevationFt: 1600 },
+      { name: 'Iceberg Lake Trail', lat: 48.8125, lon: -113.7461, distanceMi: 9.7, elevationFt: 1200 },
+      { name: 'Avalanche Lake Trail', lat: 48.6556, lon: -113.7853, distanceMi: 4.6, elevationFt: 500 },
+      { name: 'Hidden Lake Overlook', lat: 48.6825, lon: -113.7253, distanceMi: 2.7, elevationFt: 500 },
     ],
   },
   {
@@ -246,11 +269,21 @@ const CLASSIC = [
         fromPrev: { distanceMi: 4.5, elevationFt: 800, via: 'Appalachian Trail' },
       },
     ],
+    sights: [
+      { name: "Cades Cove Loop", lat: 35.6019, lon: -83.8136 },
+      { name: "Kuwohi (Clingmans Dome)", lat: 35.5628, lon: -83.4985 },
+      { name: "Newfound Gap", lat: 35.6111, lon: -83.425 },
+      { name: "Roaring Fork Motor Nature Trail", lat: 35.6861, lon: -83.4667 },
+      { name: "Oconaluftee Visitor Center", lat: 35.5131, lon: -83.3058 },
+      { name: "Sugarlands Visitor Center", lat: 35.6853, lon: -83.5367 },
+      { name: "Laurel Falls", lat: 35.6775, lon: -83.5942 },
+      { name: "Mingus Mill", lat: 35.5203, lon: -83.3097 },
+    ],
     dayHikes: [
-      { name: 'Alum Cave Trail to Mount LeConte', distanceMi: 11.0, elevationFt: 2800 },
-      { name: 'Chimney Tops Trail', distanceMi: 3.5, elevationFt: 1400 },
-      { name: 'Rainbow Falls Trail', distanceMi: 5.4, elevationFt: 1500 },
-      { name: 'Charlies Bunion via AT', distanceMi: 8.0, elevationFt: 1600 },
+      { name: 'Alum Cave Trail to Mount LeConte', lat: 35.6542, lon: -83.4367, distanceMi: 11.0, elevationFt: 2800 },
+      { name: 'Chimney Tops Trail', lat: 35.6306, lon: -83.4781, distanceMi: 3.5, elevationFt: 1400 },
+      { name: 'Rainbow Falls Trail', lat: 35.6608, lon: -83.4569, distanceMi: 5.4, elevationFt: 1500 },
+      { name: 'Charlies Bunion via AT', lat: 35.6397, lon: -83.4631, distanceMi: 8.0, elevationFt: 1600 },
     ],
   },
   {
@@ -290,10 +323,20 @@ const CLASSIC = [
         fromPrev: { distanceMi: 5.0, elevationFt: 500, via: 'West Rim / Angels Landing Trail' },
       },
     ],
+    sights: [
+      { name: "Zion Human History Museum", lat: 37.2097, lon: -112.9803 },
+      { name: "Canyon Overlook Trail", lat: 37.2133, lon: -112.9408 },
+      { name: "Riverside Walk", lat: 37.2853, lon: -112.9478 },
+      { name: "Emerald Pools", lat: 37.2567, lon: -112.9572 },
+      { name: "Pa'rus Trail", lat: 37.2017, lon: -112.9867 },
+      { name: "Kolob Canyons scenic drive", lat: 37.4531, lon: -113.225 },
+      { name: "Checkerboard Mesa", lat: 37.2239, lon: -112.8856 },
+      { name: "Zion Canyon Scenic Drive", lat: 37.25, lon: -112.9567 },
+    ],
     dayHikes: [
-      { name: 'Angels Landing', distanceMi: 5.4, elevationFt: 1500 },
-      { name: 'The Narrows (bottom-up)', distanceMi: 9.4, elevationFt: 600 },
-      { name: 'Observation Point (East Mesa)', distanceMi: 7.0, elevationFt: 700 },
+      { name: 'Angels Landing', lat: 37.2695, lon: -112.9481, distanceMi: 5.4, elevationFt: 1500 },
+      { name: 'The Narrows (bottom-up)', lat: 37.2853, lon: -112.9478, distanceMi: 9.4, elevationFt: 600 },
+      { name: 'Observation Point (East Mesa)', lat: 37.2794, lon: -112.9403, distanceMi: 7.0, elevationFt: 700 },
     ],
   },
 ];
@@ -466,6 +509,10 @@ export function classicRouteForNights(corridor, trailNights, placeName) {
       title: `${prev.name} → ${cur.name} via ${via}`,
       start: prev.name,
       end: cur.name,
+      startLat: prev.lat,
+      startLon: prev.lon,
+      lat: cur.lat,
+      lon: cur.lon,
       distanceMi: meta.distanceMi || Math.round((milesBetween(prev, cur) || 8) * 10) / 10,
       elevationFt: meta.elevationFt || 1200,
       sleep: isLast ? `Gateway lodging near ${placeName}` : cur.name,
@@ -523,6 +570,9 @@ export function classicTransportBlurb(placeName, dest = null) {
       .join(' ');
   }
   const n = normalizePlaceKey(placeName);
+  if (placeAliasMatches(n, 'kyoto')) {
+    return 'Fly into Kansai (KIX) or Osaka Itami (ITM). Take the Haruka express or airport bus to Kyoto Station.';
+  }
   if (placeAliasMatches(n, 'dubrovnik')) {
     return 'Fly into Dubrovnik Airport (DBV). Take the airport shuttle or taxi to Pile Gate (Old Town).';
   }
@@ -538,6 +588,17 @@ export function classicTransportBlurb(placeName, dest = null) {
 /** City day themes for major destinations */
 export function cityDayThemes(placeName) {
   const n = normalizePlaceKey(placeName);
+  if (placeAliasMatches(n, 'kyoto')) {
+    return [
+      { title: 'Higashiyama temples', items: ['Kiyomizu-dera', 'Sannenzaka and Ninenzaka', 'Yasaka Shrine', 'Gion'] },
+      { title: 'Fushimi Inari & Tofuku-ji', items: ['Fushimi Inari Taisha', 'Tofuku-ji', 'Kyoto National Museum'] },
+      { title: 'Arashiyama', items: ['Arashiyama Bamboo Grove', 'Tenryu-ji', 'Togetsukyo Bridge'] },
+      { title: 'Golden Pavilion & Ryoan-ji', items: ['Kinkaku-ji', 'Ryoan-ji', 'Nijo Castle'] },
+      { title: 'Downtown markets & Pontocho', items: ['Nishiki Market', 'Teramachi Shopping Street', 'Pontocho'] },
+      { title: "Philosopher's Path", items: ['Ginkaku-ji', "Philosopher's Path", 'Nanzen-ji'] },
+      { title: 'Imperial Palace & museums', items: ['Kyoto Imperial Palace', 'Kyoto International Manga Museum', 'Kyoto City KYOCERA Museum of Art'] },
+    ];
+  }
   if (placeAliasMatches(n, 'dubrovnik')) {
     return [
       {
@@ -645,4 +706,69 @@ export function nameBelongsToOtherPark(featureName, destName, dest = null) {
     }
   }
   return false;
+}
+
+const KYOTO_POINTS = {
+  'Kiyomizu-dera': [34.9949, 135.785],
+  'Sannenzaka and Ninenzaka': [34.9981, 135.7808],
+  'Yasaka Shrine': [35.0037, 135.7785],
+  Gion: [35.0037, 135.775],
+  'Fushimi Inari Taisha': [34.9671, 135.7727],
+  'Tofuku-ji': [34.9769, 135.774],
+  'Kyoto National Museum': [34.99, 135.7731],
+  'Arashiyama Bamboo Grove': [35.017, 135.6713],
+  'Tenryu-ji': [35.0158, 135.6737],
+  'Togetsukyo Bridge': [35.0129, 135.6778],
+  'Kinkaku-ji': [35.0394, 135.7292],
+  'Ryoan-ji': [35.0345, 135.7183],
+  'Nijo Castle': [35.0142, 135.7481],
+  'Nishiki Market': [35.005, 135.7649],
+  'Teramachi Shopping Street': [35.0063, 135.7674],
+  Pontocho: [35.0055, 135.7709],
+  'Ginkaku-ji': [35.027, 135.7982],
+  "Philosopher's Path": [35.023, 135.7948],
+  'Nanzen-ji': [35.0112, 135.7939],
+  'Kyoto Imperial Palace': [35.0254, 135.7621],
+  'Kyoto International Manga Museum': [35.0117, 135.7592],
+  'Kyoto City KYOCERA Museum of Art': [35.0128, 135.7836],
+  'Mount Daimonji hike': [35.0245, 135.8047],
+  'Kurama to Kibune hike': [35.118, 135.7708],
+  'Mount Inari summit loop': [34.9671, 135.7797],
+  'Mount Hiei hike from Shugakuin': [35.0707, 135.8383],
+  'Kamo River walk': [35.0089, 135.7717],
+  'Kyoto Botanical Garden': [35.0486, 135.7625],
+  'Maruyama Park': [35.0036, 135.7813],
+  'Arashiyama riverside': [35.0136, 135.677],
+};
+
+/** Curated trail and nature options for cities whose open-data results are thin. */
+export function cityOutdoorGuide(placeName) {
+  if (!placeAliasMatches(placeName, 'kyoto')) return null;
+  const at = (name) => ({ lat: KYOTO_POINTS[name][0], lon: KYOTO_POINTS[name][1] });
+  return {
+    hikes: [
+      { name: 'Mount Daimonji hike', distanceMi: 2.5, elevationFt: 1100, ...at('Mount Daimonji hike') },
+      { name: 'Kurama to Kibune hike', distanceMi: 4, elevationFt: 1300, ...at('Kurama to Kibune hike') },
+      { name: 'Mount Inari summit loop', distanceMi: 2.5, elevationFt: 750, ...at('Mount Inari summit loop') },
+      { name: 'Mount Hiei hike from Shugakuin', distanceMi: 8, elevationFt: 2400, ...at('Mount Hiei hike from Shugakuin') },
+    ],
+    outdoors: ['Kamo River walk', 'Kyoto Botanical Garden', 'Maruyama Park', 'Arashiyama riverside'],
+    city: ['Gion', 'Nishiki Market', 'Pontocho', 'Teramachi Shopping Street', 'Kyoto National Museum', 'Kyoto International Manga Museum', 'Kyoto City KYOCERA Museum of Art'],
+  };
+}
+
+/** Named coordinates for a destination, used to place itinerary stops on the map. */
+export function knownPlacePoints(placeName, dest = null) {
+  const out = {};
+  const add = (p) => {
+    if (p?.name && p.lat != null && p.lon != null) out[p.name] = { lat: p.lat, lon: p.lon };
+  };
+  const corridor = findClassicCorridor(placeName, dest);
+  if (corridor) {
+    [...(corridor.stops || []), ...(corridor.dayHikes || []), ...(corridor.sights || [])].forEach(add);
+  }
+  if (placeAliasMatches(placeName, 'kyoto')) {
+    for (const [name, [lat, lon]] of Object.entries(KYOTO_POINTS)) out[name] = { lat, lon };
+  }
+  return out;
 }
