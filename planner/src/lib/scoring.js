@@ -2,6 +2,12 @@
  * Score destinations against user preferences (weighted activities + budget + nights + region).
  */
 
+import {
+  attractionKey as sharedAttractionKey,
+  placeCanonicalKey,
+  placesAreSame,
+} from './placeNames.js';
+
 const ACTIVITY_IDS = ['sightseeing', 'hiking', 'outdoors', 'city', 'backpacking', 'beach'];
 
 const EVEN_WEIGHTS = {
@@ -654,8 +660,8 @@ function buildBackpackingItinerary(dest, route, nights, days, routes, weights) {
   segSlice.forEach((seg, idx) => {
     const isFirst = idx === 0;
     const isLast = idx === segSlice.length - 1;
-    plan.used.add(attractionKey(seg.start));
-    plan.used.add(attractionKey(seg.end));
+    markUsed(plan, seg.start);
+    markUsed(plan, seg.end);
     daysOut.push({
       title: seg.title,
       focus: 'backpacking',
@@ -774,11 +780,22 @@ function synthesizeSegments(route) {
 }
 
 function attractionKey(name) {
-  return String(name || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^\p{L}\p{N}]+/gu, '');
+  return sharedAttractionKey(name);
+}
+
+function markUsed(plan, name) {
+  const k = placeCanonicalKey(name) || attractionKey(name);
+  if (k) plan.used.add(k);
+}
+
+function alreadyUsed(plan, name) {
+  const k = placeCanonicalKey(name) || attractionKey(name);
+  if (!k) return false;
+  if (plan.used.has(k)) return true;
+  for (const u of plan.used) {
+    if (placesAreSame(u, name) || placesAreSame(u, k)) return true;
+  }
+  return false;
 }
 
 function takeIdeas(plan, keys, count, { allowHikes = false } = {}) {
@@ -786,10 +803,10 @@ function takeIdeas(plan, keys, count, { allowHikes = false } = {}) {
   for (const key of keys) {
     for (const idea of plan.dest.itineraryIdeas?.[key] || []) {
       if (out.length >= count) return out;
-      const k = attractionKey(idea);
-      if (!k || plan.used.has(k)) continue;
-      if (!allowHikes && plan.hikeByKey.has(k)) continue;
-      plan.used.add(k);
+      const k = placeCanonicalKey(idea) || attractionKey(idea);
+      if (!k || alreadyUsed(plan, idea)) continue;
+      if (!allowHikes && plan.hikeByKey.has(attractionKey(idea))) continue;
+      markUsed(plan, idea);
       out.push(idea);
     }
   }
@@ -815,11 +832,11 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
   if (trailFocus || focus === 'outdoors') {
     const cap = trailFocus ? maxMi : Math.min(maxMi, 4);
     const available = plan.hikes.filter(
-      (r) => !plan.used.has(attractionKey(r.name)) && (r.distanceMi || 0) <= cap,
+      (r) => !alreadyUsed(plan, r.name) && (r.distanceMi || 0) <= cap,
     );
     route = available[0] || null;
     if (route) {
-      plan.used.add(attractionKey(route.name));
+      markUsed(plan, route.name);
       items.push(
         `${route.name} — ${route.distanceMi} mi, ${Number(route.elevationFt || 0).toLocaleString()} ft gain, ${route.difficulty}`,
       );
@@ -829,13 +846,12 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
 
   if (focus === 'city' || focus === 'sightseeing') {
     const themes = dest.dayThemes || [];
-    theme = themes.find((th, i) => !plan.usedThemes.has(i) && th.items.some((x) => !plan.used.has(attractionKey(x)))) || null;
+    theme = themes.find((th, i) => !plan.usedThemes.has(i) && th.items.some((x) => !alreadyUsed(plan, x))) || null;
     if (theme) {
       plan.usedThemes.add(themes.indexOf(theme));
       for (const idea of theme.items) {
-        const k = attractionKey(idea);
-        if (plan.used.has(k)) continue;
-        plan.used.add(k);
+        if (alreadyUsed(plan, idea)) continue;
+        markUsed(plan, idea);
         items.push(idea);
       }
     }
@@ -872,24 +888,8 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
     items.push(filler[focus] || filler.sightseeing);
   }
 
-  // Realign the focus label to what is actually on the day.
-  let shownFocus = focus === 'backpacking' ? 'hiking' : focus;
-  if (trailFocus && !route && !(dest.itineraryIdeas?.hiking || []).includes(items[0]) && !(dest.itineraryIdeas?.backpacking || []).includes(items[0]) && !items[0].startsWith('Guided') && !items[0].startsWith('Trail-skills')) {
-    shownFocus = (dest.itineraryIdeas?.beach || []).includes(items[0])
-      ? 'beach'
-      : (dest.itineraryIdeas?.outdoors || []).includes(items[0])
-        ? 'outdoors'
-        : 'sightseeing';
-  }
-  // Keep an intentional beach day labeled beach when its items came from the beach list.
-  const inferred = inferDayFocus(items, shownFocus);
-  if (focus === 'beach' && (dest.itineraryIdeas?.beach || []).some((n) => items.some((it) => String(it).includes(n)))) {
-    shownFocus = 'beach';
-  } else if (focus === 'beach' && /\b(beach|bay|snorkel|stingray|reef|sunset|harbour|harbor)\b/i.test(items.join(' '))) {
-    shownFocus = 'beach';
-  } else {
-    shownFocus = inferred;
-  }
+  // Always label the day from its actual stops (dockyard/fort -> sightseeing, beach -> beach).
+  let shownFocus = inferDayFocus(items, focus === 'backpacking' ? 'hiking' : focus);
 
   const title = theme && dayNum !== 1 && dayNum !== totalDays
     ? theme.title
@@ -929,23 +929,28 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
 export function inferDayFocus(items = [], fallback = 'sightseeing') {
   const text = (items || []).join(' ').toLowerCase();
   if (!text.trim()) return fallback;
-  if (/\b(beach|snorkel(?:ing)?|reef|catamaran|sail(?:ing)?|swim(?:ming)?|stingray|resort|spa|sunset)\b/.test(text)) {
+  // Historic harbour/dockyard/fort first — not "beach" just because a harbour is on the coast.
+  if (/\b(fort|dockyard|ruins|heritage|landmark|castle|monument|plantation|windmill|naval)\b/.test(text)) {
+    return 'sightseeing';
+  }
+  if (/\b(beach|snorkel(?:ing)?|reef|catamaran|sail(?:ing)?|swim(?:ming)?|stingray|resort|spa)\b/.test(text)) {
     return 'beach';
   }
+  // Sunset lookout alone is outdoors unless paired with a beach word above.
   if (/\b(\d+(\.\d+)?\s*mi|trail|hike|trek|backpack)\b/.test(text) && !/\bsnorkel|beach day\b/.test(text)) {
     return 'hiking';
   }
   if (/\b(museum|gallery|cathedral|temple|old town|market|neighborhood|district|nightlife|dinner|food)\b/.test(text)) {
     return 'city';
   }
-  if (/\b(lookout|viewpoint|park|garden|lake|falls|forest|nature|drive|scenic|heights)\b/.test(text)) {
+  if (/\b(lookout|viewpoint|park|garden|lake|falls|forest|nature|drive|scenic|heights|sunset)\b/.test(text)) {
     return 'outdoors';
-  }
-  if (/\b(fort|dockyard|ruins|heritage|landmark|castle|monument|plantation|windmill)\b/.test(text)) {
-    return 'sightseeing';
   }
   return fallback;
 }
+
+/** Export for tests / AI merge. */
+export { placeCanonicalKey, placesAreSame };
 
 function dayTitle(dest, dayNum, totalDays, focus, route, ideaSlice) {
   const place = dest.name.split(/&|,/)[0].trim();

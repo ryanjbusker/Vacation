@@ -198,16 +198,23 @@ From the US: JetBlue (New York-JFK) Delta (Atlanta)`;
   assert.match(allItems, /Beach|Bay|Dockyard|Heights|Bridge|Stingray|Fig Tree/i);
   const beachDays = days.filter((d) => d.focus === 'beach');
   assert.ok(beachDays.length >= 2, `expected beach days, got ${days.map((d) => d.focus).join()}`);
-  // Focus labels match contents (arrival/departure may mix logistics with sights)
+  // Focus labels match contents (arrival/departure may mix logistics with sights).
+  // Historic dockyard/fort wins over beach when both appear on the same day.
   for (const d of days) {
     if (d.pacing === 'travel') continue;
-    if (/beach|snorkel|stingray|bay/i.test(d.items.join(' '))) {
-      assert.equal(d.focus, 'beach', `day ${d.day}: ${d.items.join('; ')}`);
+    const text = d.items.join(' ');
+    if (/dockyard|fort|naval|plantation|betty/i.test(text) && !/beach|snorkel|stingray/i.test(text)) {
+      assert.notEqual(d.focus, 'beach', `day ${d.day}: ${text}`);
+    } else if (/beach|snorkel|stingray/i.test(text) && !/dockyard|fort|naval/i.test(text)) {
+      assert.equal(d.focus, 'beach', `day ${d.day}: ${text}`);
     }
     if (d.focus === 'city') {
-      assert.doesNotMatch(d.items.join(' '), /snorkel|stingray/i, `city day ${d.day} must not be snorkel`);
+      assert.doesNotMatch(text, /snorkel|stingray/i, `city day ${d.day} must not be snorkel`);
     }
   }
+  // Nelson's Dockyard and Antigua Naval Dockyard must not both appear
+  const dock = days.flatMap((d) => d.items).filter((it) => /dockyard/i.test(it));
+  assert.ok(dock.length <= 1, `dockyard once: ${dock.join(' | ')}`);
   // Arrival tip
   const tipBlob = [...(days[0].tips || []), ...(days[0].items || [])].join(' ');
   assert.match(tipBlob + ' ' + dest.transportBlurb, /ANU|Bird/i);

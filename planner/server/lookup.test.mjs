@@ -97,6 +97,11 @@ import {
   assert.ok(resolved.destination, resolved.error);
   assert.match(resolved.destination.name, /Kyoto/i);
   assert.equal(resolved.suggested.prefs.region, 'INTL');
+  assert.ok(
+    (resolved.destination.scores?.beach || 0) < 20,
+    `Kyoto must not get beach weight, got beach=${resolved.destination.scores?.beach}`,
+  );
+  assert.doesNotMatch(resolved.suggested.blurb || '', /Beach/);
   console.log('ok: lookup Kyoto', resolved.suggested.blurb);
 }
 
@@ -104,6 +109,10 @@ import {
   const resolved = await handleLookupRequest({ query: 'Amalfi Coast' });
   assert.ok(resolved.destination, resolved.error);
   assert.match(resolved.destination.name, /Amalfi/i);
+  assert.ok(
+    (resolved.destination.scores?.beach || 0) >= 40,
+    `Amalfi should be coastal/beach, got beach=${resolved.destination.scores?.beach}`,
+  );
   console.log('ok: lookup Amalfi', resolved.destination.name, resolved.suggested.blurb);
 }
 

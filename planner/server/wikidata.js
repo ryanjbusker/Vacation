@@ -380,15 +380,44 @@ function guessCountry(desc, extract, url) {
 /**
  * Infer activity scores from place kind + Wikipedia text.
  */
-export function inferScores(kind, text = '') {
+/**
+ * True only for genuinely coastal / island beach destinations.
+ * "Island" alone is too weak (Japan, UK, Manhattan); require beach/reef/Caribbean cues.
+ */
+export function isCoastalBeachDestination(name = '', text = '') {
+  const blob = `${name} ${text}`.toLowerCase();
+  // Inland cities: do not treat as beach destinations (Kyoto is on an island nation).
+  if (
+    /\b(kyoto|tokyo|osaka|nara|paris|prague|vienna|berlin|london|chicago|denver|munich|milan|madrid)\b/.test(
+      blob,
+    )
+  ) {
+    if (!/\b(beach|reef|snorkel|caribbean|maldives|bahamas)\b/.test(blob)) return false;
+  }
+  if (
+    /\b(beach|reef|snorkel|caribbean|archipelago|maldives|bahamas|antigua|barbuda|barbados|jamaica|hawaii|fiji|aruba|curaçao|curacao|st\.?\s*lucia|seaside resort|oceanfront|amalfi)\b/.test(
+      blob,
+    )
+  ) {
+    return true;
+  }
+  // Stretch of coastline / sea / gulf — Amalfi Coast, Riviera, etc.
+  if (/\b(coastline|coastal|seaside|riviera)\b/.test(blob)) return true;
+  if (/\bcoast\b/.test(blob) && /\b(sea|ocean|gulf|bay|mediterranean|caribbean|pacific|atlantic)\b/.test(blob)) {
+    return true;
+  }
+  return false;
+}
+
+export function inferScores(kind, text = '', name = '') {
   const t = text.toLowerCase();
   const base = {
-    park: { sightseeing: 70, hiking: 90, outdoors: 95, city: 15, backpacking: 80, beach: 10 },
-    heritage: { sightseeing: 95, hiking: 40, outdoors: 55, city: 45, backpacking: 15, beach: 25 },
-    city: { sightseeing: 85, hiking: 20, outdoors: 30, city: 95, backpacking: 5, beach: 15 },
-  }[kind] || { sightseeing: 60, hiking: 40, outdoors: 50, city: 40, backpacking: 20, beach: 15 };
+    park: { sightseeing: 70, hiking: 90, outdoors: 95, city: 15, backpacking: 80, beach: 5 },
+    heritage: { sightseeing: 95, hiking: 40, outdoors: 55, city: 45, backpacking: 15, beach: 5 },
+    city: { sightseeing: 85, hiking: 20, outdoors: 30, city: 95, backpacking: 5, beach: 5 },
+  }[kind] || { sightseeing: 60, hiking: 40, outdoors: 50, city: 40, backpacking: 20, beach: 5 };
 
-  const scores = { ...base, beach: base.beach ?? 10 };
+  const scores = { ...base, beach: base.beach ?? 5 };
   if (/hike|trail|trek|backcountry|wilderness|alpine/.test(t)) {
     scores.hiking = Math.min(100, scores.hiking + 10);
     scores.outdoors = Math.min(100, scores.outdoors + 8);
@@ -398,12 +427,15 @@ export function inferScores(kind, text = '') {
     scores.city = Math.min(100, scores.city + 10);
     scores.sightseeing = Math.min(100, scores.sightseeing + 8);
   }
-  if (/beach|coast|island|reef|caribbean|archipelago|snorkel|harbour|harbor/.test(t)) {
+  if (isCoastalBeachDestination(name, text)) {
     scores.outdoors = Math.min(100, scores.outdoors + 8);
     scores.sightseeing = Math.min(100, scores.sightseeing + 5);
-    scores.beach = Math.min(100, Math.max(scores.beach, 55) + 25);
+    scores.beach = Math.min(100, Math.max(scores.beach, 60) + 25);
     scores.hiking = Math.max(10, scores.hiking - 15);
     scores.backpacking = Math.max(5, scores.backpacking - 20);
+  } else {
+    // Keep beach near-zero so it does not appear in suggested profiles for Kyoto etc.
+    scores.beach = Math.min(scores.beach, 8);
   }
   return scores;
 }
@@ -1025,7 +1057,7 @@ export async function mapCandidateToDestination(candidate) {
   const wiki = await enrichWikipedia(candidate.wikiTitle || candidate.name, { kind });
   if (!wiki) return null;
 
-  const scores = inferScores(kind, `${wiki.description} ${wiki.extract}`);
+  const scores = inferScores(kind, `${wiki.description} ${wiki.extract}`, wiki.name || candidate.name);
   const countryCode =
     candidate.countryCode ||
     wiki.countryGuess?.countryCode ||

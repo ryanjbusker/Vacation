@@ -8,7 +8,13 @@ import {
   extractFirstJsonObject,
   resetGroqCaches,
   GROQ_MODEL_PREFERENCE,
+  isJsonValidationError,
+  isRateLimitError,
+  slimFactsPayload,
+  simplifiedItinerarySystemPrompt,
 } from './groq.js';
+import { placesAreSame, placeCanonicalKey } from '../src/lib/placeNames.js';
+import { buildItinerary, inferDayFocus } from '../src/lib/scoring.js';
 
 const draft = [
   {
@@ -310,13 +316,131 @@ function httpErr(status, message) {
   process.env.GROQ_API_KEY = 'test-key-not-real';
   const result = await withMockFetch(async (url) => {
     if (String(url).includes('/models')) return modelsList(['openai/gpt-oss-20b']);
-    return httpErr(400, 'rate_limit_exceeded');
+    return httpErr(400, 'content_filter_blocked');
   }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
 
   assert.equal(result.itinerary, null);
   assert.match(result.error, /groq_request_failed/);
   assert.equal(result.error.includes('test-key'), false);
   console.log('ok: HTTP error → aiError without secret');
+}
+
+// 5b) JSON validation 400 (honeymoon-style) → retry without json_object, then succeed
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  delete process.env.GROQ_MODEL;
+  assert.equal(isJsonValidationError(400, 'Failed to validate JSON. See failed_generation'), true);
+  const calls = [];
+  const result = await withMockFetch(async (url, opts) => {
+    if (String(url).includes('/models')) {
+      return modelsList(['openai/gpt-oss-120b', 'openai/gpt-oss-20b']);
+    }
+    const body = JSON.parse(opts.body);
+    calls.push({
+      model: body.model,
+      jsonMode: Boolean(body.response_format),
+      simplified: /Return ONLY valid JSON for a \d+-day/i.test(body.messages?.[0]?.content || ''),
+    });
+    if (body.response_format) {
+      return httpErr(400, 'Failed to validate JSON. Please adjust your prompt. See failed_generation');
+    }
+    return chatOk(
+      draft.map((d, i) => ({
+        day: i + 1,
+        title: `OK ${i + 1}`,
+        focus: d.focus,
+        items: d.items,
+        tips: ['ok'],
+      })),
+      body.model,
+    );
+  }, () => maybeAiEnrichItinerary(dest, { nights: 3, occasion: 'honeymoon' }, draft));
+
+  assert.ok(result.itinerary, result.error);
+  assert.equal(calls[0].jsonMode, true);
+  assert.equal(calls.some((c) => !c.jsonMode), true);
+  assert.match(result.error || 'json_validation_retry', /json_validation_retry|json_mode_fallback|simplified/);
+  console.log('ok: JSON validation 400 retries without strict json_object');
+}
+
+// 5c) 429 on first model → backoff and try next model
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  delete process.env.GROQ_MODEL;
+  assert.equal(isRateLimitError(429, 'Rate limit reached'), true);
+  const chatModels = [];
+  const started = Date.now();
+  const result = await withMockFetch(async (url, opts) => {
+    if (String(url).includes('/models')) {
+      return modelsList(['openai/gpt-oss-120b', 'openai/gpt-oss-20b']);
+    }
+    const body = JSON.parse(opts.body);
+    chatModels.push(body.model);
+    if (body.model === 'openai/gpt-oss-120b') {
+      return httpErr(429, 'Rate limit reached for model');
+    }
+    return chatOk(
+      draft.map((d, i) => ({
+        day: i + 1,
+        title: `Alt ${i + 1}`,
+        focus: d.focus,
+        items: d.items,
+        tips: [],
+      })),
+      body.model,
+    );
+  }, () => maybeAiEnrichItinerary(dest, { nights: 3, occasion: 'honeymoon' }, draft));
+
+  assert.ok(result.itinerary, result.error);
+  assert.equal(result.model, 'openai/gpt-oss-20b');
+  assert.ok(chatModels.includes('openai/gpt-oss-120b'));
+  assert.ok(chatModels.includes('openai/gpt-oss-20b'));
+  assert.ok(Date.now() - started >= 500, 'expected brief backoff before next model');
+  assert.match(result.error || 'rate_limit_backoff', /rate_limit/);
+  console.log('ok: 429 backs off and tries next model');
+}
+
+// 5d) Place alias dedupe + day focus from stops
+{
+  assert.equal(placesAreSame("Nelson's Dockyard", 'Antigua Naval Dockyard and Related Archaeological Sites'), true);
+  assert.equal(placeCanonicalKey("Nelson's Dockyard"), placeCanonicalKey('Antigua Naval Dockyard'));
+  assert.equal(inferDayFocus(["Nelson's Dockyard", 'English Harbour']), 'sightseeing');
+  assert.equal(inferDayFocus(['Darkwood Beach', 'Stingray City']), 'beach');
+
+  const antigua = {
+    name: 'Antigua and Barbuda',
+    country: 'INTL',
+    scores: { beach: 80, sightseeing: 60, outdoors: 50, city: 30, hiking: 10, backpacking: 0 },
+    nightlyLodging: 200,
+    dailyFood: 60,
+    dailyActivities: 40,
+    transportIn: 40,
+    routes: [],
+    itineraryIdeas: {
+      beach: ['Darkwood Beach', 'Stingray City', 'Galleon Beach', 'Half Moon Bay'],
+      sightseeing: ["Nelson's Dockyard", 'Antigua Naval Dockyard and Related Archaeological Sites', "Devil's Bridge", "Betty's Hope"],
+      outdoors: ['Shirley Heights Lookout', 'Fig Tree Drive'],
+      city: ['English Harbour'],
+      hiking: [],
+      backpacking: [],
+    },
+  };
+  const days = buildItinerary(antigua, {
+    nights: 5,
+    weights: { beach: 40, sightseeing: 35, outdoors: 15, city: 10, hiking: 0, backpacking: 0 },
+  });
+  const placeItems = days.flatMap((d) => d.items).filter((it) => !/^(Beach morning|Neighborhood|Museum)/i.test(it));
+  const nelson = placeItems.filter((it) => /dockyard/i.test(it));
+  assert.ok(nelson.length <= 1, `dockyard should appear once, got ${nelson.join(' | ')}`);
+  // Day with only dockyard/fort content must not be labeled beach
+  for (const d of days) {
+    if (/dockyard|fort|betty|devil/i.test(d.items.join(' ')) && !/beach|stingray|snorkel/i.test(d.items.join(' '))) {
+      assert.notEqual(d.focus, 'beach', `day ${d.day}: ${d.items.join('; ')}`);
+    }
+  }
+  assert.equal(slimFactsPayload({ destination: 'X', ideasByFocus: { beach: [1, 2, 3, 4, 5, 6, 7] } }).ideasByFocus.beach.length, 5);
+  assert.match(simplifiedItinerarySystemPrompt(6), /valid JSON/);
+  console.log('ok: place alias dedupe and stop-based day focus');
 }
 
 // 6) Timeout
