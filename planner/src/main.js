@@ -26,6 +26,22 @@ import {
   shareUrlForTrip,
   encodeShareHash,
 } from './lib/trips.js';
+import {
+  DEFAULT_HOME,
+  DEFAULT_MPG,
+  DEFAULT_GAS_PRICE,
+  isNotDrivable,
+  fetchDriveRoute,
+  wrapItineraryWithDriveDays,
+  suggestRoadTripStops,
+  overnightStopsForHours,
+} from './lib/drive.js';
+import {
+  buildActivityCards,
+  rerankByProximity,
+  clusterPicksIntoDays,
+  EXPLORE_CATEGORIES,
+} from './lib/explore.js';
 
 const state = {
   step: 'home', // home | prefs | results | itinerary | loading | lookup | trips
@@ -36,6 +52,11 @@ const state = {
     nights: 4,
     homeAirport: 'IAH',
     occasion: null,
+    travelMode: 'fly', // fly | drive | either
+    home: { ...DEFAULT_HOME },
+    mpg: DEFAULT_MPG,
+    gasPrice: DEFAULT_GAS_PRICE,
+    maxDriveHours: 12,
     weights: {
       sightseeing: 15,
       hiking: 20,
@@ -65,9 +86,14 @@ const state = {
   loadingKind: 'discover',
   savedTripId: null,
   trips: listTrips(),
+  myPlan: [],
+  exploreCategory: 'all',
+  planTab: 'itinerary', // itinerary | explore
+  driveRoute: null,
+  driveWarning: null,
 };
 
-const FEATURED = ['banff', 'zion', 'barcelona', 'patagonia'];
+const FEATURED = ['banff', 'zion', 'big-bend', 'antigua', 'barcelona'];
 
 const app = document.querySelector('#app');
 
@@ -431,6 +457,52 @@ function renderHome() {
   `;
 }
 
+function renderTravelModeFields(prefix = '') {
+  const mode = state.prefs.travelMode || 'fly';
+  const home = state.prefs.home || DEFAULT_HOME;
+  const id = (name) => (prefix ? `${prefix}-${name}` : name);
+  const showDrive = mode === 'drive' || mode === 'either';
+  return `
+    <div class="field travel-mode-field" style="margin-top:1.15rem">
+      <label>How will you get there?</label>
+      <div class="segmented" role="radiogroup" aria-label="Travel mode">
+        <label><input type="radio" name="${id('travel-mode')}" value="fly" ${mode === 'fly' ? 'checked' : ''} data-travel-mode /> Fly</label>
+        <label><input type="radio" name="${id('travel-mode')}" value="drive" ${mode === 'drive' ? 'checked' : ''} data-travel-mode /> Drive</label>
+        <label><input type="radio" name="${id('travel-mode')}" value="either" ${mode === 'either' ? 'checked' : ''} data-travel-mode /> Either</label>
+      </div>
+      <p class="hint">Either lets the app recommend fly or drive based on distance and cost.</p>
+    </div>
+    <div class="field" style="margin-top:0.85rem">
+      <label for="${id('home-location')}">Home location</label>
+      <input id="${id('home-location')}" name="home-location" type="text" value="${escapeAttr(home.label || 'Katy, TX')}" placeholder="Katy, TX" />
+      <p class="hint">Defaults to Katy, TX (near IAH). Used for drive distance and fuel estimates.</p>
+    </div>
+    ${
+      showDrive
+        ? `<div class="form-grid two drive-fuel-grid" style="margin-top:0.85rem">
+            <div class="field">
+              <label for="${id('mpg')}">Vehicle MPG</label>
+              <input id="${id('mpg')}" type="number" min="8" max="80" step="1" value="${state.prefs.mpg || DEFAULT_MPG}" />
+            </div>
+            <div class="field">
+              <label for="${id('gas-price')}">Gas price ($/gal)</label>
+              <input id="${id('gas-price')}" type="number" min="1" max="10" step="0.05" value="${state.prefs.gasPrice || DEFAULT_GAS_PRICE}" />
+            </div>
+          </div>
+          ${
+            state.planMode === 'discover' || !prefix
+              ? `<div class="field" style="margin-top:0.85rem">
+                  <label for="${id('max-drive')}">Max drive hours <span data-max-drive-label>${state.prefs.maxDriveHours || 12}</span>h</label>
+                  <input id="${id('max-drive')}" type="range" min="3" max="20" step="1" value="${state.prefs.maxDriveHours || 12}" data-max-drive />
+                  <p class="hint">Discovery favors places within this one-way drive from home.</p>
+                </div>`
+              : ''
+          }`
+        : ''
+    }
+  `;
+}
+
 function renderPrefs() {
   const { budget, region, nights, weights } = state.prefs;
   const days = tripDayCount(nights);
@@ -446,7 +518,7 @@ function renderPrefs() {
           <div class="field">
             <label for="budget">Total budget (USD)</label>
             <input id="budget" name="budget" type="number" min="200" step="50" value="${budget}" />
-            <p class="hint">Lodging, food, activities, local transit, and estimated flights from home.</p>
+            <p class="hint">Lodging, food, activities, local transit, and travel from home.</p>
           </div>
           <div class="field">
             <label for="nights">Number of nights</label>
@@ -455,7 +527,8 @@ function renderPrefs() {
           </div>
         </div>
 
-        ${renderAirportSelect('home-airport')}
+        ${renderTravelModeFields('')}
+        ${state.prefs.travelMode === 'drive' ? '' : renderAirportSelect('home-airport')}
         ${renderOccasionSelect('trip-occasion')}
 
         <div class="field" style="margin-top:1.15rem">
@@ -505,8 +578,9 @@ function renderLookup() {
   const nights = state.prefs.nights;
   const budget = state.prefs.budget;
   const days = tripDayCount(nights);
-  const liveCost = estimateTripCost(dest, nights, { homeAirport: state.prefs.homeAirport || 'IAH' });
+  const liveCost = estimateTripCost(dest, nights, costOptsFromPrefs());
   const cmp = budgetComparison(liveCost, budget);
+  const driveBlock = driveWarningHtml(dest);
 
   return `
     <section class="panel active">
@@ -544,13 +618,15 @@ function renderLookup() {
                 <p class="hint"><strong data-nights-days>${days}</strong> days planned</p>
               </div>
             </div>
-            ${renderAirportSelect('place-home-airport')}
+            ${renderTravelModeFields('place')}
+            ${driveBlock}
+            ${state.prefs.travelMode === 'drive' ? '' : renderAirportSelect('place-home-airport')}
             ${renderOccasionSelect('place-occasion')}
             ${renderWeightSliders(weights)}
             <button class="btn btn-secondary reset-weights" type="button" data-action="reset-place-weights">Reset to place profile</button>
             <p class="cost-line" data-live-cost>${liveCostHtml(liveCost, cmp)}</p>
             <div class="dest-actions lookup-actions sticky-actions">
-              <button class="btn btn-primary" type="button" data-action="place-generate">Generate itinerary</button>
+              <button class="btn btn-primary" type="button" data-action="place-generate" ${liveCost.notDrivable ? 'disabled' : ''}>Generate itinerary</button>
             </div>
           </div>
           <div class="form-actions" style="margin-top:1rem">
@@ -563,8 +639,34 @@ function renderLookup() {
   `;
 }
 
+function costOptsFromPrefs() {
+  return {
+    homeAirport: state.prefs.homeAirport || 'IAH',
+    travelMode: state.prefs.travelMode || 'fly',
+    home: state.prefs.home || DEFAULT_HOME,
+    mpg: state.prefs.mpg,
+    gasPrice: state.prefs.gasPrice,
+    driveRoute: state.driveRoute,
+  };
+}
+
+function driveWarningHtml(dest) {
+  if ((state.prefs.travelMode || 'fly') !== 'drive') return '';
+  const check = isNotDrivable(dest, state.prefs.home || DEFAULT_HOME);
+  if (check.ok) return '';
+  return `<div class="drive-warning" role="alert">${escapeHtml(check.reason)} <button type="button" class="btn btn-secondary" data-action="switch-to-fly">Switch to Fly</button></div>`;
+}
+
 function liveCostHtml(cost, cmp) {
-  return `Estimated ${formatMoney(cost.total)} including flights from ${cost.homeAirport}
+  if (cost?.notDrivable) {
+    return `<span class="budget-status budget-well_over">Not drivable</span> — switch to Fly`;
+  }
+  if (cost?.mode === 'drive') {
+    return `Estimated ${formatMoney(cost.total)} driving from ${escapeHtml(cost.homeLabel || 'home')}
+      (~${escapeHtml(cost.durationText || '?')}, ${escapeHtml(String(cost.oneWayMi || '?'))} mi one-way, fuel ${formatMoney(cost.driveFuel || cost.fuelCost || 0)})
+      · <span class="budget-status budget-${cmp.status}">${escapeHtml(cmp.label)}</span>`;
+  }
+  return `Estimated ${formatMoney(cost.total)} including flights from ${cost.homeAirport || 'IAH'}
     · <span class="budget-status budget-${cmp.status}">${escapeHtml(cmp.label)}</span>`;
 }
 
@@ -572,12 +674,22 @@ function updateLiveCost() {
   const el = document.querySelector('[data-live-cost]');
   if (!el || !state.lookup?.dest) return;
   readPrefsFromDom();
-  const cost = estimateTripCost(state.lookup.dest, state.prefs.nights, { homeAirport: state.prefs.homeAirport });
-  if (state.lookup.autoBudget) {
+  const cost = estimateTripCost(state.lookup.dest, state.prefs.nights, costOptsFromPrefs());
+  if (state.lookup.autoBudget && !cost.notDrivable) {
     state.prefs.budget = Math.max(400, Math.ceil((cost.total * 1.15) / 100) * 100);
     document.querySelector('#place-budget').value = state.prefs.budget;
   }
   el.innerHTML = liveCostHtml(cost, budgetComparison(cost, state.prefs.budget));
+  const warnHost = document.querySelector('.place-tune');
+  const existing = warnHost?.querySelector('.drive-warning');
+  const html = driveWarningHtml(state.lookup.dest);
+  if (existing) existing.remove();
+  if (html && warnHost) {
+    const wrap = document.createElement('div');
+    wrap.innerHTML = html;
+    const travel = warnHost.querySelector('.travel-mode-field');
+    travel?.after(wrap.firstElementChild);
+  }
 }
 
 function renderResults() {
@@ -638,9 +750,15 @@ function renderDestCard(item, index) {
         <div class="tag-row">${tags.map((t) => `<span class="tag">${escapeHtml(t)}</span>`).join('')}</div>
         <ul class="why-list">${why.map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul>
         <p class="cost-line">Estimated trip cost: <strong>${formatMoney(cost.total)}</strong>
-          (flights ${formatMoney(cost.flights || 0)}, lodging ${formatMoney(cost.lodging)}, food ${formatMoney(cost.food)},
-          activities ${formatMoney(cost.activities)}, local transport ${formatMoney(cost.transport || 0)})
+          ${
+            cost.mode === 'drive'
+              ? `(drive fuel ${formatMoney(cost.driveFuel || 0)}, lodging ${formatMoney(cost.lodging)}, food ${formatMoney(cost.food)},
+          activities ${formatMoney(cost.activities)}${cost.overnightLodging ? `, road nights ${formatMoney(cost.overnightLodging)}` : ''})`
+              : `(flights ${formatMoney(cost.flights || 0)}, lodging ${formatMoney(cost.lodging)}, food ${formatMoney(cost.food)},
+          activities ${formatMoney(cost.activities)}, local transport ${formatMoney(cost.transport || 0)})`
+          }
           <span class="budget-status budget-${cmp.status}">${escapeHtml(cmp.label)}</span></p>
+        ${item.driveNote ? `<p class="estimate-note">${escapeHtml(item.driveNote)}</p>` : ''}
         <div class="dest-actions">
           <button class="btn btn-primary" type="button" data-action="select" data-id="${escapeHtml(dest.id)}">Build itinerary</button>
         </div>
@@ -653,14 +771,13 @@ function renderItinerary() {
   const { dest, match, cost: rawCost } = state.selected;
   const days = state.itinerary;
   const prefs = state.prefs;
-  const dayCount = tripDayCount(prefs.nights);
-  const cost = dest.nightlyLodging
-    ? estimateTripCost(dest, prefs.nights, { homeAirport: prefs.homeAirport || 'IAH' })
-    : rawCost || estimateTripCost(dest, prefs.nights, { homeAirport: prefs.homeAirport });
+  const dayCount = days.length || tripDayCount(prefs.nights);
+  const cost = estimateTripCost(dest, prefs.nights, costOptsFromPrefs());
   const cmp = budgetComparison(cost, prefs.budget);
   // Keep selected.cost fresh for save/share
   state.selected.cost = cost;
   const mapped = days.some((d) => d.stops?.length);
+  const isDrive = cost.mode === 'drive';
 
   return `
     <section class="panel active itinerary-panel">
@@ -674,19 +791,40 @@ function renderItinerary() {
         />
         <div class="overlay">
           <h2>${escapeHtml(dest.name)}</h2>
-          <p>${escapeHtml(dest.region)} · ${prefs.nights} nights · ${dayCount} days · ${escapeHtml(match)}% match</p>
+          <p>${escapeHtml(dest.region)} · ${prefs.nights} nights · ${dayCount} days · ${escapeHtml(match)}% match${isDrive ? ' · Drive' : ''}</p>
         </div>
       </div>
+
+      ${state.driveWarning ? `<div class="drive-warning" role="alert">${escapeHtml(state.driveWarning)}</div>` : ''}
 
       <h3 class="cost-heading">Estimated trip cost</h3>
       <div class="summary-strip cost-breakdown">
         <div class="summary-item"><div class="label">Est. total</div><div class="value">${formatMoney(cost.total)}</div></div>
-        <div class="summary-item"><div class="label">Flights (${escapeHtml(cost.homeAirport || 'IAH')})</div><div class="value">${formatMoney(cost.flights || 0)}</div></div>
+        ${
+          isDrive
+            ? `<div class="summary-item"><div class="label">Drive fuel (RT)</div><div class="value">${formatMoney(cost.driveFuel || 0)}</div></div>
+               <div class="summary-item"><div class="label">One-way</div><div class="value">${escapeHtml(String(cost.oneWayMi || '?'))} mi · ${escapeHtml(cost.durationText || '?')}</div></div>
+               ${cost.overnightLodging ? `<div class="summary-item"><div class="label">Road overnights</div><div class="value">${formatMoney(cost.overnightLodging)}</div></div>` : ''}`
+            : `<div class="summary-item"><div class="label">Flights (${escapeHtml(cost.homeAirport || 'IAH')})</div><div class="value">${formatMoney(cost.flights || 0)}</div></div>`
+        }
         <div class="summary-item"><div class="label">Lodging (${prefs.nights}n)</div><div class="value">${formatMoney(cost.lodging)}</div></div>
-        <div class="summary-item"><div class="label">Food (${dayCount}d)</div><div class="value">${formatMoney(cost.food)}</div></div>
+        <div class="summary-item"><div class="label">Food</div><div class="value">${formatMoney(cost.food)}</div></div>
         <div class="summary-item"><div class="label">Activities</div><div class="value">${formatMoney(cost.activities)}</div></div>
         <div class="summary-item"><div class="label">Local transit</div><div class="value">${formatMoney(cost.transport || cost.localTransport || 0)}</div></div>
       </div>
+      ${
+        isDrive
+          ? `<div class="drive-details print-hide">
+              <p><strong>From ${escapeHtml(cost.homeLabel || 'home')}</strong> · ${escapeHtml(cost.source === 'osrm' ? 'OSRM route' : 'distance estimate')} · MPG ${escapeHtml(String(cost.mpg || prefs.mpg))} @ $${escapeHtml(String(cost.gasPrice || prefs.gasPrice))}/gal</p>
+              ${
+                cost.overnightNightsEachWay
+                  ? `<p>Overnight stops recommended (${cost.overnightNightsEachWay} each way) — drives over ~9–10 hours.</p>
+                     <ul>${(cost.overnightStops || []).map((s) => `<li>${escapeHtml(s.tip || s.label)}</li>`).join('')}</ul>`
+                  : '<p>Same-day drive if you leave early — no overnight stop needed.</p>'
+              }
+            </div>`
+          : ''
+      }
       <p class="budget-banner budget-${cmp.status}" role="status">${escapeHtml(cmp.label)} · your budget ${formatMoney(prefs.budget)}${cmp.pct != null ? ` · ${cmp.pct}% used` : ''}</p>
 
       ${hasMapData(dest, days) ? `<div class="map-block print-hide">
@@ -695,15 +833,21 @@ function renderItinerary() {
         <p class="estimate-note">${mapped ? (days.some((d) => d.segment) ? 'Numbered pins mark each day’s stops. Orange lines show trekking segments.' : 'Numbered pins mark each day’s stops.') : 'Showing the destination area. Individual stops for this trip have no mapped coordinates.'}</p>
       </div>` : ''}
 
-      <div class="section-head">
+      <div class="section-head plan-tabs-head">
         <div>
-          <h2>Day-by-day plan</h2>
+          <div class="plan-tabs print-hide" role="tablist">
+            <button type="button" class="plan-tab ${state.planTab === 'itinerary' ? 'is-active' : ''}" data-action="tab-itinerary" role="tab" aria-selected="${state.planTab === 'itinerary'}">Day-by-day</button>
+            <button type="button" class="plan-tab ${state.planTab === 'explore' ? 'is-active' : ''}" data-action="tab-explore" role="tab" aria-selected="${state.planTab === 'explore'}">Explore things to do</button>
+          </div>
+          <p class="print-only"><strong>Day-by-day plan</strong></p>
           <p>${prefs.nights} nights → ${dayCount} days${
             days.some((d) => d.segment)
               ? ', with named trails and trailhead transport from open data'
               : days.some((d) => d.route)
                 ? ', using named day hikes and attractions from open data'
-                : ''
+                : isDrive
+                  ? ', including drive days to and from home'
+                  : ''
           }.</p>
         </div>
         <div class="itinerary-actions print-hide">
@@ -723,11 +867,81 @@ function renderItinerary() {
       ${state.error ? `<div class="error-banner" role="alert"><span>${escapeHtml(state.error)}</span> <button class="btn btn-secondary print-hide" type="button" data-action="retry-itinerary">Retry</button></div>` : ''}
       ${state.aiUsed ? `<p class="estimate-note">Day wording refined with optional AI using only retrieved trail and attraction names — shaped by your weights.</p>` : ''}
 
-      <div class="day-list">
-        ${days.map(renderDay).join('')}
-      </div>
-      <p class="estimate-note">All costs are demo estimates for planning — not live quotes. Flight estimate assumes round-trip from ${escapeHtml(cost.homeAirport || 'IAH')}. Place and trail names come from open data when available. Verify permits, shuttles, and conditions before you go.</p>
+      ${state.planTab === 'explore' ? renderExplorePanel(dest) : `<div class="day-list">${days.map(renderDay).join('')}</div>`}
+      <p class="estimate-note">All costs are demo estimates for planning — not live quotes. ${
+        isDrive
+          ? `Drive uses public OSRM routing when available, otherwise ~1.25× straight-line distance.`
+          : `Flight estimate assumes round-trip from ${escapeHtml(cost.homeAirport || 'IAH')}.`
+      } Place and trail names come from open data when available. Verify permits, shuttles, and conditions before you go.</p>
     </section>
+  `;
+}
+
+function renderExplorePanel(dest) {
+  const features = Object.entries(dest.placePoints || {}).map(([name, p]) => ({
+    name,
+    lat: p.lat,
+    lon: p.lon,
+    type: p.type || p.kind,
+    source: 'poi',
+  }));
+  const allCards = buildActivityCards(dest, { features, weights: state.prefs.weights });
+  const pickedIds = new Set(state.myPlan.map((p) => p.id));
+  const remaining = allCards.filter((c) => !pickedIds.has(c.id));
+  const cat = state.exploreCategory || 'all';
+  const filtered = cat === 'all' ? remaining : remaining.filter((c) => c.category === cat);
+  const ranked = rerankByProximity(filtered, state.myPlan);
+  const near = ranked.near;
+  const rest = ranked.rest;
+
+  const cardHtml = (c) => `
+    <article class="explore-card" data-card-id="${escapeAttr(c.id)}">
+      ${c.image ? `<img class="explore-card-img" src="${escapeAttr(c.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : '<div class="explore-card-ph" aria-hidden="true"></div>'}
+      <div class="explore-card-body">
+        <span class="explore-cat">${escapeHtml(c.category)}</span>
+        <h3>${escapeHtml(c.name)}</h3>
+        <p>${escapeHtml((c.description || '').slice(0, 120))}</p>
+        <p class="explore-meta">~${escapeHtml(String(c.durationHours || 2))}h${
+          c.distMi != null ? ` · ${escapeHtml(String(c.distMi))} mi from your picks` : ''
+        }${c.lat != null ? ` · ${escapeHtml(String(c.lat.toFixed?.(3) || c.lat))}, ${escapeHtml(String(c.lon.toFixed?.(3) || c.lon))}` : ''}</p>
+        <button type="button" class="btn btn-primary" data-action="add-to-plan" data-id="${escapeAttr(c.id)}">Add to My plan</button>
+      </div>
+    </article>`;
+
+  return `
+    <div class="explore-layout">
+      <div class="explore-main">
+        <div class="chip-row print-hide" role="group" aria-label="Filter by category">
+          ${EXPLORE_CATEGORIES.map(
+            (c) =>
+              `<button type="button" class="chip-btn ${cat === c.id ? 'is-active' : ''}" data-action="explore-cat" data-cat="${c.id}">${escapeHtml(c.label)}</button>`,
+          ).join('')}
+        </div>
+        ${
+          near.length
+            ? `<h3 class="explore-section-title">Near your picks</h3>
+               <div class="explore-grid">${near.map(cardHtml).join('')}</div>`
+            : ''
+        }
+        <h3 class="explore-section-title">${near.length ? 'More ideas' : 'Things to do'}</h3>
+        <div class="explore-grid">${(near.length ? rest : ranked.all).map(cardHtml).join('') || '<p class="empty-state">No more suggestions in this filter.</p>'}</div>
+      </div>
+      <aside class="my-plan-panel">
+        <h3>My plan <span class="count">${state.myPlan.length}</span></h3>
+        ${
+          !state.myPlan.length
+            ? '<p class="hint">Tap Add on activity cards to build a custom day plan.</p>'
+            : `<ul class="my-plan-list">${state.myPlan
+                .map(
+                  (p, i) =>
+                    `<li><span>${escapeHtml(p.name)}</span>
+                     <button type="button" class="btn-link" data-action="remove-from-plan" data-index="${i}" aria-label="Remove">Remove</button></li>`,
+                )
+                .join('')}</ul>
+               <button type="button" class="btn btn-primary" data-action="build-from-picks">Build days from my picks</button>`
+        }
+      </aside>
+    </div>
   `;
 }
 
@@ -848,11 +1062,41 @@ function readPrefsFromDom() {
   const homeAirport = normalizeAirportCode(val('#home-airport') ?? val('#place-home-airport') ?? state.prefs.homeAirport);
   const occasionRaw = String(val('#trip-occasion') ?? val('#place-occasion') ?? state.prefs.occasion ?? '').toLowerCase();
   const occasion = ['honeymoon', 'family', 'adventure', 'friends'].includes(occasionRaw) ? occasionRaw : null;
+  const travelMode =
+    val('input[name="travel-mode"]:checked') ||
+    val('input[name="place-travel-mode"]:checked') ||
+    state.prefs.travelMode ||
+    'fly';
+  const homeLabel = String(
+    val('#home-location') ?? val('#place-home-location') ?? state.prefs.home?.label ?? DEFAULT_HOME.label,
+  ).trim();
+  const mpg = Math.max(8, Math.min(80, Number(val('#mpg') ?? val('#place-mpg') ?? state.prefs.mpg) || DEFAULT_MPG));
+  const gasPrice = Math.max(0.5, Math.min(12, Number(val('#gas-price') ?? val('#place-gas-price') ?? state.prefs.gasPrice) || DEFAULT_GAS_PRICE));
+  const maxDriveHours = Math.max(3, Math.min(24, Number(val('#max-drive') ?? val('#place-max-drive') ?? state.prefs.maxDriveHours) || 12));
   const weights = { ...state.prefs.weights };
   document.querySelectorAll('[data-weight]').forEach((el) => {
     weights[el.dataset.weight] = Number(el.value);
   });
-  state.prefs = { budget, nights, region, homeAirport, occasion, weights };
+  const home = {
+    ...(state.prefs.home || DEFAULT_HOME),
+    label: homeLabel || DEFAULT_HOME.label,
+    // Keep Katy coords when label still refers to Katy / Houston area
+    lat: /katy/i.test(homeLabel) ? DEFAULT_HOME.lat : state.prefs.home?.lat ?? DEFAULT_HOME.lat,
+    lon: /katy/i.test(homeLabel) ? DEFAULT_HOME.lon : state.prefs.home?.lon ?? DEFAULT_HOME.lon,
+  };
+  state.prefs = {
+    budget,
+    nights,
+    region,
+    homeAirport,
+    occasion,
+    weights,
+    travelMode: ['fly', 'drive', 'either'].includes(travelMode) ? travelMode : 'fly',
+    home,
+    mpg,
+    gasPrice,
+    maxDriveHours,
+  };
 }
 
 let toastTimer = null;
@@ -912,6 +1156,11 @@ async function buildItineraryForItem(item) {
   state.routeNote = null;
   state.error = null;
   state.savedTripId = null;
+  state.driveWarning = null;
+  state.driveRoute = null;
+  state.myPlan = [];
+  state.planTab = 'itinerary';
+  state.exploreCategory = 'all';
   state.loadingKind = 'itinerary';
   state.loading = true;
   state.loadingMessage = item.dest.live
@@ -919,6 +1168,37 @@ async function buildItineraryForItem(item) {
     : `Building your ${item.dest.name} itinerary…`;
   state.step = 'loading';
   render();
+
+  const home = state.prefs.home || DEFAULT_HOME;
+  const mode = state.prefs.travelMode || 'fly';
+
+  if (mode === 'drive') {
+    const check = isNotDrivable(item.dest, home);
+    if (!check.ok) {
+      state.driveWarning = check.reason;
+      state.loading = false;
+      state.selected = item;
+      state.itinerary = [];
+      setStep('itinerary');
+      return;
+    }
+    state.loadingMessage = `Estimating drive from ${home.label} to ${item.dest.name}…`;
+    render();
+    const drive = await fetchDriveRoute(home, item.dest);
+    if (drive.notDrivable) {
+      state.driveWarning = drive.reason;
+      state.loading = false;
+      setStep('itinerary');
+      return;
+    }
+    state.driveRoute = drive.route;
+  } else if (mode === 'either') {
+    const check = isNotDrivable(item.dest, home);
+    if (check.ok) {
+      const drive = await fetchDriveRoute(home, item.dest);
+      if (drive.ok) state.driveRoute = drive.route;
+    }
+  }
 
   let itinerary = buildItinerary(item.dest, state.prefs);
 
@@ -943,6 +1223,20 @@ async function buildItineraryForItem(item) {
   } catch (err) {
     console.warn('Grounded itinerary failed, using local draft', err);
     state.error = `We couldn’t reach the itinerary service (${err.message}). Showing a draft plan.`;
+  }
+
+  const cost = estimateTripCost(state.selected.dest, state.prefs.nights, costOptsFromPrefs());
+  state.selected.cost = cost;
+
+  // Wrap with drive days when driving (or Either recommends drive)
+  const useDriveDays =
+    mode === 'drive' || (mode === 'either' && cost.recommendedMode === 'drive' && cost.mode === 'drive');
+  if (useDriveDays && state.driveRoute) {
+    const roadStops = suggestRoadTripStops(home, state.selected.dest, state.driveRoute.durationHours);
+    itinerary = wrapItineraryWithDriveDays(itinerary, state.selected.dest, { ...cost, ...state.driveRoute }, roadStops);
+    if (overnightStopsForHours(state.driveRoute.durationHours).nights) {
+      // already reflected in drive day items
+    }
   }
 
   state.itinerary = itinerary;
@@ -1149,15 +1443,26 @@ function showTrip(trip, { savedId = null } = {}) {
     ...trip.prefs,
     homeAirport: normalizeAirportCode(trip.prefs?.homeAirport),
     weights: { ...state.prefs.weights, ...(trip.prefs?.weights || {}) },
+    home: { ...DEFAULT_HOME, ...(trip.prefs?.home || {}) },
+    travelMode: trip.prefs?.travelMode || state.prefs.travelMode || 'fly',
+    mpg: trip.prefs?.mpg || state.prefs.mpg,
+    gasPrice: trip.prefs?.gasPrice || state.prefs.gasPrice,
+    maxDriveHours: trip.prefs?.maxDriveHours || state.prefs.maxDriveHours,
   };
   const dest = DESTINATIONS.find((d) => d.id === trip.dest.id) || trip.dest;
-  const scored = scoreDestination(dest, { ...state.prefs, region: 'ANY' });
+  const scored = scoreDestination(dest, { ...state.prefs, region: 'ANY' }) || {
+    match: trip.match || 50,
+    cost: trip.cost,
+  };
   state.selected = { dest, ...scored, match: trip.match || scored.match };
   state.itinerary = trip.itinerary || [];
+  state.myPlan = Array.isArray(trip.myPlan) ? trip.myPlan : [];
+  state.planTab = 'itinerary';
   state.results = [state.selected];
   state.aiUsed = Boolean(trip.aiUsed);
   state.routeNote = null;
   state.error = null;
+  state.driveWarning = null;
   state.savedTripId = savedId;
   state.planMode = 'place';
   state.lookup = { dest, suggested: suggestPrefsForDestination(dest, state.prefs.nights, state.prefs.homeAirport) };
@@ -1205,7 +1510,21 @@ function currentTrip() {
     match: state.selected.match,
     cost: state.selected.cost,
     aiUsed: state.aiUsed,
+    myPlan: state.myPlan,
   };
+}
+
+function findExploreCard(id) {
+  const dest = state.selected?.dest;
+  if (!dest) return null;
+  const features = Object.entries(dest.placePoints || {}).map(([name, p]) => ({
+    name,
+    lat: p.lat,
+    lon: p.lon,
+    type: p.type || p.kind,
+    source: 'poi',
+  }));
+  return buildActivityCards(dest, { features, weights: state.prefs.weights }).find((c) => c.id === id) || null;
 }
 
 const actions = {
@@ -1229,6 +1548,7 @@ const actions = {
   'start-outdoors': () => {
     state.planMode = 'discover';
     state.prefs = {
+      ...state.prefs,
       budget: 2200,
       region: 'US',
       nights: 4,
@@ -1237,6 +1557,54 @@ const actions = {
       weights: { sightseeing: 10, hiking: 25, outdoors: 35, city: 10, backpacking: 20, beach: 0 },
     };
     setStep('prefs');
+  },
+  'switch-to-fly': () => {
+    state.prefs.travelMode = 'fly';
+    state.driveWarning = null;
+    render();
+  },
+  'tab-itinerary': () => {
+    state.planTab = 'itinerary';
+    render();
+  },
+  'tab-explore': () => {
+    state.planTab = 'explore';
+    render();
+  },
+  'explore-cat': (el) => {
+    state.exploreCategory = el.dataset.cat || 'all';
+    render();
+  },
+  'add-to-plan': (el) => {
+    const card = findExploreCard(el.dataset.id);
+    if (!card) return;
+    if (state.myPlan.some((p) => p.id === card.id)) return;
+    state.myPlan = [...state.myPlan, card];
+    render();
+  },
+  'remove-from-plan': (el) => {
+    const i = Number(el.dataset.index);
+    state.myPlan = state.myPlan.filter((_, idx) => idx !== i);
+    render();
+  },
+  'build-from-picks': () => {
+    if (!state.myPlan.length || !state.selected?.dest) return;
+    const days = clusterPicksIntoDays(state.myPlan, state.prefs.nights);
+    // Keep drive wrap if present
+    const existing = state.itinerary || [];
+    const driveOut = existing.find((d) => d.routeMeta?.kind === 'drive' && /drive to/i.test(d.title || ''));
+    const driveBack = existing.find((d) => d.routeMeta?.kind === 'drive' && /drive home/i.test(d.title || ''));
+    let built = days;
+    if (driveOut && driveBack) {
+      built = wrapItineraryWithDriveDays(days, state.selected.dest, state.selected.cost || {}, []);
+      // restore richer drive day copy
+      built[0] = { ...driveOut, day: 1 };
+      built[built.length - 1] = { ...driveBack, day: built.length };
+    }
+    state.itinerary = built.map((d, i) => ({ ...d, day: i + 1 }));
+    state.planTab = 'itinerary';
+    showToast('Built days from your picks — check the map');
+    render();
   },
   prefs: () => {
     state.planMode = 'discover';
@@ -1336,7 +1704,32 @@ function bindEvents() {
   document.querySelector('#place-budget')?.addEventListener('input', () => {
     if (state.lookup) state.lookup.autoBudget = false;
   });
-  for (const sel of ['#place-nights', '#place-budget', '#place-home-airport']) {
+
+  document.querySelectorAll('[data-travel-mode]').forEach((el) => {
+    el.addEventListener('change', () => {
+      readPrefsFromDom();
+      render();
+    });
+  });
+  document.querySelectorAll('[data-max-drive]').forEach((el) => {
+    el.addEventListener('input', () => {
+      const label = document.querySelector('[data-max-drive-label]');
+      if (label) label.textContent = el.value;
+      readPrefsFromDom();
+    });
+  });
+
+  for (const sel of [
+    '#place-nights',
+    '#place-budget',
+    '#place-home-airport',
+    '#place-mpg',
+    '#place-gas-price',
+    '#mpg',
+    '#gas-price',
+    '#home-location',
+    '#place-home-location',
+  ]) {
     const el = document.querySelector(sel);
     el?.addEventListener('input', updateLiveCost);
     el?.addEventListener('change', updateLiveCost);

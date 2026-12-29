@@ -368,14 +368,21 @@ function mergeAiDays(parsed, baseItinerary, dest = {}) {
         tips = [ferry.tip, ...tips].slice(0, 4);
       }
     }
-    // Always label the day from its actual stops.
+    // Always label the day from its actual stops; keep backpacking when the base day is a trek.
     const focus = inferFocusFromItems(items, base?.focus || d.focus || 'sightseeing');
+    // Don't attach hike/trail tips to beach or relax days.
+    if (focus === 'beach' || focus === 'relax') {
+      tips = tips.filter((t) => !/\b(trail|hike|trek|backpack|permit|elevation|bail-out)\b/i.test(t));
+      if (!tips.length) {
+        tips = ['Pack reef-safe sunscreen and water shoes.', 'Save late afternoon for a quiet beach or sunset lookout.'];
+      }
+    }
     const { stops, ...rest } = base || {};
     return {
       ...rest,
       title,
       items,
-      tips,
+      tips: tips.slice(0, 4),
       day: i + 1,
       segment: base?.segment || null,
       route: base?.route || null,

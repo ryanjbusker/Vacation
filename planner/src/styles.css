@@ -1750,4 +1750,221 @@ button {
   .section-head p {
     color: #000;
   }
+
+  .explore-layout,
+  .plan-tabs,
+  .my-plan-panel .btn {
+    display: none !important;
+  }
+}
+
+/* —— Drive mode & build-your-own —— */
+.drive-warning {
+  margin: 0.75rem 0 1rem;
+  padding: 0.85rem 1rem;
+  border-radius: 12px;
+  background: #fff4e5;
+  border: 1px solid #f0c36d;
+  color: #5c3d00;
+  font-weight: 600;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  align-items: center;
+}
+
+.drive-details {
+  margin: 0 0 1rem;
+  padding: 0.85rem 1rem;
+  border-radius: 12px;
+  background: var(--sea-soft, #e8f3f0);
+  font-size: 0.95rem;
+}
+
+.drive-details ul {
+  margin: 0.4rem 0 0;
+  padding-left: 1.1rem;
+}
+
+.plan-tabs {
+  display: flex;
+  gap: 0.35rem;
+  margin-bottom: 0.5rem;
+}
+
+.plan-tab {
+  min-height: 44px;
+  padding: 0.45rem 0.95rem;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #fff;
+  font-weight: 650;
+  color: var(--sea-deep);
+  cursor: pointer;
+}
+
+.plan-tab.is-active {
+  background: var(--sea-deep);
+  color: #fff;
+  border-color: var(--sea-deep);
+}
+
+.chip-btn.is-active {
+  background: var(--sea-deep);
+  color: #fff;
+  border-color: var(--sea-deep);
+}
+
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 1rem;
+}
+
+.explore-layout {
+  display: grid;
+  gap: 1.25rem;
+}
+
+@media (min-width: 900px) {
+  .explore-layout {
+    grid-template-columns: 1fr minmax(220px, 280px);
+    align-items: start;
+  }
+}
+
+.explore-section-title {
+  font-family: var(--font-display);
+  font-size: 1.15rem;
+  margin: 0.75rem 0 0.65rem;
+}
+
+.explore-grid {
+  display: grid;
+  gap: 0.85rem;
+  grid-template-columns: 1fr;
+}
+
+@media (min-width: 640px) {
+  .explore-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+.explore-card {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+
+.explore-card-img,
+.explore-card-ph {
+  height: 120px;
+  width: 100%;
+  object-fit: cover;
+  background: linear-gradient(135deg, #d7ebe4, #f3f0e8);
+}
+
+.explore-card-body {
+  padding: 0.85rem 0.95rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  flex: 1;
+}
+
+.explore-card-body h3 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.explore-card-body p {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--muted, #556);
+}
+
+.explore-cat {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-weight: 700;
+  color: var(--sea-deep);
+}
+
+.explore-meta {
+  font-size: 0.8rem !important;
+}
+
+.explore-card .btn {
+  margin-top: auto;
+  align-self: flex-start;
+}
+
+.my-plan-panel {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 1rem;
+  background: #fff;
+  position: sticky;
+  top: 0.75rem;
+}
+
+.my-plan-panel h3 {
+  margin: 0 0 0.65rem;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.my-plan-panel .count {
+  display: inline-flex;
+  min-width: 1.5rem;
+  height: 1.5rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--sea-soft);
+  font-size: 0.8rem;
+}
+
+.my-plan-list {
+  list-style: none;
+  margin: 0 0 0.85rem;
+  padding: 0;
+}
+
+.my-plan-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  align-items: center;
+  padding: 0.45rem 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.92rem;
+}
+
+.btn-link {
+  background: none;
+  border: none;
+  color: var(--sea-deep);
+  font-weight: 600;
+  cursor: pointer;
+  min-height: 44px;
+  padding: 0.25rem 0.4rem;
+}
+
+.print-only {
+  display: none;
+}
+
+@media print {
+  .print-only {
+    display: block;
+  }
 }

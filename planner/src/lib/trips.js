@@ -2,6 +2,8 @@
  * Saved trips (localStorage) and shareable URL hash payloads.
  */
 
+import { DEFAULT_HOME, DEFAULT_MPG, DEFAULT_GAS_PRICE } from './drive.js';
+
 const STORAGE_KEY = 'wanderweight.trips.v1';
 
 function storage() {
@@ -38,6 +40,7 @@ export function saveTrip(trip) {
     match: trip.match,
     cost: trip.cost,
     aiUsed: Boolean(trip.aiUsed),
+    myPlan: Array.isArray(trip.myPlan) ? trip.myPlan : [],
   };
   writeTrips([entry, ...trips.filter((t) => t.id !== id)].slice(0, 40));
   return entry;
@@ -62,9 +65,46 @@ const str = (v) => (v == null ? '' : String(v));
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 const list = (v) => (Array.isArray(v) ? v.map(str) : []);
 
-export function encodeShareHash({ dest, prefs, itinerary, match, cost }) {
+function normalizeMyPlan(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 40).map((p, i) => ({
+    id: str(p.id || `pick-${i}`),
+    name: str(p.name),
+    category: str(p.category || 'sight'),
+    description: str(p.description || ''),
+    image: str(p.image || ''),
+    durationHours: num(p.durationHours) || 2,
+    lat: p.lat == null ? null : num(p.lat),
+    lon: p.lon == null ? null : num(p.lon),
+    source: str(p.source || 'pick'),
+  })).filter((p) => p.name);
+}
+
+function normalizePrefs(p = {}) {
+  const travelMode = ['fly', 'drive', 'either'].includes(p.travelMode) ? p.travelMode : 'fly';
+  return {
+    nights: Math.max(1, Math.min(14, num(p.nights) || 1)),
+    budget: num(p.budget),
+    region: ['US', 'INTL', 'ANY'].includes(p.region) ? p.region : 'ANY',
+    homeAirport: str(p.homeAirport || 'IAH'),
+    occasion: ['honeymoon', 'family', 'adventure', 'friends'].includes(p.occasion) ? p.occasion : null,
+    weights: Object.fromEntries(Object.entries(p.weights || {}).map(([k, v]) => [k, num(v)])),
+    travelMode,
+    home: {
+      label: str(p.home?.label || DEFAULT_HOME.label),
+      lat: p.home?.lat != null ? num(p.home.lat) : DEFAULT_HOME.lat,
+      lon: p.home?.lon != null ? num(p.home.lon) : DEFAULT_HOME.lon,
+      nearAirport: str(p.home?.nearAirport || DEFAULT_HOME.nearAirport),
+    },
+    mpg: num(p.mpg) || DEFAULT_MPG,
+    gasPrice: num(p.gasPrice) || DEFAULT_GAS_PRICE,
+    maxDriveHours: Math.max(3, Math.min(24, num(p.maxDriveHours) || 12)),
+  };
+}
+
+export function encodeShareHash({ dest, prefs, itinerary, match, cost, myPlan }) {
   const payload = {
-    v: 1,
+    v: 2,
     dest: Object.fromEntries(DEST_FIELDS.filter((k) => dest?.[k] != null).map((k) => [k, dest[k]])),
     prefs,
     itinerary: (itinerary || []).map((d) => ({
@@ -89,6 +129,7 @@ export function encodeShareHash({ dest, prefs, itinerary, match, cost }) {
     })),
     match,
     cost,
+    myPlan: normalizeMyPlan(myPlan),
   };
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
   let bin = '';
@@ -169,18 +210,17 @@ export function decodeShareHash(hash = '') {
         ? day.stops.map((s) => ({ name: str(s.name), lat: num(s.lat), lon: num(s.lon) }))
         : [],
     }));
-    const p = data.prefs || {};
+    const prefs = normalizePrefs({
+      ...data.prefs,
+      nights: data.prefs?.nights || itinerary.length - 1 || 1,
+    });
     return {
       dest,
       itinerary,
       match: num(data.match),
-      prefs: {
-        nights: Math.max(1, Math.min(14, num(p.nights) || itinerary.length - 1 || 1)),
-        budget: num(p.budget),
-        region: ['US', 'INTL', 'ANY'].includes(p.region) ? p.region : 'ANY',
-        homeAirport: str(p.homeAirport || 'IAH'),
-        weights: Object.fromEntries(Object.entries(p.weights || {}).map(([k, v]) => [k, num(v)])),
-      },
+      prefs,
+      myPlan: normalizeMyPlan(data.myPlan),
+      cost: data.cost || null,
     };
   } catch {
     return null;

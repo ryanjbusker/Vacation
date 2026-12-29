@@ -251,18 +251,23 @@ export function filterVisitableNames(names, opts = {}) {
 export function inferFocusFromItems(items = [], fallback = 'sightseeing') {
   const text = (items || []).join(' ').toLowerCase();
   if (!text.trim()) return fallback;
+  // Keep backpacking days labeled backpacking (multi-night trail segments).
+  if (fallback === 'backpacking' || /\bbackpacking\b/.test(text)) {
+    return 'backpacking';
+  }
+  // Historic harbour/dockyard/fort first — not "beach" just because a harbour is coastal.
+  if (/\b(fort|dockyard|ruins|heritage|landmark|castle|monument|plantation|windmill|naval)\b/.test(text)) {
+    return 'sightseeing';
+  }
   if (/\b(beach|snorkel(?:ing)?|reef|catamaran|sail(?:ing)?|swim(?:ming)?|resort|spa|sunset|honeymoon|relax|stingray)\b/.test(text)) {
     return 'beach';
   }
-  if (/\b(\d+(\.\d+)?\s*mi|trail|hike|trek|backpack)\b/.test(text)) return 'hiking';
+  if (/\b(\d+(\.\d+)?\s*mi|trail|hike|trek)\b/.test(text)) return 'hiking';
   if (/\b(museum|gallery|cathedral|temple|old town|market|neighborhood|district|nightlife|dinner|food)\b/.test(text)) {
     return 'city';
   }
-  if (/\b(lookout|viewpoint|park|garden|lake|falls|forest|nature|drive|scenic)\b/.test(text)) {
+  if (/\b(lookout|viewpoint|park|garden|lake|falls|forest|nature|drive|scenic|heights)\b/.test(text)) {
     return 'outdoors';
-  }
-  if (/\b(museum|fort|dockyard|ruins|heritage|landmark|castle|monument)\b/.test(text)) {
-    return 'sightseeing';
   }
   return fallback;
 }
