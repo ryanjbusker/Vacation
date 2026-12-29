@@ -98,8 +98,8 @@ export function suggestPrefsForDestination(dest, nights = 4) {
   const region =
     dest.country === 'US' ? 'US' : dest.country === 'INTL' ? 'INTL' : 'ANY';
 
-  const cost = estimateTripCost(dest, nightsSafe);
-  // Sensible budget band: estimated total + ~15%, rounded to $100
+  const cost = estimateTripCost(dest, nightsSafe, { homeAirport: 'IAH' });
+  // Sensible budget band: estimated total (incl. flights from IAH) + ~15%, rounded to $100
   const budget = Math.max(400, Math.ceil((cost.total * 1.15) / 100) * 100);
 
   const prefs = {
@@ -138,23 +138,144 @@ export function tripDayCount(nights) {
   return Math.max(1, Number(nights) || 1) + 1;
 }
 
-export function estimateTripCost(dest, nights) {
+/** Rough home-airport coords for flight distance estimates (demo only). */
+export const HOME_AIRPORTS = {
+  IAH: { code: 'IAH', city: 'Houston', lat: 29.9902, lon: -95.3368 },
+  DFW: { code: 'DFW', city: 'Dallas', lat: 32.8998, lon: -97.0403 },
+  DEN: { code: 'DEN', city: 'Denver', lat: 39.8561, lon: -104.6737 },
+  SFO: { code: 'SFO', city: 'San Francisco', lat: 37.6213, lon: -122.379 },
+  JFK: { code: 'JFK', city: 'New York', lat: 40.6413, lon: -73.7781 },
+  ORD: { code: 'ORD', city: 'Chicago', lat: 41.9742, lon: -87.9073 },
+  SEA: { code: 'SEA', city: 'Seattle', lat: 47.4502, lon: -122.3088 },
+  LAX: { code: 'LAX', city: 'Los Angeles', lat: 33.9425, lon: -118.408 },
+  ATL: { code: 'ATL', city: 'Atlanta', lat: 33.6407, lon: -84.4277 },
+  MIA: { code: 'MIA', city: 'Miami', lat: 25.7959, lon: -80.287 },
+};
+
+function haversineMi(a, b) {
+  if (a?.lat == null || b?.lat == null) return null;
+  const R = 3958.8;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLon = toRad(b.lon - a.lon);
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+
+/**
+ * Demo flight estimate from home airport. Not a live fare quote.
+ */
+export function estimateFlightCost(dest, homeAirport = 'IAH') {
+  const home = HOME_AIRPORTS[String(homeAirport || 'IAH').toUpperCase()] || HOME_AIRPORTS.IAH;
+  const destPt =
+    dest?.lat != null
+      ? { lat: dest.lat, lon: dest.lon }
+      : dest?.country === 'INTL'
+        ? { lat: 48.8, lon: 2.3 }
+        : { lat: 39.8, lon: -101.5 };
+  const mi = haversineMi(home, destPt);
+  let roundTrip;
+  if (mi == null) {
+    roundTrip = dest?.country === 'INTL' ? 900 : 380;
+  } else if (dest?.country === 'INTL' || mi > 2500) {
+    roundTrip = Math.round(Math.min(1600, Math.max(550, mi * 0.18)));
+  } else if (mi < 400) {
+    roundTrip = 180;
+  } else {
+    roundTrip = Math.round(Math.min(650, Math.max(220, mi * 0.14)));
+  }
+  return {
+    flights: roundTrip,
+    homeAirport: home.code,
+    homeCity: home.city,
+    estimatedMiles: mi != null ? Math.round(mi) : null,
+  };
+}
+
+export function estimateTripCost(dest, nights, opts = {}) {
   const nightsSafe = Math.max(1, Number(nights) || 1);
   const days = tripDayCount(nightsSafe);
   const lodging = dest.nightlyLodging * nightsSafe;
   const food = dest.dailyFood * days;
   const activities = dest.dailyActivities * nightsSafe;
-  const transport = dest.transportIn;
-  const total = lodging + food + activities + transport;
+  const localTransport = dest.transportIn;
+  const flight = estimateFlightCost(dest, opts.homeAirport || 'IAH');
+  const subtotalGround = lodging + food + activities + localTransport;
+  const total = subtotalGround + flight.flights;
   return {
     lodging,
     food,
     activities,
-    transport,
+    transport: localTransport,
+    localTransport,
+    flights: flight.flights,
+    homeAirport: flight.homeAirport,
+    homeCity: flight.homeCity,
+    estimatedFlightMiles: flight.estimatedMiles,
+    subtotalGround,
     total,
     perNight: Math.round(total / nightsSafe),
     days,
+    isEstimate: true,
   };
+}
+
+/** Compare estimated total to user budget. */
+export function budgetComparison(cost, budget) {
+  const b = Math.max(0, Number(budget) || 0);
+  const total = Number(cost?.total) || 0;
+  if (b <= 0) {
+    return { status: 'unknown', delta: 0, label: 'Set a budget to compare', pct: null };
+  }
+  const delta = total - b;
+  if (delta <= -b * 0.1) {
+    return {
+      status: 'under',
+      delta,
+      label: `About ${formatMoney(Math.abs(delta))} under budget`,
+      pct: Math.round((total / b) * 100),
+    };
+  }
+  if (delta <= 0) {
+    return {
+      status: 'fits',
+      delta,
+      label: 'Fits your budget',
+      pct: Math.round((total / b) * 100),
+    };
+  }
+  if (delta <= b * 0.15) {
+    return {
+      status: 'over',
+      delta,
+      label: `About ${formatMoney(delta)} over budget`,
+      pct: Math.round((total / b) * 100),
+    };
+  }
+  return {
+    status: 'well_over',
+    delta,
+    label: `About ${formatMoney(delta)} over budget`,
+    pct: Math.round((total / b) * 100),
+  };
+}
+
+export const HARD_HIKE_MI = 10;
+export const EASY_HIKE_MI = 6;
+
+export function routeMileage(routeOrName, routes = []) {
+  if (routeOrName && typeof routeOrName === 'object') {
+    return Number(routeOrName.distanceMi) || 0;
+  }
+  const name = String(routeOrName || '');
+  const hit = routes.find((r) => r.name === name);
+  return Number(hit?.distanceMi) || 0;
+}
+
+export function isHardHike(routeOrName, routes = []) {
+  return routeMileage(routeOrName, routes) >= HARD_HIKE_MI;
 }
 
 export function scoreDestination(dest, prefs) {
@@ -180,7 +301,7 @@ export function scoreDestination(dest, prefs) {
     });
   }
 
-  const cost = estimateTripCost(dest, nights);
+  const cost = estimateTripCost(dest, nights, { homeAirport: prefs.homeAirport || 'IAH' });
   let budgetFit = 100;
   let budgetNote = 'Comfortably within budget';
   if (budget > 0) {
@@ -345,13 +466,16 @@ export function buildItinerary(dest, prefs) {
   const usedAttractions = new Set();
   let routeCursor = 0;
   const daysOut = [];
+  let prevHardHike = false;
   for (let d = 1; d <= days; d++) {
+    // Skip hard day hikes the day after another hard hike (realistic pacing)
+    const routePool = prevHardHike ? routes.filter((r) => !isHardHike(r)) : routes;
     const day = makeVarietyDay(
       dest,
       d,
       days,
       orderedTypes,
-      routes,
+      routePool,
       weights,
       routeCursor,
       usedRouteIds,
@@ -360,6 +484,9 @@ export function buildItinerary(dest, prefs) {
     if (day._routeUsed && day.route) {
       usedRouteIds.add(day.route.id);
       routeCursor++;
+      prevHardHike = isHardHike(day.route);
+    } else {
+      prevHardHike = false;
     }
     for (const a of day._usedAttractions || []) usedAttractions.add(a);
     daysOut.push(day);
@@ -452,40 +579,96 @@ function buildBackpackingItinerary(dest, route, nights, days, orderedTypes, rout
   const usedOnTrail = new Set(
     daysOut.flatMap((d) => (d.items || []).map((x) => String(x).toLowerCase().replace(/[^a-z0-9]+/g, ''))),
   );
-  const recoveryPool = [
-    ...(dest.routes || []).filter((r) => r.activity === 'hiking').map((r) => r.name),
-    ...(dest.itineraryIdeas.sightseeing || []),
-    ...(dest.itineraryIdeas.outdoors || []),
+  const dayHikeRoutes = (dest.routes || []).filter((r) => r.activity === 'hiking');
+  const easyHikeNames = dayHikeRoutes
+    .filter((r) => (r.distanceMi || 0) > 0 && (r.distanceMi || 0) < EASY_HIKE_MI)
+    .map((r) => r.name);
+  const hardHikeNames = dayHikeRoutes.filter((r) => isHardHike(r)).map((r) => r.name);
+  const softAttractions = [
+    ...(dest.itineraryIdeas?.sightseeing || []),
+    ...(dest.itineraryIdeas?.outdoors || []),
+    ...(dest.itineraryIdeas?.city || []),
   ].filter((name, idx, arr) => {
     const key = String(name).toLowerCase().replace(/[^a-z0-9]+/g, '');
     if (!key || usedOnTrail.has(key)) return false;
+    // Don't treat hard hike names as "recovery attractions"
+    if (hardHikeNames.some((h) => h.toLowerCase() === String(name).toLowerCase())) return false;
     return arr.findIndex((x) => String(x).toLowerCase().replace(/[^a-z0-9]+/g, '') === key) === idx;
   });
 
+  // Last trek segment mileage — if long, first post day must be rest-only
+  const lastSegMi = Number(segSlice[segSlice.length - 1]?.distanceMi) || 0;
+  const needHardRest = lastSegMi >= HARD_HIKE_MI || segSlice.length >= 2;
+
   for (let i = 0; i < postDays; i++) {
-    const picks = recoveryPool.splice(0, 3);
+    const isRestDay = i === 0 && needHardRest;
+    let picks = [];
+    let title;
+    let focus;
+    if (isRestDay) {
+      // No big hike the day after a multi-day trek
+      picks = [
+        'Shower, laundry, and a big meal after the trek.',
+        ...softAttractions.splice(0, 2),
+        ...easyHikeNames.splice(0, 1),
+      ].filter(Boolean);
+      title = 'Rest & recovery day';
+      focus = 'outdoors';
+    } else if (i === 1 && hardHikeNames.length && (weights.hiking || 0) >= 20) {
+      // Hard day hikes only after at least one rest day
+      picks = [hardHikeNames.shift(), ...softAttractions.splice(0, 2)].filter(Boolean);
+      title = picks[0] || 'Scenic day hike';
+      focus = 'hiking';
+    } else {
+      picks = [
+        ...easyHikeNames.splice(0, 1),
+        ...softAttractions.splice(0, 2),
+      ].filter(Boolean);
+      title = picks[0] || 'Easy explore day';
+      focus = orderedTypes[i % orderedTypes.length] || 'sightseeing';
+    }
     daysOut.push({
       day: dayNum++,
-      title: i === 0 ? 'Recovery & easy valley day' : picks[0] || 'Easy explore day',
-      focus: i === 0 ? 'outdoors' : orderedTypes[i % orderedTypes.length] || 'sightseeing',
-      items: [
-        i === 0 ? 'Shower, laundry, and a big meal after the trek.' : null,
-        ...picks,
-      ].filter(Boolean),
+      title,
+      focus,
+      items: picks.length ? picks : ['Easy town / valley time — keep mileage low.'],
       segment: null,
       routeMeta: null,
-      tips: ['Easy pace — legs will be tired.'],
+      tips: isRestDay
+        ? ['Rest day after the trek — skip long day hikes.', 'Stretch and rehydrate.']
+        : ['Keep daily mileage realistic.', 'Practice Leave No Trace.'],
+      pacing: isRestDay ? 'rest' : 'light',
     });
   }
 
-  // Guarantee exact day count
+  // Guarantee exact day count — never attach hard day hikes immediately after trek
+  const usedRouteIds = new Set(
+    (routes || []).filter((r) => r.activity === 'backpacking').map((r) => r.id),
+  );
+  const usedAttractionsPad = new Set(usedOnTrail);
   while (daysOut.length < days) {
-    daysOut.push(
-      makeVarietyDay(dest, daysOut.length + 1, days, orderedTypes, routes, weights, 0, new Set()),
+    const day = makeVarietyDay(
+      dest,
+      daysOut.length + 1,
+      days,
+      needHardRest
+        ? orderedTypes.filter((t) => t !== 'hiking' && t !== 'backpacking')
+        : orderedTypes,
+      routes.filter((r) => !isHardHike(r)),
+      weights,
+      0,
+      usedRouteIds,
+      usedAttractionsPad,
     );
+    if (day.route) usedRouteIds.add(day.route.id);
+    for (const a of day._usedAttractions || []) usedAttractionsPad.add(a);
+    daysOut.push(day);
   }
 
-  return daysOut.slice(0, days).map(({ _routeUsed, ...rest }, i) => ({ ...rest, day: i + 1 }));
+  return daysOut.slice(0, days).map(({ _routeUsed, _usedAttractions, ...rest }, i) => ({
+    ...rest,
+    day: i + 1,
+  }));
 }
 
 function compressSegments(segments, targetDays) {
@@ -563,7 +746,16 @@ function makeVarietyDay(
 ) {
   const focus = orderedTypes[(dayNum - 1) % orderedTypes.length] || 'sightseeing';
   const themes = dest.dayThemes || [];
-  const theme = themes.length ? themes[(dayNum - 1) % themes.length] : null;
+  const urbanBias =
+    (weights.city || 0) + (weights.sightseeing || 0);
+  const trailBias =
+    (weights.hiking || 0) + (weights.outdoors || 0) + (weights.backpacking || 0);
+  // Day themes are city/sightseeing narratives — only use when urban weights win
+  const useTheme =
+    themes.length &&
+    urbanBias >= trailBias &&
+    (focus === 'city' || focus === 'sightseeing');
+  const theme = useTheme ? themes[(dayNum - 1) % themes.length] : null;
 
   const ideas = theme
     ? [...theme.items]
@@ -598,11 +790,14 @@ function makeVarietyDay(
     return true;
   });
 
-  // If theme exhausted unused items, pull from the global pool
+  // Prefer idea pool matching focus; fall back to sightseeing/city for padding
+  const focusPool = dest.itineraryIdeas?.[focus] || [];
   const pool = [
     ...freshIdeas,
-    ...(dest.itineraryIdeas?.sightseeing || []),
-    ...(dest.itineraryIdeas?.city || []),
+    ...focusPool,
+    ...(focus === 'city' || focus === 'sightseeing'
+      ? [...(dest.itineraryIdeas?.sightseeing || []), ...(dest.itineraryIdeas?.city || [])]
+      : [...(dest.itineraryIdeas?.outdoors || []), ...(dest.itineraryIdeas?.hiking || [])]),
   ].filter((idea, idx, arr) => {
     const key = attractionKey(idea);
     if (!key || usedAttractions.has(key) || claimed.includes(key)) return false;
@@ -629,7 +824,7 @@ function makeVarietyDay(
   return {
     day: dayNum,
     title,
-    focus: theme ? (dayNum % 2 === 0 ? 'city' : 'sightseeing') : focus,
+    focus,
     items: items.slice(0, 5),
     route,
     segment: null,
@@ -640,7 +835,7 @@ function makeVarietyDay(
           difficulty: route.difficulty,
         }
       : null,
-    tips: tipForFocus(theme ? 'sightseeing' : focus),
+    tips: tipForFocus(focus),
     _routeUsed,
     _usedAttractions: claimed,
   };

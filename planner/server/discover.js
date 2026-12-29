@@ -126,11 +126,19 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
 
 function buildAiFacts(dest, prefs, baseItinerary, features) {
   const bpRoute = (dest.routes || []).find((r) => r.activity === 'backpacking');
+  const weights = normalizeWeights(prefs.weights || {});
+  const orderedFocus = Object.entries(weights)
+    .filter(([, w]) => w > 0)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, w]) => ({ focus: k, weightPct: Math.round(w) }));
   return {
     destination: dest.name,
     region: dest.region,
     nights: prefs.nights,
     dayCount: baseItinerary.length,
+    /** User-set interest weights — day focus MUST follow these, not a generic park profile. */
+    userWeights: weights,
+    orderedFocus,
     transport: dest.transportBlurb || features?.transport || null,
     backpackingRoute: bpRoute
       ? {
@@ -174,11 +182,14 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
 function itinerarySystemPrompt(dayCount) {
   return `You compose the final day-by-day vacation itinerary from retrieved facts only.
 Rules:
+- Honor userWeights / orderedFocus: heavy hiking or backpacking → trail days; heavy city or sightseeing → museums, neighborhoods, culture; heavy outdoors → scenic/nature days that are not necessarily long hikes.
+- Prefer the draft day's focus when present; redistribute only to better match userWeights.
+- After a multi-day trek or hard hike day (≥10 mi), the next day should be rest/easy — no hard day hike.
 - Use ONLY place names, trails, camps, and attractions present in the facts for THIS destination.
 - Do not invent Camp 1/Camp 2 or landmarks outside the lists.
 - Never borrow trails from another park (e.g. do not use Yosemite's Mist Trail / Glacier Point when the destination is Glacier National Park).
 - Each attraction may appear on at most one day.
-- For city trips, give each day a distinct theme/neighborhood title.
+- For city/sightseeing-weighted trips, give each day a distinct theme/neighborhood title.
 - For backpacking days that include a segment, keep start/end/sleep/distance/elevation from that segment; you may improve titles and tips.
 - Transport tips: at most 1 short line using the provided transport blurb (airport IATA + drive/shuttle).
 - Return ONLY valid JSON (no markdown): { "days": [ { "day":1, "title":"", "focus":"", "items":[""], "tips":[""] } ] }
@@ -553,10 +564,10 @@ export async function handleLookupRequest(body = {}) {
 
   if (suggestOnly || (query && !wikiTitle && query.length < 3 && !body.resolve)) {
     const suggestions = await searchPlaceSuggestions(query || wikiTitle, {
-      limit: 8,
+      limit: 5,
       timeoutMs: 8000,
     });
-    // Also surface curated name hits at the top
+    // Also surface curated name hits at the top (still cap at 5 place results)
     const curatedHits = CURATED.filter((d) =>
       d.name.toLowerCase().includes((query || '').toLowerCase()),
     )
@@ -579,7 +590,7 @@ export async function handleLookupRequest(body = {}) {
     }
 
     return {
-      suggestions: merged.slice(0, 8),
+      suggestions: merged.slice(0, 5),
       meta: { elapsedMs: Date.now() - started, mode: 'suggest' },
     };
   }
@@ -602,7 +613,7 @@ export async function handleLookupRequest(body = {}) {
     if (!candidate) {
       return {
         error: 'No matching place found',
-        suggestions: await searchPlaceSuggestions(query || wikiTitle, { limit: 6, timeoutMs: 8000 }),
+        suggestions: await searchPlaceSuggestions(query || wikiTitle, { limit: 5, timeoutMs: 8000 }),
         destinations: [],
         meta: { elapsedMs: Date.now() - started },
       };

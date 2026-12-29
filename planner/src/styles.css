@@ -1272,3 +1272,258 @@ button {
     grid-template-columns: 1fr;
   }
 }
+
+/* ——— Mode tabs / place-first ——— */
+.mode-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.35rem;
+  margin: 1rem 0 1.1rem;
+  padding: 0.3rem;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  backdrop-filter: blur(8px);
+}
+
+.mode-tab {
+  border: 0;
+  background: transparent;
+  color: var(--ink-soft);
+  font-weight: 600;
+  padding: 0.7rem 0.85rem;
+  border-radius: 999px;
+  min-height: 44px;
+}
+
+.mode-tab.active {
+  background: var(--sea);
+  color: #fff;
+}
+
+.hero-mode-hint {
+  margin: 0.35rem 0 0;
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 0.95rem;
+}
+
+.touch-slider {
+  width: 100%;
+  height: 2.75rem;
+  margin: 0;
+  accent-color: var(--sea);
+  cursor: pointer;
+}
+
+.weight-row input[type='range'] {
+  height: 2.75rem;
+}
+
+.trip-map {
+  height: min(52vw, 320px);
+  min-height: 220px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  background: #dce8e6;
+  margin-bottom: 1.25rem;
+}
+
+.map-title {
+  font-family: var(--font-display);
+  font-size: 1.25rem;
+  margin: 0 0 0.65rem;
+}
+
+.budget-banner {
+  margin: 0.35rem 0 1.1rem;
+  padding: 0.65rem 0.9rem;
+  border-radius: 12px;
+  font-weight: 600;
+  font-size: 0.95rem;
+}
+
+.budget-under,
+.budget-fits {
+  background: var(--sea-soft);
+  color: var(--sea-deep);
+}
+
+.budget-over,
+.budget-well_over {
+  background: var(--sunset-soft);
+  color: #7a3210;
+}
+
+.budget-unknown {
+  background: rgba(255, 255, 255, 0.7);
+  color: var(--ink-soft);
+}
+
+.budget-status {
+  font-weight: 600;
+}
+
+.itinerary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.sticky-actions {
+  position: sticky;
+  bottom: 0.5rem;
+  z-index: 5;
+  background: linear-gradient(180deg, transparent, var(--paper) 30%);
+  padding-top: 0.75rem;
+}
+
+.toast {
+  position: sticky;
+  top: 0.5rem;
+  z-index: 30;
+  margin: 0 auto 0.75rem;
+  width: fit-content;
+  max-width: 100%;
+  padding: 0.65rem 1rem;
+  border-radius: 999px;
+  background: var(--sea-deep);
+  color: #fff;
+  font-weight: 600;
+  box-shadow: var(--shadow);
+  animation: rise 0.25s ease both;
+}
+
+.error-banner {
+  background: #fde8e4;
+  color: #8a2a1a;
+  border: 1px solid rgba(138, 42, 26, 0.2);
+  padding: 0.75rem 1rem;
+  border-radius: 12px;
+}
+
+.skeleton-stack {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 1.25rem;
+}
+
+.skeleton-card {
+  height: 4.5rem;
+  border-radius: 14px;
+  background: linear-gradient(90deg, rgba(13, 110, 110, 0.08), rgba(13, 110, 110, 0.16), rgba(13, 110, 110, 0.08));
+  background-size: 200% 100%;
+  animation: shimmer 1.2s ease-in-out infinite;
+}
+
+@keyframes shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+
+.trips-list {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.trip-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: center;
+  padding: 1rem 1.1rem;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.trip-row h3 {
+  margin: 0 0 0.25rem;
+  font-family: var(--font-display);
+}
+
+.trip-row p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.trip-row-actions {
+  display: flex;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+
+.place-tune {
+  margin-top: 1rem;
+}
+
+.cost-breakdown {
+  grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr));
+}
+
+@media (max-width: 720px) {
+  .mobile-sheet {
+    border-radius: 22px 22px 0 0;
+  }
+
+  .lookup-card {
+    display: block;
+  }
+
+  .lookup-media img {
+    max-height: 200px;
+    object-fit: cover;
+    width: 100%;
+  }
+
+  .sticky-actions {
+    bottom: 0;
+    margin-left: -0.25rem;
+    margin-right: -0.25rem;
+    padding: 0.85rem 0.25rem calc(0.85rem + env(safe-area-inset-bottom));
+  }
+
+  .mode-tabs {
+    position: sticky;
+    top: 0.25rem;
+    z-index: 6;
+  }
+
+  .brand-nav .step-pills {
+    display: none;
+  }
+}
+
+@media print {
+  body {
+    background: #fff !important;
+  }
+
+  .brand-bar,
+  .print-hide,
+  .toast,
+  .mode-tabs,
+  .sticky-actions,
+  .hero-panel,
+  .loading-orb {
+    display: none !important;
+  }
+
+  .app-shell {
+    width: 100%;
+    max-width: none;
+    padding: 0;
+  }
+
+  .day-card,
+  .summary-strip,
+  .itinerary-hero {
+    break-inside: avoid;
+    box-shadow: none;
+  }
+
+  .itinerary-hero img {
+    max-height: 180px;
+  }
+}

@@ -523,6 +523,45 @@ export const NON_PLACE_INSTANCE_QIDS = new Set([
   'Q13442814', // scholarly article
   'Q1656682', // event
   'Q1983062', // episode
+  'Q39875001', // Wikimedia article about a concept? keep soft
+]);
+
+/** Ambiguous short queries → preferred travel destinations (Wikipedia titles). */
+export const QUERY_PLACE_ALIASES = {
+  glacier: ['Glacier National Park (U.S.)', 'Glacier National Park'],
+  zion: ['Zion National Park'],
+  banff: ['Banff National Park'],
+  smoky: ['Great Smoky Mountains National Park'],
+  smokies: ['Great Smoky Mountains National Park'],
+  yosemite: ['Yosemite National Park'],
+  acadia: ['Acadia National Park'],
+  denali: ['Denali National Park and Preserve'],
+  arches: ['Arches National Park'],
+  everglades: ['Everglades National Park'],
+  kyoto: ['Kyoto'],
+  amalfi: ['Amalfi Coast'],
+  patagonia: ['Torres del Paine National Park', 'Patagonia'],
+  barcelona: ['Barcelona'],
+  prague: ['Prague'],
+  dubrovnik: ['Dubrovnik'],
+};
+
+/** Landform / dictionary-style concepts that should rank below parks for short queries. */
+const CONCEPT_DESC_RE =
+  /\b(mass of ice|body of ice|slowly moving|river of ice|type of|in geology|general term|dictionary|wiktionary)\b/i;
+
+const TOP_PLACE_INSTANCE = new Set([
+  'Q46169', // national park
+  'Q22698', // park
+  'Q473972', // protected area
+  'Q179049', // nature reserve
+  'Q515', // city
+  'Q1549591', // big city
+  'Q5119', // capital
+  'Q9259', // World Heritage Site
+  'Q82794', // geographic region
+  'Q35657', // U.S. state
+  'Q6256', // country
 ]);
 
 const NON_PLACE_DESC_RE =
@@ -615,14 +654,102 @@ export async function fetchInstanceOfQids(qids, timeoutMs = 8000) {
 }
 
 /**
- * Fast place autocomplete via Wikipedia OpenSearch + Wikidata entities.
- * Filters out non-geographic entities (people, fiction, companies, railroads, …).
+ * Score a suggestion so parks/cities/regions beat dictionary concepts for short queries.
+ * Exported for unit tests.
  */
-export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 8000 } = {}) {
+export function scorePlaceSuggestion(item, query, { instances = [], aliasTitles = [] } = {}) {
+  const q = String(query || '').trim().toLowerCase();
+  const title = String(item.wikiTitle || item.title || '');
+  const desc = String(item.description || '');
+  const t = title.toLowerCase();
+  const text = `${title} ${desc}`;
+  let score = 0;
+
+  // Alias / seed boosts (e.g. glacier → Glacier National Park)
+  if (aliasTitles.some((a) => a.toLowerCase() === t)) {
+    score += 260;
+  } else if (
+    aliasTitles.some((a) => {
+      const bare = a.toLowerCase().split('(')[0].trim();
+      return t === bare || t.startsWith(`${bare} (`);
+    })
+  ) {
+    score += 220;
+  } else if (
+    aliasTitles.some((a) => t.startsWith(a.toLowerCase().split('(')[0].trim()))
+  ) {
+    // Weaker: Canada/Bay parks that share a prefix with the US alias
+    score += 80;
+  }
+  if (/national park|provincial park|state park|nature reserve|world heritage/i.test(text)) score += 120;
+  if (/\bcity\b|\bcapital\b|\btown\b|\bprefecture\b/i.test(desc)) score += 80;
+  if (/\bcoast\b|\bisland\b|\bregion\b|\bprovince\b/i.test(text)) score += 50;
+  if (instances.some((id) => TOP_PLACE_INSTANCE.has(id))) score += 70;
+
+  // NRHP / MPS / trademark dispute pages are not destinations
+  if (
+    /\b(mps|trademarks?|dispute|multiple listing|national register of historic|disambiguation)\b/i.test(
+      text,
+    )
+  ) {
+    score -= 280;
+  }
+
+  const bareTitle = t.replace(/\s*\(.*?\)\s*/g, '').trim();
+  const queryIsPhrase = q.includes(' ') || q.length >= 8;
+  if (bareTitle === q || t === q) {
+    if (queryIsPhrase) {
+      // Exact multi-word place title (e.g. "Yosemite National Park") — strong win
+      score += 180;
+    } else {
+      // Exact short title often means the dictionary/concept article
+      score -= 100;
+    }
+  }
+  if (CONCEPT_DESC_RE.test(desc) || CONCEPT_DESC_RE.test(title)) score -= 150;
+  // Bare landform "Glacier" / "Mountain" without travel context
+  if (
+    t === q &&
+    !queryIsPhrase &&
+    !/park|city|town|coast|island|heritage|reserve|province|prefecture/i.test(text)
+  ) {
+    score -= 80;
+  }
+  // Prefer shorter travel titles over "… MPS" / "… trademarks dispute"
+  if (t.startsWith(q) && t.length > q.length + 3) {
+    score += queryIsPhrase ? 10 : 40;
+  }
+  if (new RegExp(`\\b${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(t)) score += 20;
+  // Prefer titles that include the query plus a travel noun
+  if (new RegExp(`${q}.+(national park|park|city|coast|mountains)`, 'i').test(t)) score += 90;
+
+  return score;
+}
+
+function isDictionaryConceptHit(item, query, instances = []) {
+  const q = String(query || '').trim().toLowerCase();
+  const title = String(item.wikiTitle || item.title || '').toLowerCase();
+  const desc = String(item.description || '');
+  if (title !== q && title.replace(/\s*\(.*?\)\s*/g, '').trim() !== q) return false;
+  if (CONCEPT_DESC_RE.test(desc)) return true;
+  // Glacier (Q3563), mountain (Q8502) alone as the article for a one-word query
+  if (instances.includes('Q3563') && !/park|national/i.test(`${title} ${desc}`)) return true;
+  if (/^mass of|^type of|^in geology|^a large/i.test(desc.trim())) return true;
+  return false;
+}
+
+/**
+ * Fast place autocomplete via Wikipedia OpenSearch + Wikidata entities.
+ * Filters out non-geographic entities and ranks parks/cities above dictionary senses.
+ * Returns up to `limit` suggestions (default 5).
+ */
+export async function searchPlaceSuggestions(query, { limit = 5, timeoutMs = 8000 } = {}) {
   const q = String(query || '').trim();
   if (q.length < 2) return [];
 
-  const fetchLimit = Math.min(20, Math.max(limit * 3, 12));
+  const fetchLimit = Math.min(24, Math.max(limit * 4, 16));
+  const qKey = q.toLowerCase();
+  const aliasTitles = QUERY_PLACE_ALIASES[qKey] || [];
 
   const [wiki, wikidata] = await Promise.all([
     fetchJson(
@@ -654,6 +781,35 @@ export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 800
     });
   };
 
+  // Prefer alias targets first so they survive the limit even if OpenSearch ranks poorly
+  for (const alias of aliasTitles) {
+    push({
+      wikiTitle: alias,
+      description: 'Preferred travel destination for this query',
+      kind: /park|coast|mountains/i.test(alias) ? 'park' : 'city',
+    });
+  }
+
+  // Also search aliases explicitly for richer descriptions
+  if (aliasTitles[0] && aliasTitles[0].toLowerCase() !== qKey) {
+    try {
+      const aliasWiki = await fetchJson(
+        `${WIKI_API}?action=opensearch&search=${encodeURIComponent(aliasTitles[0])}&limit=3&namespace=0&format=json&origin=*`,
+        { timeoutMs: Math.min(timeoutMs, 5000) },
+      );
+      if (Array.isArray(aliasWiki) && Array.isArray(aliasWiki[1])) {
+        for (let i = 0; i < aliasWiki[1].length; i++) {
+          push({
+            wikiTitle: aliasWiki[1][i],
+            description: (aliasWiki[2] || [])[i] || '',
+          });
+        }
+      }
+    } catch {
+      /* optional */
+    }
+  }
+
   // OpenSearch: [query, titles[], descriptions[], urls[]]
   if (Array.isArray(wiki) && Array.isArray(wiki[1])) {
     const titles = wiki[1];
@@ -677,6 +833,7 @@ export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 800
   // Drop obvious non-places by description before Wikidata round-trip
   const prefiltered = raw.filter((item) => {
     const text = `${item.title} ${item.description}`;
+    if (/\b(disambiguation|mass balance|trademarks? dispute|\bmps\b)\b/i.test(text)) return false;
     if (descriptionLooksNonPlace(text) && !descriptionLooksLikePlace(text)) return false;
     return true;
   });
@@ -695,7 +852,7 @@ export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 800
     timeoutMs,
   );
 
-  const places = [];
+  const scored = [];
   for (const item of prefiltered) {
     const text = `${item.title} ${item.description}`;
     const instances = item.qid ? instanceMap.get(item.qid) || [] : [];
@@ -703,16 +860,19 @@ export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 800
     if (instances.length) {
       if (!isPlaceInstanceOf(instances)) continue;
     } else {
-      // No Wikidata type: keep only when description clearly reads as a place
       if (!descriptionLooksLikePlace(text)) continue;
       if (descriptionLooksNonPlace(text)) continue;
     }
 
-    places.push(item);
-    if (places.length >= limit) break;
+    // Drop dictionary-style concept pages for short queries (e.g. "Glacier" the ice mass)
+    if (isDictionaryConceptHit(item, q, instances)) continue;
+
+    const rank = scorePlaceSuggestion(item, q, { instances, aliasTitles });
+    scored.push({ ...item, rank, instances });
   }
 
-  return places;
+  scored.sort((a, b) => b.rank - a.rank || a.title.localeCompare(b.title));
+  return scored.slice(0, limit).map(({ rank, instances, ...rest }) => rest);
 }
 
 export function inferKindFromText(text = '') {
