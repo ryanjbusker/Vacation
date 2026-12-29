@@ -555,6 +555,10 @@ function updateLiveCost() {
   if (!el || !state.lookup?.dest) return;
   readPrefsFromDom();
   const cost = estimateTripCost(state.lookup.dest, state.prefs.nights, { homeAirport: state.prefs.homeAirport });
+  if (state.lookup.autoBudget) {
+    state.prefs.budget = Math.max(400, Math.ceil((cost.total * 1.15) / 100) * 100);
+    document.querySelector('#place-budget').value = state.prefs.budget;
+  }
   el.innerHTML = liveCostHtml(cost, budgetComparison(cost, state.prefs.budget));
 }
 
@@ -670,7 +674,7 @@ function renderItinerary() {
       ${hasMapData(dest, days) ? `<div class="map-block print-hide">
         <h2 class="map-title">Trip map</h2>
         <div id="trip-map" class="trip-map" role="region" aria-label="Map of itinerary stops"></div>
-        <p class="estimate-note">${mapped ? 'Numbered pins mark each day’s stops. Orange lines show trekking segments.' : 'Showing the destination area. Individual stops for this trip have no mapped coordinates.'}</p>
+        <p class="estimate-note">${mapped ? (days.some((d) => d.segment) ? 'Numbered pins mark each day’s stops. Orange lines show trekking segments.' : 'Numbered pins mark each day’s stops.') : 'Showing the destination area. Individual stops for this trip have no mapped coordinates.'}</p>
       </div>` : ''}
 
       <div class="section-head">
@@ -1050,7 +1054,7 @@ function openPlace(dest, suggested) {
     homeAirport,
     weights: { ...s.prefs.weights },
   };
-  state.lookup = { dest, suggested: s || suggested };
+  state.lookup = { dest, suggested: s || suggested, autoBudget: true };
   setStep('lookup');
 }
 
@@ -1106,6 +1110,7 @@ async function generatePlaceFirstItinerary() {
   const dest = state.lookup?.dest;
   if (!dest) return;
   readPrefsFromDom();
+  state.lookup.autoBudget = false;
   state.prefs.region = 'ANY';
   const scored = scoreDestination(dest, state.prefs);
   const item = { dest, ...scored };
@@ -1244,7 +1249,7 @@ const actions = {
     readPrefsFromDom();
     const suggested = suggestPrefsForDestination(dest, state.prefs.nights, state.prefs.homeAirport);
     state.prefs.weights = { ...suggested.prefs.weights };
-    state.lookup = { dest, suggested };
+    state.lookup = { ...state.lookup, suggested };
     render();
   },
   'place-generate': () => generatePlaceFirstItinerary(),
@@ -1306,6 +1311,9 @@ function bindEvents() {
     const n = Math.max(1, Math.min(14, Number(placeNights.value) || 1));
     const el = document.querySelector('[data-nights-days]');
     if (el) el.textContent = String(tripDayCount(n));
+  });
+  document.querySelector('#place-budget')?.addEventListener('input', () => {
+    if (state.lookup) state.lookup.autoBudget = false;
   });
   for (const sel of ['#place-nights', '#place-budget', '#place-home-airport']) {
     const el = document.querySelector(sel);
