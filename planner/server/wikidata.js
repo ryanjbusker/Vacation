@@ -434,6 +434,14 @@ export function estimateCosts(kind, countryCode) {
 
 /** Geographic / travel instance-of (P31) QIDs we accept as place suggestions. */
 export const PLACE_INSTANCE_QIDS = new Set([
+  'Q34918903', // national park of the United States
+  'Q1093829', // city in the United States
+  'Q174844', // megacity
+  'Q200250', // metropolis
+  'Q748149', // city of Japan
+  'Q494721', // designated city of Japan
+  'Q51929311', // largest city
+  'Q108178728', // city of Portugal
   'Q515', // city
   'Q1549591', // big city
   'Q1637706', // city with millions of inhabitants
@@ -523,6 +531,51 @@ export const NON_PLACE_INSTANCE_QIDS = new Set([
   'Q13442814', // scholarly article
   'Q1656682', // event
   'Q1983062', // episode
+  'Q39875001', // Wikimedia article about a concept? keep soft
+]);
+
+/** Ambiguous short queries → preferred travel destinations (Wikipedia titles). */
+export const QUERY_PLACE_ALIASES = {
+  glacier: ['Glacier National Park (U.S.)', 'Glacier National Park (Canada)'],
+  zion: ['Zion National Park'],
+  banff: ['Banff National Park'],
+  smoky: ['Great Smoky Mountains National Park', 'Great Smoky Mountains'],
+  smokies: ['Great Smoky Mountains National Park', 'Great Smoky Mountains'],
+  yosemite: ['Yosemite National Park'],
+  acadia: ['Acadia National Park'],
+  denali: ['Denali National Park and Preserve'],
+  arches: ['Arches National Park'],
+  everglades: ['Everglades National Park'],
+  kyoto: ['Kyoto'],
+  amalfi: ['Amalfi Coast'],
+  patagonia: ['Torres del Paine National Park', 'Patagonia'],
+  barcelona: ['Barcelona'],
+  prague: ['Prague'],
+  dubrovnik: ['Dubrovnik'],
+};
+
+/** Landform / dictionary-style concepts that should rank below parks for short queries. */
+const CONCEPT_DESC_RE =
+  /\b(mass of ice|body of ice|slowly moving|river of ice|type of|in geology|general term|dictionary|wiktionary|place name|synonym for)\b/i;
+
+const TOP_PLACE_INSTANCE = new Set([
+  'Q34918903',
+  'Q1093829',
+  'Q174844',
+  'Q200250',
+  'Q494721',
+  'Q51929311',
+  'Q46169', // national park
+  'Q22698', // park
+  'Q473972', // protected area
+  'Q179049', // nature reserve
+  'Q515', // city
+  'Q1549591', // big city
+  'Q5119', // capital
+  'Q9259', // World Heritage Site
+  'Q82794', // geographic region
+  'Q35657', // U.S. state
+  'Q6256', // country
 ]);
 
 const NON_PLACE_DESC_RE =
@@ -596,7 +649,7 @@ export async function fetchInstanceOfQids(qids, timeoutMs = 8000) {
     try {
       const data = await fetchJson(
         `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${chunk.join('|')}` +
-          `&props=claims&languages=en&format=json&origin=*`,
+          `&props=claims|sitelinks|descriptions&sitefilter=enwiki&languages=en&format=json&origin=*`,
         { timeoutMs },
       );
       for (const [qid, entity] of Object.entries(data.entities || {})) {
@@ -605,6 +658,9 @@ export async function fetchInstanceOfQids(qids, timeoutMs = 8000) {
         const instanceIds = claims
           .map((c) => c?.mainsnak?.datavalue?.value?.id)
           .filter(Boolean);
+        if (entity.claims?.P625?.length) instanceIds.hasCoords = true;
+        instanceIds.enwiki = entity.sitelinks?.enwiki?.title || null;
+        instanceIds.description = entity.descriptions?.en?.value || '';
         out.set(qid, instanceIds);
       }
     } catch (err) {
@@ -614,15 +670,105 @@ export async function fetchInstanceOfQids(qids, timeoutMs = 8000) {
   return out;
 }
 
+/** Accent-insensitive key so "Kyoto" and "Kyōto" count as one place. */
+export function foldPlace(s) {
+  return String(s || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+const NOT_A_DESTINATION_RE =
+  /\b(disambiguation|mass balance|morphology|trademarks?|dispute|mps|council|scouts?|association|society|committee|school|university|college|airport|station|highway|road|railway|district court|election|battle|siege|history of|list of|geology of|climate of|economy of|retreat of|terminology|formation|process|metro|regicide|raid|constituency|commune|ward area|police|department|subway|stock exchange|improvement district|pavilion|massacre|air force base|library|academy|hut|firefall)\b/i;
+
+/**
+ * Score a suggestion so parks/cities/regions beat dictionary concepts for short queries.
+ * Exported for unit tests.
+ */
+export function scorePlaceSuggestion(item, query, { instances = [], aliasTitles = [], order = null } = {}) {
+  const q = foldPlace(query);
+  const title = String(item.wikiTitle || item.title || '');
+  const desc = String(item.description || '');
+  const t = foldPlace(title);
+  const text = `${title} ${desc}`;
+  let score = 0;
+
+  // Alias / seed boosts (e.g. glacier → Glacier National Park)
+  const aliasIdx = aliasTitles.findIndex((a) => foldPlace(a) === foldPlace(title));
+  if (aliasIdx >= 0) score += 400 - aliasIdx * 60;
+  if (/national park|provincial park|state park|nature reserve|world heritage/i.test(text)) score += 120;
+  if (/\bcity\b|\bcapital\b|\btown\b|\bprefecture\b/i.test(desc)) score += 80;
+  if (/\bcoast\b|\bisland\b|\bregion\b|\bprovince\b/i.test(text)) score += 50;
+  if (instances.some((id) => TOP_PLACE_INSTANCE.has(id))) score += 70;
+
+  // NRHP / MPS / trademark dispute pages are not destinations
+  if (
+    /\b(mps|trademarks?|dispute|multiple listing|national register of historic|disambiguation)\b/i.test(
+      text,
+    )
+  ) {
+    score -= 280;
+  }
+
+  const bareTitle = t.replace(/\s*\(.*?\)\s*/g, '').trim();
+  const queryIsPhrase = q.includes(' ') || q.length >= 8;
+  if (order != null) score += Math.max(0, 120 - order * 15);
+  if (/\b(museum|cathedral|theatre|theater|church|bridges?|pavilion|lodge|historical|stock exchange|borough|improvement district|county)\b/i.test(title)) score -= 60;
+  if (t === q || bareTitle === q) {
+    const travelSense =
+      instances.some((id) => TOP_PLACE_INSTANCE.has(id) || PLACE_INSTANCE_QIDS.has(id)) ||
+      /\b(city|capital|town|country|region|island|coast|park)\b/i.test(desc);
+    if (queryIsPhrase || travelSense) score += 180;
+    else score -= 100;
+  }
+  if (CONCEPT_DESC_RE.test(desc) || CONCEPT_DESC_RE.test(title)) score -= 150;
+  // Bare landform "Glacier" / "Mountain" without travel context
+  if (
+    t === q &&
+    !queryIsPhrase &&
+    !instances.some((id) => PLACE_INSTANCE_QIDS.has(id)) &&
+    !/park|city|town|coast|island|heritage|reserve|province|prefecture/i.test(text)
+  ) {
+    score -= 80;
+  }
+  // Prefer shorter travel titles over "… MPS" / "… trademarks dispute"
+  if (t.startsWith(q) && t.length > q.length + 3) {
+    score += queryIsPhrase ? 10 : 40;
+  }
+  if (new RegExp(`\\b${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(t)) score += 20;
+  // Prefer titles that include the query plus a travel noun
+  const qEsc = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`${qEsc}.+(national park|park|city|coast|mountains)`, 'i').test(t)) score += 90;
+
+  return score;
+}
+
+function isDictionaryConceptHit(item, query, instances = []) {
+  const q = String(query || '').trim().toLowerCase();
+  const title = String(item.wikiTitle || item.title || '').toLowerCase();
+  const desc = String(item.description || '');
+  if (title !== q && title.replace(/\s*\(.*?\)\s*/g, '').trim() !== q) return false;
+  if (CONCEPT_DESC_RE.test(desc)) return true;
+  if (/^(mountain|mountain range|river|lake|island|beach|valley|canyon|forest|desert|volcano|city|town|park)$/.test(title)) return true;
+  // Glacier (Q3563), mountain (Q8502) alone as the article for a one-word query
+  if (instances.includes('Q3563') && !/park|national/i.test(`${title} ${desc}`)) return true;
+  if (/^mass of|^type of|^in geology/i.test(desc.trim())) return true;
+  return false;
+}
+
 /**
  * Fast place autocomplete via Wikipedia OpenSearch + Wikidata entities.
- * Filters out non-geographic entities (people, fiction, companies, railroads, …).
+ * Filters out non-geographic entities and ranks parks/cities above dictionary senses.
+ * Returns up to `limit` suggestions (default 5).
  */
-export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 8000 } = {}) {
+export async function searchPlaceSuggestions(query, { limit = 5, timeoutMs = 8000 } = {}) {
   const q = String(query || '').trim();
   if (q.length < 2) return [];
 
-  const fetchLimit = Math.min(20, Math.max(limit * 3, 12));
+  const fetchLimit = Math.min(24, Math.max(limit * 4, 16));
+  const qKey = q.toLowerCase();
+  const aliasTitles = QUERY_PLACE_ALIASES[qKey] || [];
 
   const [wiki, wikidata] = await Promise.all([
     fetchJson(
@@ -642,7 +788,7 @@ export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 800
   const push = (item) => {
     const title = item.wikiTitle || item.title || item.name;
     if (!title) return;
-    const key = title.toLowerCase();
+    const key = foldPlace(title);
     if (seen.has(key)) return;
     seen.add(key);
     raw.push({
@@ -654,6 +800,35 @@ export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 800
     });
   };
 
+  // Prefer alias targets first so they survive the limit even if OpenSearch ranks poorly
+  for (const alias of aliasTitles) {
+    push({
+      wikiTitle: alias,
+      description: 'Preferred travel destination for this query',
+      kind: /park|coast|mountains/i.test(alias) ? 'park' : 'city',
+    });
+  }
+
+  // Also search aliases explicitly for richer descriptions
+  if (aliasTitles[0] && aliasTitles[0].toLowerCase() !== qKey) {
+    try {
+      const aliasWiki = await fetchJson(
+        `${WIKI_API}?action=opensearch&search=${encodeURIComponent(aliasTitles[0])}&limit=3&namespace=0&format=json&origin=*`,
+        { timeoutMs: Math.min(timeoutMs, 5000) },
+      );
+      if (Array.isArray(aliasWiki) && Array.isArray(aliasWiki[1])) {
+        for (let i = 0; i < aliasWiki[1].length; i++) {
+          push({
+            wikiTitle: aliasWiki[1][i],
+            description: (aliasWiki[2] || [])[i] || '',
+          });
+        }
+      }
+    } catch {
+      /* optional */
+    }
+  }
+
   // OpenSearch: [query, titles[], descriptions[], urls[]]
   if (Array.isArray(wiki) && Array.isArray(wiki[1])) {
     const titles = wiki[1];
@@ -663,6 +838,8 @@ export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 800
         wikiTitle: titles[i],
         description: descs[i] || '',
       });
+      const entry = raw.find((r) => foldPlace(r.title) === foldPlace(titles[i]));
+      if (entry && entry.order == null) entry.order = i;
     }
   }
 
@@ -677,6 +854,15 @@ export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 800
   // Drop obvious non-places by description before Wikidata round-trip
   const prefiltered = raw.filter((item) => {
     const text = `${item.title} ${item.description}`;
+    const isAlias = aliasTitles.some((a) => foldPlace(a) === foldPlace(item.title));
+    if (!isAlias) {
+      if (NOT_A_DESTINATION_RE.test(item.title)) return false;
+      // Title must contain the typed text; drops loose Wikidata alias hits (smoky → Pittsburgh).
+      const ft = foldPlace(item.title);
+      const fq = foldPlace(q);
+      const words = fq.split(/[\s,]+/).filter(Boolean);
+      if (!ft.includes(fq) && !words.every((w) => ft.includes(w))) return false;
+    }
     if (descriptionLooksNonPlace(text) && !descriptionLooksLikePlace(text)) return false;
     return true;
   });
@@ -695,24 +881,55 @@ export async function searchPlaceSuggestions(query, { limit = 8, timeoutMs = 800
     timeoutMs,
   );
 
-  const places = [];
+  const scored = [];
   for (const item of prefiltered) {
-    const text = `${item.title} ${item.description}`;
     const instances = item.qid ? instanceMap.get(item.qid) || [] : [];
+    if (instances.enwiki) {
+      item.title = instances.enwiki;
+      item.wikiTitle = instances.enwiki;
+    }
+    if (instances.description && (!item.description || item.description.startsWith('Preferred'))) {
+      item.description = instances.description;
+    }
+    const text = `${item.title} ${item.description}`;
 
-    if (instances.length) {
-      if (!isPlaceInstanceOf(instances)) continue;
+    const isAlias = aliasTitles.some((a) => foldPlace(a) === foldPlace(item.title));
+    if (isAlias) {
+      // Known travel destination.
+    } else if (instances.length) {
+      if (NOT_A_DESTINATION_RE.test(item.title)) continue;
+      if (!instances.hasCoords && !instances.some((id) => TOP_PLACE_INSTANCE.has(id))) continue;
+      if (!isPlaceInstanceOf(instances)) {
+        const rejected = instances.some((id) => NON_PLACE_INSTANCE_QIDS.has(id));
+        const located =
+          instances.hasCoords &&
+          !descriptionLooksNonPlace(text) &&
+          (descriptionLooksLikePlace(text) || /\b(capital|seat|municipality|settlement|resort|destination)\b/i.test(text));
+        if (rejected || !located) continue;
+      }
     } else {
-      // No Wikidata type: keep only when description clearly reads as a place
       if (!descriptionLooksLikePlace(text)) continue;
       if (descriptionLooksNonPlace(text)) continue;
     }
 
-    places.push(item);
-    if (places.length >= limit) break;
+    // Drop dictionary-style concept pages for short queries (e.g. "Glacier" the ice mass)
+    if (isDictionaryConceptHit(item, q, instances)) continue;
+
+    const rank = scorePlaceSuggestion(item, q, { instances, aliasTitles, order: item.order ?? null });
+    scored.push({ ...item, rank, instances });
   }
 
-  return places;
+  scored.sort((a, b) => b.rank - a.rank || a.title.localeCompare(b.title));
+  const qids = new Set();
+  return scored
+    .filter((s) => {
+      if (s.rank < -50) return false;
+      if (s.qid && qids.has(s.qid)) return false;
+      if (s.qid) qids.add(s.qid);
+      return true;
+    })
+    .slice(0, limit)
+    .map(({ rank, instances, order, ...rest }) => rest);
 }
 
 export function inferKindFromText(text = '') {

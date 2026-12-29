@@ -8,16 +8,32 @@ import {
   tripDayCount,
   suggestPrefsForDestination,
   scoreDestination,
+  budgetComparison,
+  HOME_AIRPORTS,
+  estimateTripCost,
+  normalizeAirportCode,
 } from './lib/scoring.js';
 import { assetUrl } from './lib/assets.js';
 import { discoverDestinations, fetchAiItinerary, lookupPlace } from './lib/api.js';
+import { mountTripMap, destroyTripMap, hasMapData } from './lib/map.js';
+import {
+  listTrips,
+  saveTrip,
+  deleteTrip,
+  getTrip,
+  decodeShareHash,
+  shareUrlForTrip,
+  encodeShareHash,
+} from './lib/trips.js';
 
 const state = {
-  step: 'home', // home | prefs | results | itinerary | loading | lookup
+  step: 'home', // home | prefs | results | itinerary | loading | lookup | trips
+  planMode: 'discover', // discover = Find a place | place = I know where I'm going
   prefs: {
     budget: 2500,
     region: 'ANY',
     nights: 4,
+    homeAirport: 'IAH',
     weights: {
       sightseeing: 20,
       hiking: 25,
@@ -43,7 +59,9 @@ const state = {
     error: null,
   },
   lookup: null, // { dest, suggested }
-  nightsPrompt: false,
+  loadingKind: 'discover',
+  savedTripId: null,
+  trips: listTrips(),
 };
 
 const FEATURED = ['banff', 'zion', 'barcelona', 'patagonia'];
@@ -52,6 +70,9 @@ const app = document.querySelector('#app');
 
 function setStep(step) {
   state.step = step;
+  if (step !== 'itinerary' && location.hash.startsWith('#trip=')) {
+    history.replaceState(null, '', location.pathname + location.search);
+  }
   render();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
@@ -86,10 +107,6 @@ function attachImageFallback(img, fallbackUrl) {
   }
 }
 
-function weightTotal() {
-  return Object.values(state.prefs.weights).reduce((a, b) => a + Number(b || 0), 0);
-}
-
 function cleanRemoteImageUrl(url) {
   if (!url || !/^https?:\/\//i.test(url)) return url;
   try {
@@ -109,6 +126,9 @@ function destImage(dest) {
 }
 
 function render() {
+  destroyTripMap();
+  const hadSearchFocus = document.activeElement?.id === 'place-search';
+  const caret = hadSearchFocus ? document.activeElement.selectionStart : null;
   app.innerHTML = `
     <div class="app-shell">
       ${state.step !== 'home' ? renderBrandBar() : ''}
@@ -118,15 +138,21 @@ function render() {
       ${state.step === 'loading' ? renderLoading() : ''}
       ${state.step === 'results' ? renderResults() : ''}
       ${state.step === 'itinerary' ? renderItinerary() : ''}
-      ${state.nightsPrompt ? renderNightsPrompt() : ''}
+      ${state.step === 'trips' ? renderMyTrips() : ''}
     </div>
   `;
-  const hadSearchFocus = document.activeElement?.id === 'place-search';
-  const caret = hadSearchFocus ? document.activeElement.selectionStart : null;
   bindEvents();
   app.querySelectorAll('img[data-fallback]').forEach((img) => {
     attachImageFallback(img, img.dataset.fallback);
   });
+  if (state.step === 'itinerary' && state.selected?.dest) {
+    requestAnimationFrame(() => {
+      mountTripMap('#trip-map', {
+        dest: state.selected.dest,
+        itinerary: state.itinerary,
+      });
+    });
+  }
   // Restore focus only when the search field was already focused (avoid focus→render loops)
   const searchInput = app.querySelector('#place-search');
   if (searchInput && hadSearchFocus) {
@@ -140,26 +166,89 @@ function render() {
   }
 }
 
+function renderModeToggle() {
+  const mode = state.planMode;
+  return `
+    <div class="mode-tabs" role="tablist" aria-label="Planning mode">
+      <button type="button" role="tab" class="mode-tab ${mode === 'discover' ? 'active' : ''}"
+        data-action="mode-discover" aria-selected="${mode === 'discover'}">Find a place</button>
+      <button type="button" role="tab" class="mode-tab ${mode === 'place' ? 'active' : ''}"
+        data-action="mode-place" aria-selected="${mode === 'place'}">I know where I'm going</button>
+    </div>
+  `;
+}
+
+function renderAirportSelect(id = 'home-airport') {
+  const current = normalizeAirportCode(state.prefs.homeAirport);
+  const opts = Object.values(HOME_AIRPORTS)
+    .sort((a, b) => (a.code === 'IAH' ? -1 : b.code === 'IAH' ? 1 : a.city.localeCompare(b.city)))
+    .map(
+      (a) =>
+        `<option value="${a.code}" ${a.code === current ? 'selected' : ''}>${a.code} — ${a.city}</option>`,
+    )
+    .join('');
+  return `
+    <div class="field airport-field">
+      <label for="${id}">Home airport</label>
+      <select id="${id}" name="homeAirport">${opts}</select>
+      <p class="hint">Drives the estimated round-trip flight cost.</p>
+    </div>
+  `;
+}
+
+function renderWeightSliders(weights, { idPrefix = '' } = {}) {
+  const normalized = normalizeWeights(weights);
+  return `
+    <div class="field weight-field">
+      <label>Interest weights</label>
+      <div class="weights" id="${idPrefix}weights">
+        ${ACTIVITY_KEYS.map(
+          (a) => `
+          <div class="weight-row">
+            <div class="meta">
+              <div>
+                <div class="name">${a.label}</div>
+                <div class="desc">${a.hint}</div>
+              </div>
+              <div class="pct" data-pct-for="${a.id}">${Math.round(normalized[a.id] || 0)}%</div>
+            </div>
+            <input type="range" min="0" max="100" step="5" data-weight="${a.id}"
+              value="${weights[a.id] ?? 0}" aria-label="${a.label} weight" class="touch-slider" />
+          </div>
+        `,
+        ).join('')}
+      </div>
+      <div class="weight-total">Shares are normalized to 100%. Higher weights get more days in your itinerary.</div>
+    </div>
+  `;
+}
+
 function renderLoading() {
+  const titles = { discover: 'Finding places…', lookup: 'Looking up that place…', itinerary: 'Building your itinerary…' };
   return `
     <section class="panel active">
       <div class="loading-card" role="status" aria-live="polite">
         <div class="loading-orb" aria-hidden="true"></div>
-        <h2>Finding places…</h2>
-        <p>${state.loadingMessage || 'Querying Wikidata and Wikipedia for real destinations that match your weights.'}</p>
-        <p class="loading-sub">This usually takes a few seconds. Curated favorites stay available if live discovery is slow.</p>
+        <h2>${titles[state.loadingKind] || titles.discover}</h2>
+        <p>${escapeHtml(state.loadingMessage || 'Querying Wikidata and Wikipedia for real destinations that match your weights.')}</p>
+        <p class="loading-sub">This usually takes a few seconds.</p>
+        <div class="skeleton-stack" aria-hidden="true">
+          ${[0, 1, 2].map(() => '<div class="skeleton-card"><i></i><i></i><i></i></div>').join('')}
+        </div>
       </div>
     </section>
   `;
 }
 
 function renderBrandBar() {
-  const steps = [
-    { id: 'prefs', label: 'Preferences' },
-    { id: 'results', label: 'Places' },
-    { id: 'itinerary', label: 'Itinerary' },
-  ];
-  const order = { prefs: 0, lookup: 0, results: 1, itinerary: 2 };
+  const place = state.planMode === 'place';
+  const steps = place
+    ? [{ label: 'Place' }, { label: 'Interests' }, { label: 'Itinerary' }]
+    : [{ label: 'Preferences' }, { label: 'Places' }, { label: 'Itinerary' }];
+  const loadingStep = { discover: 1, lookup: 0, itinerary: 2 }[state.loadingKind] ?? 0;
+  const order = place
+    ? { lookup: state.lookup?.dest ? 1 : 0, itinerary: 2, loading: loadingStep }
+    : { prefs: 0, results: 1, itinerary: 2, loading: loadingStep };
   const current = order[state.step] ?? 0;
 
   return `
@@ -168,8 +257,8 @@ function renderBrandBar() {
         <h1 class="brand">Wander<em>Weight</em></h1>
       </button>
       <nav class="brand-nav" aria-label="Primary">
-        <button class="btn btn-nav" type="button" data-action="focus-search">Search a place</button>
-        <div class="step-pills" aria-label="Progress">
+        <button class="btn btn-nav" type="button" data-action="my-trips">My trips</button>
+        <div class="step-pills" aria-label="Progress" ${state.step === 'trips' ? 'hidden' : ''}>
           ${steps
             .map((s, i) => {
               const cls = i === current ? 'active' : i < current ? 'done' : '';
@@ -240,53 +329,77 @@ function escapeAttr(str) {
 function renderHome() {
   const featured = FEATURED.map((id) => DESTINATIONS.find((d) => d.id === id)).filter(Boolean);
   const heroBg = assetUrl('images/banff.jpg');
+  const placeMode = state.planMode === 'place';
 
   return `
     <section class="panel active home-stack" aria-label="Welcome">
       <div class="hero-panel" style="--hero-image: url('${heroBg}')">
         <div class="hero-inner">
           <p class="hero-brand">Wander<em>Weight</em></p>
-          <p class="hero-lead">Tell us your budget, nights, and what matters most — or search a place you already have in mind.</p>
-          <div class="hero-search-wrap">
-            ${renderPlaceSearch({ variant: 'hero' })}
-          </div>
-          <div class="hero-actions">
-            <button class="btn btn-primary" type="button" data-action="start">Plan by preferences</button>
-            <button class="btn btn-ghost" type="button" data-action="start-outdoors">Try outdoors-heavy demo</button>
-          </div>
+          <p class="hero-lead">${
+            placeMode
+              ? 'Pick a destination first, tune your interests, then generate a day-by-day plan shaped by your weights.'
+              : 'Tell us your budget, nights, and what matters most — we’ll find places that fit.'
+          }</p>
+          ${renderModeToggle()}
+          ${
+            placeMode
+              ? `<div class="hero-search-wrap">${renderPlaceSearch({ variant: 'hero' })}</div>
+                 <p class="hero-mode-hint">Search or tap a featured place below, then set your own interest weights.</p>
+                 <div class="hero-actions"><button class="btn btn-ghost" type="button" data-action="my-trips">My trips</button></div>`
+              : `<div class="hero-actions">
+                   <button class="btn btn-primary" type="button" data-action="start">Set my weights</button>
+                   <button class="btn btn-ghost" type="button" data-action="start-outdoors">Try outdoors-heavy demo</button>
+                   <button class="btn btn-ghost" type="button" data-action="my-trips">My trips</button>
+                 </div>`
+          }
         </div>
       </div>
 
       <section class="home-section how-section" aria-label="How it works">
         <h2>How it works</h2>
-        <p class="section-lead">Weight what matters, discover live places, or search one you already know — then get a grounded day-by-day plan.</p>
+        <p class="section-lead">Two ways in: discover from your weights, or choose a place you already know — then get a grounded day-by-day plan.</p>
         <ol class="how-grid">
           <li>
             <span class="how-num">1</span>
-            <h3>Weight what matters</h3>
-            <p>Set budget, nights, US vs abroad, and slide activity priorities.</p>
+            <h3>${placeMode ? 'Pick a place' : 'Weight what matters'}</h3>
+            <p>${
+              placeMode
+                ? 'Search a destination or tap a suggestion / featured place.'
+                : 'Set budget, nights, home airport, and slide activity priorities.'
+            }</p>
           </li>
           <li>
             <span class="how-num">2</span>
-            <h3>Discover real places</h3>
-            <p>We query open data for parks, heritage sites, and cities, then rank them with photos and match scores.</p>
+            <h3>${placeMode ? 'Tune your interests' : 'Discover real places'}</h3>
+            <p>${
+              placeMode
+                ? 'Prefill sliders from the place profile, then change them freely — hiking vs city changes the days.'
+                : 'We query open data for parks, heritage sites, and cities, then rank them to your weights.'
+            }</p>
           </li>
           <li>
             <span class="how-num">3</span>
             <h3>Get an itinerary</h3>
-            <p>Open a day-by-day plan — including trail segments and trailhead transport for backpacking trips.</p>
+            <p>Day-by-day plan with costs, a map, and save / share — trail segments when backpacking fits.</p>
           </li>
         </ol>
       </section>
 
       <section class="home-section featured-section" aria-label="Featured destinations">
         <h2>Featured places</h2>
-        <p class="section-lead">A taste of the curated set — open the planner to match them to your weights.</p>
+        <p class="section-lead">${
+          placeMode
+            ? 'Tap a place to open it and set your weights.'
+            : 'A taste of the curated set — open the planner to match them to your weights.'
+        }</p>
         <div class="featured-grid">
           ${featured
             .map(
               (d) => `
-            <button type="button" class="featured-card" data-action="start" aria-label="Plan a trip including ${d.name}">
+            <button type="button" class="featured-card" data-action="${
+              placeMode ? 'featured-place' : 'start'
+            }" data-id="${d.id}" aria-label="Plan a trip including ${d.name}">
               <img src="${destImage(d)}" data-fallback="${d.imageFallback}" alt="${d.name}" />
               <span class="featured-label">
                 <strong>${d.name}</strong>
@@ -304,30 +417,29 @@ function renderHome() {
 
 function renderPrefs() {
   const { budget, region, nights, weights } = state.prefs;
-  const total = weightTotal();
-  const normalized = normalizeWeights(weights);
   const days = tripDayCount(nights);
 
   return `
     <section class="panel active">
-      <div class="form-card">
+      <div class="form-card mobile-sheet">
         <h2>Your trip preferences</h2>
-        <p class="sub">Slide what matters most — or search a place you already have in mind.</p>
-
-        ${renderPlaceSearch({ variant: 'panel' })}
+        <p class="sub">Find places from your weights — or switch to place-first search.</p>
+        ${renderModeToggle()}
 
         <div class="form-grid two" style="margin-top:1.35rem">
           <div class="field">
             <label for="budget">Total budget (USD)</label>
             <input id="budget" name="budget" type="number" min="200" step="50" value="${budget}" />
-            <p class="hint">Estimate for lodging, food, activities & local transport — not flights.</p>
+            <p class="hint">Lodging, food, activities, local transit, and estimated flights from home.</p>
           </div>
           <div class="field">
             <label for="nights">Number of nights</label>
             <input id="nights" name="nights" type="number" min="1" max="14" value="${nights}" />
-            <p class="hint">Nights of lodging. We plan <strong>${days} days</strong> (nights + 1) for the itinerary, including backpacking route length.</p>
+            <p class="hint">Nights of lodging. We plan <strong>${days} days</strong> (nights + 1) for the itinerary.</p>
           </div>
         </div>
+
+        ${renderAirportSelect('home-airport')}
 
         <div class="field" style="margin-top:1.15rem">
           <label>Location</label>
@@ -338,28 +450,9 @@ function renderPrefs() {
           </div>
         </div>
 
-        <div class="field" style="margin-top:1.35rem">
-          <label>Activity weights</label>
-          <div class="weights" id="weights">
-            ${ACTIVITY_KEYS.map(
-              (a) => `
-              <div class="weight-row">
-                <div class="meta">
-                  <div>
-                    <div class="name">${a.label}</div>
-                    <div class="desc">${a.hint}</div>
-                  </div>
-                  <div class="pct" data-pct-for="${a.id}">${Math.round(normalized[a.id] || 0)}%</div>
-                </div>
-                <input type="range" min="0" max="100" step="5" data-weight="${a.id}" value="${weights[a.id]}" aria-label="${a.label} weight" />
-              </div>
-            `,
-            ).join('')}
-          </div>
-          <div class="weight-total">Normalized to 100% from raw sliders (sum ${total}). Higher = more influence on match score.</div>
-        </div>
+        ${renderWeightSliders(weights)}
 
-        <div class="form-actions">
+        <div class="form-actions sticky-actions">
           <button class="btn btn-primary" type="button" data-action="search">Find places</button>
           <button class="btn btn-secondary" type="button" data-action="home">Back</button>
         </div>
@@ -373,10 +466,15 @@ function renderLookup() {
   if (!item?.dest) {
     return `
       <section class="panel active">
-        <div class="form-card">
-          <h2>Search a place</h2>
-          <p class="sub">Type a destination you already have in mind.</p>
+        <div class="form-card mobile-sheet">
+          <h2>I know where I'm going</h2>
+          <p class="sub">Search a destination, then set your own interest weights.</p>
+          ${renderModeToggle()}
           ${renderPlaceSearch({ variant: 'panel' })}
+          <div class="quick-picks" aria-label="Popular places">
+            ${FEATURED.map((id) => DESTINATIONS.find((d) => d.id === id)).filter(Boolean)
+              .map((d) => `<button type="button" class="chip-btn" data-action="featured-place" data-id="${d.id}">${escapeHtml(d.name)}</button>`).join('')}
+          </div>
           <div class="form-actions">
             <button class="btn btn-secondary" type="button" data-action="home">Back</button>
           </div>
@@ -386,23 +484,19 @@ function renderLookup() {
   }
 
   const { dest, suggested } = item;
-  const prefs = suggested.prefs;
-  const weightRows = ACTIVITY_KEYS.map((a) => {
-    const pct = prefs.weights[a.id] || 0;
-    return `
-      <div class="suggest-weight-row">
-        <span>${a.label}</span>
-        <div class="suggest-bar" aria-hidden="true"><i style="width:${pct}%"></i></div>
-        <strong>${pct}%</strong>
-      </div>`;
-  }).join('');
+  const weights = state.prefs.weights;
+  const nights = state.prefs.nights;
+  const budget = state.prefs.budget;
+  const days = tripDayCount(nights);
+  const liveCost = estimateTripCost(dest, nights, { homeAirport: state.prefs.homeAirport || 'IAH' });
+  const cmp = budgetComparison(liveCost, budget);
 
   return `
     <section class="panel active">
-      <article class="lookup-card">
+      <article class="lookup-card place-first-card">
         <div class="lookup-media">
           <img
-            src="${destImage(dest)}"
+            src="${escapeAttr(destImage(dest))}"
             data-fallback="${dest.imageFallback || ''}"
             alt="${escapeAttr(dest.name)}"
             width="900"
@@ -411,26 +505,39 @@ function renderLookup() {
             referrerpolicy="no-referrer"
           />
         </div>
-        <div class="lookup-body">
-          <p class="lookup-kicker">Place search</p>
+        <div class="lookup-body mobile-sheet">
+          <p class="lookup-kicker">Place-first plan</p>
           <h2>${escapeHtml(dest.name)}</h2>
           <p class="dest-region">${escapeHtml(dest.region)}</p>
           <p class="dest-short">${escapeHtml(dest.short || dest.extract?.slice(0, 180) || '')}</p>
-          <div class="suggest-box">
-            <h3>Weights that would recommend this</h3>
-            <p class="suggest-blurb">${escapeHtml(suggested.blurb)}</p>
-            <div class="suggest-weights">${weightRows}</div>
-            <p class="suggest-match"><strong>${suggested.match}%</strong> match at these weights
-              · Est. ${formatMoney(suggested.cost.total)} for ${prefs.nights} nights</p>
-            <ul class="why-list">${(suggested.why || []).map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul>
-            <div class="dest-actions lookup-actions">
-              <button class="btn btn-secondary" type="button" data-action="use-weights">Use these weights</button>
-              <button class="btn btn-primary" type="button" data-action="lookup-itinerary">Build itinerary</button>
+          ${renderModeToggle()}
+          <div class="suggest-box place-tune">
+            <h3>Shape this trip</h3>
+            <p class="suggest-blurb">Sliders start from this place’s suggested profile — change them freely. Heavy hiking → trail days; heavy city/sightseeing → museums & neighborhoods.</p>
+            <p class="suggest-match">Profile hint: ${escapeHtml(suggested.blurb || '')}</p>
+
+            <div class="form-grid two">
+              <div class="field">
+                <label for="place-budget">Budget (USD)</label>
+                <input id="place-budget" type="number" min="200" step="50" value="${budget}" />
+              </div>
+              <div class="field">
+                <label for="place-nights">Nights</label>
+                <input id="place-nights" type="number" min="1" max="14" value="${nights}" />
+                <p class="hint"><strong data-nights-days>${days}</strong> days planned</p>
+              </div>
+            </div>
+            ${renderAirportSelect('place-home-airport')}
+            ${renderWeightSliders(weights)}
+            <button class="btn btn-secondary reset-weights" type="button" data-action="reset-place-weights">Reset to place profile</button>
+            <p class="cost-line" data-live-cost>${liveCostHtml(liveCost, cmp)}</p>
+            <div class="dest-actions lookup-actions sticky-actions">
+              <button class="btn btn-primary" type="button" data-action="place-generate">Generate itinerary</button>
             </div>
           </div>
           <div class="form-actions" style="margin-top:1rem">
             <button class="btn btn-secondary" type="button" data-action="focus-search">Search another</button>
-            <button class="btn btn-secondary" type="button" data-action="prefs">Open preferences</button>
+            <button class="btn btn-secondary" type="button" data-action="mode-discover">Find a place instead</button>
           </div>
         </div>
       </article>
@@ -438,25 +545,21 @@ function renderLookup() {
   `;
 }
 
-function renderNightsPrompt() {
-  const nights = state.prefs.nights || 4;
-  const days = tripDayCount(nights);
-  return `
-    <div class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="nights-prompt-title">
-      <div class="modal-card">
-        <h2 id="nights-prompt-title">How many nights?</h2>
-        <p class="nights-prompt-hint">We’ll plan <strong data-nights-days>${days}</strong> days from your lodging nights, then build a grounded itinerary.</p>
-        <div class="field">
-          <label for="lookup-nights">Number of nights</label>
-          <input id="lookup-nights" type="number" min="1" max="14" value="${nights}" />
-        </div>
-        <div class="form-actions">
-          <button class="btn btn-primary" type="button" data-action="confirm-nights">Continue</button>
-          <button class="btn btn-secondary" type="button" data-action="cancel-nights">Cancel</button>
-        </div>
-      </div>
-    </div>
-  `;
+function liveCostHtml(cost, cmp) {
+  return `Estimated ${formatMoney(cost.total)} including flights from ${cost.homeAirport}
+    · <span class="budget-status budget-${cmp.status}">${escapeHtml(cmp.label)}</span>`;
+}
+
+function updateLiveCost() {
+  const el = document.querySelector('[data-live-cost]');
+  if (!el || !state.lookup?.dest) return;
+  readPrefsFromDom();
+  const cost = estimateTripCost(state.lookup.dest, state.prefs.nights, { homeAirport: state.prefs.homeAirport });
+  if (state.lookup.autoBudget) {
+    state.prefs.budget = Math.max(400, Math.ceil((cost.total * 1.15) / 100) * 100);
+    document.querySelector('#place-budget').value = state.prefs.budget;
+  }
+  el.innerHTML = liveCostHtml(cost, budgetComparison(cost, state.prefs.budget));
 }
 
 function renderResults() {
@@ -476,7 +579,7 @@ function renderResults() {
               : ''
           }
           </p>
-          ${state.error ? `<p class="error-line">${state.error}</p>` : ''}
+          ${state.error ? `<p class="error-banner" role="alert">${escapeHtml(state.error)}</p>` : ''}
         </div>
         <button class="btn btn-secondary" type="button" data-action="prefs">Edit preferences</button>
       </div>
@@ -491,18 +594,19 @@ function renderResults() {
 }
 
 function renderDestCard(item, index) {
-  const { dest, match, cost, why, budgetNote } = item;
-  const tags = dest.tags.slice(0, 4);
+  const { dest, match, cost, why = [] } = item;
+  const tags = (dest.tags || []).slice(0, 4);
+  const cmp = budgetComparison(cost, state.prefs.budget);
   const sourceLabel = dest.live ? 'Live discovery' : 'Curated seed';
   return `
     <article class="dest-card" style="animation-delay:${index * 0.04}s">
       <div class="dest-media">
-        <span class="match-badge"><strong>${match}%</strong> match</span>
+        <span class="match-badge"><strong>${escapeHtml(match)}%</strong> match</span>
         <span class="source-badge">${sourceLabel}</span>
         <img
-          src="${destImage(dest)}"
-          data-fallback="${dest.imageFallback || ''}"
-          alt="${dest.name}"
+          src="${escapeAttr(destImage(dest))}"
+          data-fallback="${escapeHtml(dest.imageFallback || '')}"
+          alt="${escapeHtml(dest.name)}"
           width="800"
           height="600"
           decoding="async"
@@ -510,14 +614,17 @@ function renderDestCard(item, index) {
         />
       </div>
       <div class="dest-body">
-        <h3>${dest.name}</h3>
-        <p class="dest-region">${dest.region}</p>
-        <p class="dest-short">${dest.short}</p>
-        <div class="tag-row">${tags.map((t) => `<span class="tag">${t}</span>`).join('')}</div>
-        <ul class="why-list">${why.map((w) => `<li>${w}</li>`).join('')}</ul>
-        <p class="cost-line">Est. trip cost: <strong>${formatMoney(cost.total)}</strong> · ${formatMoney(cost.perNight)}/night · ${budgetNote}</p>
+        <h3>${escapeHtml(dest.name)}</h3>
+        <p class="dest-region">${escapeHtml(dest.region)}</p>
+        <p class="dest-short">${escapeHtml(dest.short)}</p>
+        <div class="tag-row">${tags.map((t) => `<span class="tag">${escapeHtml(t)}</span>`).join('')}</div>
+        <ul class="why-list">${why.map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul>
+        <p class="cost-line">Estimated trip cost: <strong>${formatMoney(cost.total)}</strong>
+          (flights ${formatMoney(cost.flights || 0)}, lodging ${formatMoney(cost.lodging)}, food ${formatMoney(cost.food)},
+          activities ${formatMoney(cost.activities)}, local transport ${formatMoney(cost.transport || 0)})
+          <span class="budget-status budget-${cmp.status}">${escapeHtml(cmp.label)}</span></p>
         <div class="dest-actions">
-          <button class="btn btn-primary" type="button" data-action="select" data-id="${dest.id}">Build itinerary</button>
+          <button class="btn btn-primary" type="button" data-action="select" data-id="${escapeHtml(dest.id)}">Build itinerary</button>
         </div>
       </div>
     </article>
@@ -525,68 +632,120 @@ function renderDestCard(item, index) {
 }
 
 function renderItinerary() {
-  const { dest, match, cost } = state.selected;
+  const { dest, match, cost: rawCost } = state.selected;
   const days = state.itinerary;
   const prefs = state.prefs;
   const dayCount = tripDayCount(prefs.nights);
+  const cost = dest.nightlyLodging
+    ? estimateTripCost(dest, prefs.nights, { homeAirport: prefs.homeAirport || 'IAH' })
+    : rawCost || estimateTripCost(dest, prefs.nights, { homeAirport: prefs.homeAirport });
+  const cmp = budgetComparison(cost, prefs.budget);
+  // Keep selected.cost fresh for save/share
+  state.selected.cost = cost;
+  const mapped = days.some((d) => d.stops?.length);
 
   return `
-    <section class="panel active">
+    <section class="panel active itinerary-panel">
       <div class="itinerary-hero">
         <img
-          src="${destImage(dest)}"
-          data-fallback="${dest.imageFallback}"
-          alt="${dest.name}"
+          src="${escapeAttr(destImage(dest))}"
+          data-fallback="${escapeHtml(dest.imageFallback)}"
+          alt="${escapeHtml(dest.name)}"
           width="1200"
           height="700"
         />
         <div class="overlay">
-          <h2>${dest.name}</h2>
-          <p>${dest.region} · ${prefs.nights} nights · ${dayCount} days · ${match}% match</p>
+          <h2>${escapeHtml(dest.name)}</h2>
+          <p>${escapeHtml(dest.region)} · ${prefs.nights} nights · ${dayCount} days · ${escapeHtml(match)}% match</p>
         </div>
       </div>
 
-      <div class="summary-strip">
+      <h3 class="cost-heading">Estimated trip cost</h3>
+      <div class="summary-strip cost-breakdown">
         <div class="summary-item"><div class="label">Est. total</div><div class="value">${formatMoney(cost.total)}</div></div>
-        <div class="summary-item"><div class="label">Lodging (${prefs.nights} nights)</div><div class="value">${formatMoney(cost.lodging)}</div></div>
-        <div class="summary-item"><div class="label">Food (${dayCount} days)</div><div class="value">${formatMoney(cost.food)}</div></div>
-        <div class="summary-item"><div class="label">Activities + local transit</div><div class="value">${formatMoney(cost.activities + cost.transport)}</div></div>
+        <div class="summary-item"><div class="label">Flights (${escapeHtml(cost.homeAirport || 'IAH')})</div><div class="value">${formatMoney(cost.flights || 0)}</div></div>
+        <div class="summary-item"><div class="label">Lodging (${prefs.nights}n)</div><div class="value">${formatMoney(cost.lodging)}</div></div>
+        <div class="summary-item"><div class="label">Food (${dayCount}d)</div><div class="value">${formatMoney(cost.food)}</div></div>
+        <div class="summary-item"><div class="label">Activities</div><div class="value">${formatMoney(cost.activities)}</div></div>
+        <div class="summary-item"><div class="label">Local transit</div><div class="value">${formatMoney(cost.transport || cost.localTransport || 0)}</div></div>
       </div>
+      <p class="budget-banner budget-${cmp.status}" role="status">${escapeHtml(cmp.label)} · your budget ${formatMoney(prefs.budget)}${cmp.pct != null ? ` · ${cmp.pct}% used` : ''}</p>
+
+      ${hasMapData(dest, days) ? `<div class="map-block print-hide">
+        <h2 class="map-title">Trip map</h2>
+        <div id="trip-map" class="trip-map" role="region" aria-label="Map of itinerary stops"></div>
+        <p class="estimate-note">${mapped ? (days.some((d) => d.segment) ? 'Numbered pins mark each day’s stops. Orange lines show trekking segments.' : 'Numbered pins mark each day’s stops.') : 'Showing the destination area. Individual stops for this trip have no mapped coordinates.'}</p>
+      </div>` : ''}
 
       <div class="section-head">
         <div>
           <h2>Day-by-day plan</h2>
           <p>${prefs.nights} nights → ${dayCount} days${
-            hasBackpackingRoutes(dest)
+            days.some((d) => d.segment)
               ? ', with named trails and trailhead transport from open data'
-              : hasOutdoorRoutes(dest)
+              : days.some((d) => d.route)
                 ? ', using named day hikes and attractions from open data'
                 : ''
           }.</p>
         </div>
-        <div style="display:flex;gap:0.5rem;flex-wrap:wrap">
-          <button class="btn btn-secondary" type="button" data-action="results">Other places</button>
-          <button class="btn btn-secondary" type="button" data-action="prefs">New search</button>
+        <div class="itinerary-actions print-hide">
+          <button class="btn btn-primary" type="button" data-action="save-trip">Save trip</button>
+          <button class="btn btn-secondary" type="button" data-action="share-trip">Share link</button>
+          <button class="btn btn-secondary" type="button" data-action="print-trip">Print</button>
+          ${state.planMode === 'place' && state.lookup?.dest
+            ? '<button class="btn btn-secondary" type="button" data-action="edit-place">Edit interests</button>'
+            : state.results.length > 1
+              ? '<button class="btn btn-secondary" type="button" data-action="results">Other places</button>'
+              : ''}
+          <button class="btn btn-secondary" type="button" data-action="home">New trip</button>
         </div>
       </div>
 
-      ${state.routeNote ? `<p class="route-alert" role="status">${state.routeNote}</p>` : ''}
-      ${state.aiUsed ? `<p class="estimate-note">Day wording refined with optional AI using only retrieved trail and attraction names.</p>` : ''}
+      ${state.routeNote ? `<p class="route-alert" role="status">${escapeHtml(state.routeNote)}</p>` : ''}
+      ${state.error ? `<div class="error-banner" role="alert"><span>${escapeHtml(state.error)}</span> <button class="btn btn-secondary print-hide" type="button" data-action="retry-itinerary">Retry</button></div>` : ''}
+      ${state.aiUsed ? `<p class="estimate-note">Day wording refined with optional AI using only retrieved trail and attraction names — shaped by your weights.</p>` : ''}
 
       <div class="day-list">
         ${days.map(renderDay).join('')}
       </div>
-      <p class="estimate-note">All costs are demo estimates for planning — not live quotes. Trail names come from OSM/Wikidata/Wikipedia when available. Verify permits, shuttles, and conditions before you go.</p>
+      <p class="estimate-note">All costs are demo estimates for planning — not live quotes. Flight estimate assumes round-trip from ${escapeHtml(cost.homeAirport || 'IAH')}. Place and trail names come from open data when available. Verify permits, shuttles, and conditions before you go.</p>
     </section>
   `;
 }
 
-function hasOutdoorRoutes(dest) {
-  return (dest.routes || []).length > 0;
-}
-
-function hasBackpackingRoutes(dest) {
-  return (dest.routes || []).some((r) => r.activity === 'backpacking');
+function renderMyTrips() {
+  const trips = state.trips || listTrips();
+  return `
+    <section class="panel active">
+      <div class="section-head">
+        <div>
+          <h2>My trips</h2>
+          <p>Saved on this device. Share links encode the itinerary in the URL hash.</p>
+        </div>
+        <button class="btn btn-secondary" type="button" data-action="home">Home</button>
+      </div>
+      ${
+        !trips.length
+          ? `<div class="empty-state"><p>No saved trips yet. Build an itinerary and tap Save trip.</p></div>`
+          : `<div class="trips-list">${trips
+              .map(
+                (t) => `
+            <article class="trip-row">
+              <div>
+                <h3>${escapeHtml(t.name)}</h3>
+                <p>${escapeHtml(t.dest?.region || '')} · ${t.prefs?.nights || '?'} nights
+                  · saved ${escapeHtml((t.savedAt || '').slice(0, 10))}</p>
+              </div>
+              <div class="trip-row-actions">
+                <button class="btn btn-primary" type="button" data-action="open-trip" data-id="${escapeAttr(t.id)}">Open</button>
+                <button class="btn btn-secondary" type="button" data-action="delete-trip" data-id="${escapeAttr(t.id)}">Delete</button>
+              </div>
+            </article>`,
+              )
+              .join('')}</div>`
+      }
+    </section>
+  `;
 }
 
 function renderDay(day) {
@@ -594,14 +753,14 @@ function renderDay(day) {
     <article class="day-card">
       <div class="day-top">
         <div>
-          <div class="day-num">Day ${day.day}</div>
-          <h3>${day.title}</h3>
+          <div class="day-num">Day ${escapeHtml(day.day)}</div>
+          <h3>${escapeHtml(day.title)}</h3>
         </div>
-        <span class="focus-chip">${day.focus}</span>
+        <span class="focus-chip">${escapeHtml(day.pacing === 'rest' ? 'rest' : day.focus)}</span>
       </div>
-      <ul>${day.items.map((i) => `<li>${i}</li>`).join('')}</ul>
+      <ul>${day.items.map((i) => `<li>${escapeHtml(i)}</li>`).join('')}</ul>
       ${renderRouteBox(day)}
-      ${day.tips?.length ? `<p class="tips">${day.tips.join(' · ')}</p>` : ''}
+      ${day.tips?.length ? `<p class="tips">${escapeHtml(day.tips.join(' · '))}</p>` : ''}
     </article>
   `;
 }
@@ -611,20 +770,20 @@ function renderRouteBox(day) {
     const s = day.segment;
     return `
       <div class="route-box">
-        <h4>${day.routeMeta?.name || 'Route'} — today’s segment</h4>
+        <h4>${escapeHtml(day.routeMeta?.name || 'Route')} — today’s segment</h4>
         <div class="route-meta">
-          <span><strong>Start:</strong> ${s.start}</span>
-          <span><strong>End:</strong> ${s.end}</span>
+          <span><strong>Start:</strong> ${escapeHtml(s.start)}</span>
+          <span><strong>End:</strong> ${escapeHtml(s.end)}</span>
         </div>
         <div class="route-meta">
-          <span>${s.distanceMi} mi</span>
-          <span>${s.elevationFt.toLocaleString()} ft gain</span>
-          ${day.routeMeta?.difficulty ? `<span>${day.routeMeta.difficulty}</span>` : ''}
+          <span>${escapeHtml(s.distanceMi)} mi</span>
+          <span>${Number(s.elevationFt || 0).toLocaleString()} ft gain</span>
+          ${day.routeMeta?.difficulty ? `<span>${escapeHtml(day.routeMeta.difficulty)}</span>` : ''}
         </div>
         <div class="route-meta">
-          <span><strong>Sleep:</strong> ${s.sleep}</span>
+          <span><strong>Sleep:</strong> ${escapeHtml(s.sleep)}</span>
         </div>
-        ${s.notes ? `<p class="route-note">${s.notes}</p>` : ''}
+        ${s.notes ? `<p class="route-note">${escapeHtml(s.notes)}</p>` : ''}
       </div>
     `;
   }
@@ -633,17 +792,17 @@ function renderRouteBox(day) {
     const r = day.route;
     return `
       <div class="route-box">
-        <h4>Route: ${r.name}</h4>
+        <h4>Route: ${escapeHtml(r.name)}</h4>
         <div class="route-meta">
-          <span>${r.distanceMi} mi</span>
-          <span>${r.elevationFt.toLocaleString()} ft gain</span>
-          <span>${r.difficulty}</span>
+          <span>${escapeHtml(r.distanceMi)} mi</span>
+          <span>${Number(r.elevationFt || 0).toLocaleString()} ft gain</span>
+          <span>${escapeHtml(r.difficulty)}</span>
         </div>
         <div class="route-meta">
-          <span><strong>To:</strong> ${r.transport.toTrailhead}</span>
+          <span><strong>To:</strong> ${escapeHtml(r.transport.toTrailhead)}</span>
         </div>
         <div class="route-meta">
-          <span><strong>From:</strong> ${r.transport.fromTrailhead}</span>
+          <span><strong>From:</strong> ${escapeHtml(r.transport.fromTrailhead)}</span>
         </div>
       </div>
     `;
@@ -652,9 +811,9 @@ function renderRouteBox(day) {
   if (day.routeMeta?.kind === 'staging' && day.routeMeta.transport) {
     return `
       <div class="route-box">
-        <h4>${day.routeMeta.name} — staging</h4>
+        <h4>${escapeHtml(day.routeMeta.name)} — staging</h4>
         <div class="route-meta">
-          <span><strong>Trailhead plan:</strong> ${day.routeMeta.transport}</span>
+          <span><strong>Trailhead plan:</strong> ${escapeHtml(day.routeMeta.transport)}</span>
         </div>
       </div>
     `;
@@ -664,20 +823,34 @@ function renderRouteBox(day) {
 }
 
 function readPrefsFromDom() {
-  const budget = Number(document.querySelector('#budget')?.value || state.prefs.budget);
-  const nights = Number(document.querySelector('#nights')?.value || state.prefs.nights);
-  const region =
-    document.querySelector('input[name="region"]:checked')?.value || state.prefs.region;
+  const val = (sel) => document.querySelector(sel)?.value;
+  const budget = Math.max(0, Number(val('#budget') ?? val('#place-budget') ?? state.prefs.budget) || 0);
+  const nights = Math.max(1, Math.min(14, Math.round(Number(val('#nights') ?? val('#place-nights') ?? state.prefs.nights) || 1)));
+  const region = val('input[name="region"]:checked') || state.prefs.region;
+  const homeAirport = normalizeAirportCode(val('#home-airport') ?? val('#place-home-airport') ?? state.prefs.homeAirport);
   const weights = { ...state.prefs.weights };
   document.querySelectorAll('[data-weight]').forEach((el) => {
     weights[el.dataset.weight] = Number(el.value);
   });
-  state.prefs = { budget, nights, region, weights };
+  state.prefs = { budget, nights, region, homeAirport, weights };
+}
+
+let toastTimer = null;
+function showToast(msg, ms = 2800) {
+  document.querySelector('.toast')?.remove();
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.setAttribute('role', 'status');
+  el.textContent = msg;
+  document.body.appendChild(el);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.remove(), ms);
 }
 
 async function runSearch() {
   readPrefsFromDom();
   state.loading = true;
+  state.loadingKind = 'discover';
   state.error = null;
   state.loadingMessage =
     'Searching Wikidata for parks & heritage sites, then pulling Wikipedia photos and summaries…';
@@ -717,7 +890,9 @@ async function buildItineraryForItem(item) {
   state.selected = item;
   state.aiUsed = false;
   state.routeNote = null;
-  state.nightsPrompt = false;
+  state.error = null;
+  state.savedTripId = null;
+  state.loadingKind = 'itinerary';
   state.loading = true;
   state.loadingMessage = item.dest.live
     ? `Pulling real trails and attractions for ${item.dest.name} from OpenStreetMap, Wikipedia, and Wikivoyage…`
@@ -743,12 +918,11 @@ async function buildItineraryForItem(item) {
       itinerary = grounded.itinerary;
       state.aiUsed = Boolean(grounded.aiUsed);
     }
-    state.routeNote = grounded?.noVerifiedRouteNote || grounded?.destination?.noVerifiedRouteNote || null;
+    state.routeNote = grounded?.noVerifiedRouteNote || null;
+    if (grounded?.aiError) console.warn('AI itinerary unavailable', grounded.aiError);
   } catch (err) {
     console.warn('Grounded itinerary failed, using local draft', err);
-    state.routeNote = item.dest.live
-      ? 'Live trail lookup failed — showing a draft plan. Try again in a moment.'
-      : null;
+    state.error = `We couldn’t reach the itinerary service (${err.message}). Showing a draft plan.`;
   }
 
   state.itinerary = itinerary;
@@ -829,6 +1003,7 @@ function patchPlaceSuggestions(suggestions, { loading = false, error = null } = 
         wikiTitle: s.wikiTitle || s.title,
         kind: s.kind,
         qid: s.qid,
+        curatedId: s.curatedId,
       });
     });
   });
@@ -854,7 +1029,7 @@ async function fetchSuggestions(query) {
   try {
     const data = await lookupPlace({ query: q, suggestOnly: true });
     if (state.placeSearch.query.trim() !== q) return;
-    state.placeSearch.suggestions = data.suggestions || [];
+    state.placeSearch.suggestions = (data.suggestions || []).slice(0, 5);
     state.placeSearch.open = true;
     state.placeSearch.loading = false;
     patchPlaceSuggestions(state.placeSearch.suggestions);
@@ -867,12 +1042,32 @@ async function fetchSuggestions(query) {
   }
 }
 
-async function resolveLookup({ query, wikiTitle, kind, qid } = {}) {
+function openPlace(dest, suggested) {
+  const homeAirport = normalizeAirportCode(state.prefs.homeAirport);
+  const s = suggestPrefsForDestination(dest, state.prefs.nights, homeAirport);
+  state.planMode = 'place';
+  state.prefs = {
+    ...state.prefs,
+    nights: s.prefs.nights,
+    budget: s.prefs.budget,
+    region: s.prefs.region,
+    homeAirport,
+    weights: { ...s.prefs.weights },
+  };
+  state.lookup = { dest, suggested: s || suggested, autoBudget: true };
+  setStep('lookup');
+}
+
+async function resolveLookup({ query, wikiTitle, kind, qid, curatedId } = {}) {
   const q = (wikiTitle || query || state.placeSearch.query || '').trim();
   if (!q) return;
+  clearTimeout(suggestTimer);
+  state.planMode = 'place';
   state.placeSearch.open = false;
   state.placeSearch.loading = false;
+  state.placeSearch.error = null;
   state.loading = true;
+  state.loadingKind = 'lookup';
   state.loadingMessage = `Looking up ${q} on Wikipedia & Wikidata…`;
   state.error = null;
   state.step = 'loading';
@@ -884,90 +1079,74 @@ async function resolveLookup({ query, wikiTitle, kind, qid } = {}) {
       wikiTitle: wikiTitle || undefined,
       kind: kind || undefined,
       qid: qid || undefined,
+      curatedId: curatedId || undefined,
       nights: state.prefs.nights,
+      homeAirport: state.prefs.homeAirport,
       resolve: true,
     });
     if (!data.destination) {
+      state.lookup = null;
       state.placeSearch.error = data.error || 'No matching place found';
-      state.placeSearch.suggestions = data.suggestions || [];
+      state.placeSearch.suggestions = (data.suggestions || []).slice(0, 5);
       state.placeSearch.open = Boolean(data.suggestions?.length);
       state.placeSearch.query = q;
       state.loading = false;
-      setStep(state.step === 'prefs' ? 'prefs' : 'home');
+      setStep('lookup');
       return;
     }
-
-    const suggested =
-      data.suggested || suggestPrefsForDestination(data.destination, state.prefs.nights);
-    state.lookup = { dest: data.destination, suggested };
     state.placeSearch.query = data.destination.name;
     state.placeSearch.suggestions = [];
     state.loading = false;
-    setStep('lookup');
+    openPlace(data.destination, data.suggested);
   } catch (err) {
     state.loading = false;
+    state.lookup = null;
     state.placeSearch.error = err.message || 'Lookup failed';
-    setStep('home');
+    setStep('lookup');
   }
 }
 
-function useSuggestedWeights() {
-  const suggested = state.lookup?.suggested;
-  if (!suggested?.prefs) return;
-  state.prefs = {
-    ...state.prefs,
-    ...suggested.prefs,
-    weights: { ...suggested.prefs.weights },
-  };
-  setStep('prefs');
-}
-
-function startLookupItinerary() {
-  if (!state.lookup?.dest) return;
-  // Ask for nights if user hasn't explicitly set them on prefs this session —
-  // we always confirm when coming from place search so trip length is intentional.
-  state.nightsPrompt = true;
-  render();
-}
-
-async function confirmLookupNights() {
-  const input = document.querySelector('#lookup-nights');
-  const nights = Math.max(1, Math.min(14, Number(input?.value || state.prefs.nights) || 4));
+async function generatePlaceFirstItinerary() {
   const dest = state.lookup?.dest;
-  if (!dest) {
-    state.nightsPrompt = false;
-    render();
-    return;
-  }
+  if (!dest) return;
+  readPrefsFromDom();
+  state.lookup.autoBudget = false;
+  state.prefs.region = 'ANY';
+  const scored = scoreDestination(dest, state.prefs);
+  const item = { dest, ...scored };
+  state.results = [item];
+  await buildItineraryForItem(item);
+}
 
-  // Refresh suggested prefs at the chosen nights (budget band scales with trip length)
-  const suggested = suggestPrefsForDestination(dest, nights);
+function openFeaturedPlace(id) {
+  const dest = DESTINATIONS.find((d) => d.id === id);
+  if (dest) openPlace(dest);
+}
+
+function showTrip(trip, { savedId = null } = {}) {
   state.prefs = {
     ...state.prefs,
-    nights,
-    budget: suggested.prefs.budget,
-    region: suggested.prefs.region,
-    // Keep current slider weights if user already applied them; else use suggested
-    weights: state.lookup?.weightsApplied
-      ? state.prefs.weights
-      : suggested.prefs.weights,
+    ...trip.prefs,
+    homeAirport: normalizeAirportCode(trip.prefs?.homeAirport),
+    weights: { ...state.prefs.weights, ...(trip.prefs?.weights || {}) },
   };
-  state.lookup = { ...state.lookup, suggested };
-  state.nightsPrompt = false;
+  const dest = DESTINATIONS.find((d) => d.id === trip.dest.id) || trip.dest;
+  const scored = scoreDestination(dest, { ...state.prefs, region: 'ANY' });
+  state.selected = { dest, ...scored, match: trip.match || scored.match };
+  state.itinerary = trip.itinerary || [];
+  state.results = [state.selected];
+  state.aiUsed = Boolean(trip.aiUsed);
+  state.routeNote = null;
+  state.error = null;
+  state.savedTripId = savedId;
+  state.planMode = 'place';
+  state.lookup = { dest, suggested: suggestPrefsForDestination(dest, state.prefs.nights, state.prefs.homeAirport) };
+  state.step = 'itinerary';
+}
 
-  const scored = scoreDestination(dest, state.prefs);
-  const item = {
-    dest,
-    match: scored?.match ?? suggested.match,
-    cost: scored?.cost ?? suggested.cost,
-    why: scored?.why ?? suggested.why,
-    budgetNote: scored?.budgetNote ?? suggested.budgetNote,
-  };
-  // Ensure results list can navigate back
-  if (!state.results.find((r) => r.dest.id === dest.id)) {
-    state.results = [item, ...state.results];
-  }
-  await buildItineraryForItem(item);
+function restoreShareIfPresent() {
+  const shared = decodeShareHash(location.hash);
+  if (shared) showTrip(shared);
 }
 
 function updateWeightLabels() {
@@ -983,7 +1162,9 @@ function updateWeightLabels() {
   const totalEl = document.querySelector('.weight-total');
   if (totalEl) {
     const sum = Object.values(weights).reduce((a, b) => a + b, 0);
-    totalEl.textContent = `Normalized to 100% from raw sliders (sum ${sum}). Higher = more influence on match score.`;
+    totalEl.textContent = sum > 0
+      ? 'Shares are normalized to 100%. Higher weights get more days in your itinerary.'
+      : 'All sliders are at zero, so interests will be weighted evenly.';
   }
 }
 
@@ -996,96 +1177,160 @@ function updateNightsHint() {
   hint.innerHTML = `Nights of lodging. We plan <strong>${days} days</strong> (nights + 1) for the itinerary, including backpacking route length.`;
 }
 
+function currentTrip() {
+  return {
+    dest: state.selected.dest,
+    prefs: state.prefs,
+    itinerary: state.itinerary,
+    match: state.selected.match,
+    cost: state.selected.cost,
+    aiUsed: state.aiUsed,
+  };
+}
+
+const actions = {
+  home: () => setStep('home'),
+  'mode-discover': () => {
+    readPrefsFromDom();
+    state.planMode = 'discover';
+    if (state.step === 'home') render();
+    else setStep('prefs');
+  },
+  'mode-place': () => {
+    readPrefsFromDom();
+    state.planMode = 'place';
+    if (state.step === 'home') render();
+    else if (state.step !== 'lookup') setStep('lookup');
+  },
+  start: () => {
+    state.planMode = 'discover';
+    setStep('prefs');
+  },
+  'start-outdoors': () => {
+    state.planMode = 'discover';
+    state.prefs = {
+      budget: 2200,
+      region: 'US',
+      nights: 4,
+      homeAirport: state.prefs.homeAirport || 'IAH',
+      weights: { sightseeing: 10, hiking: 25, outdoors: 35, city: 10, backpacking: 20 },
+    };
+    setStep('prefs');
+  },
+  prefs: () => {
+    state.planMode = 'discover';
+    setStep('prefs');
+  },
+  search: () => runSearch(),
+  results: () => setStep('results'),
+  select: (el) => selectDestination(el.dataset.id),
+  'featured-place': (el) => openFeaturedPlace(el.dataset.id),
+  'my-trips': () => {
+    state.trips = listTrips();
+    setStep('trips');
+  },
+  'focus-search': () => {
+    state.planMode = 'place';
+    state.lookup = null;
+    state.placeSearch = { query: '', suggestions: [], open: false, loading: false, error: null };
+    setStep('lookup');
+    document.querySelector('#place-search')?.focus();
+  },
+  'lookup-submit': () => resolveLookup({ query: state.placeSearch.query }),
+  'lookup-pick': (el) => {
+    const s = state.placeSearch.suggestions[Number(el.dataset.index)];
+    if (!s) return;
+    state.placeSearch.query = s.title || s.wikiTitle;
+    resolveLookup({ wikiTitle: s.wikiTitle || s.title, kind: s.kind, qid: s.qid, curatedId: s.curatedId });
+  },
+  'reset-place-weights': () => {
+    const dest = state.lookup?.dest;
+    if (!dest) return;
+    readPrefsFromDom();
+    const suggested = suggestPrefsForDestination(dest, state.prefs.nights, state.prefs.homeAirport);
+    state.prefs.weights = { ...suggested.prefs.weights };
+    state.lookup = { ...state.lookup, suggested };
+    render();
+  },
+  'place-generate': () => generatePlaceFirstItinerary(),
+  'edit-place': () => setStep('lookup'),
+  'retry-itinerary': () => buildItineraryForItem(state.selected),
+  'save-trip': () => {
+    if (!state.selected?.dest) return;
+    try {
+      const entry = saveTrip({ ...currentTrip(), id: state.savedTripId || undefined, name: state.selected.dest.name });
+      state.savedTripId = entry.id;
+      state.trips = listTrips();
+      showToast(`Saved “${entry.name}” to My trips`);
+    } catch {
+      showToast('Could not save this trip. Browser storage may be full or disabled.');
+    }
+  },
+  'share-trip': async () => {
+    if (!state.selected?.dest) return;
+    const trip = currentTrip();
+    const url = shareUrlForTrip(trip);
+    history.replaceState(null, '', encodeShareHash(trip));
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast('Share link copied');
+    } catch {
+      showToast('Copy the link from your address bar to share');
+    }
+  },
+  'print-trip': () => window.print(),
+  'open-trip': (el) => {
+    const trip = getTrip(el.dataset.id);
+    if (!trip) return;
+    showTrip(trip, { savedId: trip.id });
+    setStep('itinerary');
+  },
+  'delete-trip': (el) => {
+    if (!window.confirm('Delete this saved trip?')) return;
+    state.trips = deleteTrip(el.dataset.id);
+    render();
+  },
+};
+
 function bindEvents() {
   app.querySelectorAll('[data-action]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const action = el.dataset.action;
-      if (action === 'home') {
-        state.nightsPrompt = false;
-        setStep('home');
-      }
-      if (action === 'start') setStep('prefs');
-      if (action === 'start-outdoors') {
-        state.prefs = {
-          budget: 2200,
-          region: 'US',
-          nights: 4,
-          weights: {
-            sightseeing: 10,
-            hiking: 25,
-            outdoors: 35,
-            city: 10,
-            backpacking: 20,
-          },
-        };
-        setStep('prefs');
-      }
-      if (action === 'prefs') setStep('prefs');
-      if (action === 'search') runSearch();
-      if (action === 'results') setStep('results');
-      if (action === 'select') selectDestination(el.dataset.id);
-      if (action === 'focus-search') {
-        state.lookup = null;
-        state.placeSearch.open = true;
-        state.placeSearch.error = null;
-        if (state.step === 'home' || state.step === 'prefs' || state.step === 'lookup') {
-          render();
-        } else {
-          setStep('lookup');
-        }
-      }
-      if (action === 'lookup-submit') {
-        resolveLookup({ query: state.placeSearch.query });
-      }
-      if (action === 'lookup-pick') {
-        const idx = Number(el.dataset.index);
-        const s = state.placeSearch.suggestions[idx];
-        if (s) {
-          state.placeSearch.query = s.title || s.wikiTitle;
-          resolveLookup({
-            wikiTitle: s.wikiTitle || s.title,
-            kind: s.kind,
-            qid: s.qid,
-          });
-        }
-      }
-      if (action === 'use-weights') {
-        if (state.lookup) state.lookup.weightsApplied = true;
-        useSuggestedWeights();
-      }
-      if (action === 'lookup-itinerary') startLookupItinerary();
-      if (action === 'confirm-nights') confirmLookupNights();
-      if (action === 'cancel-nights') {
-        state.nightsPrompt = false;
-        render();
-      }
-    });
+    el.addEventListener('click', () => actions[el.dataset.action]?.(el));
   });
 
   app.querySelectorAll('[data-weight]').forEach((el) => {
-    el.addEventListener('input', updateWeightLabels);
+    el.addEventListener('input', () => {
+      updateWeightLabels();
+      readPrefsFromDom();
+    });
   });
 
-  const nightsEl = document.querySelector('#nights');
-  if (nightsEl) {
-    nightsEl.addEventListener('input', updateNightsHint);
+  document.querySelector('#nights')?.addEventListener('input', updateNightsHint);
+
+  const placeNights = document.querySelector('#place-nights');
+  placeNights?.addEventListener('input', () => {
+    const n = Math.max(1, Math.min(14, Number(placeNights.value) || 1));
+    const el = document.querySelector('[data-nights-days]');
+    if (el) el.textContent = String(tripDayCount(n));
+  });
+  document.querySelector('#place-budget')?.addEventListener('input', () => {
+    if (state.lookup) state.lookup.autoBudget = false;
+  });
+  for (const sel of ['#place-nights', '#place-budget', '#place-home-airport']) {
+    const el = document.querySelector(sel);
+    el?.addEventListener('input', updateLiveCost);
+    el?.addEventListener('change', updateLiveCost);
   }
 
   const searchInput = document.querySelector('#place-search');
   if (searchInput) {
     searchInput.addEventListener('input', (e) => {
-      const value = e.target.value;
-      state.placeSearch.query = value;
+      state.placeSearch.query = e.target.value;
       clearTimeout(suggestTimer);
-      // Capture latest value at fire time, not at schedule time
-      suggestTimer = setTimeout(() => {
-        fetchSuggestions(state.placeSearch.query);
-      }, 280);
+      suggestTimer = setTimeout(() => fetchSuggestions(state.placeSearch.query), 280);
     });
     searchInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        clearTimeout(suggestTimer);
         resolveLookup({ query: e.target.value });
       }
       if (e.key === 'Escape') {
@@ -1094,15 +1339,20 @@ function bindEvents() {
       }
     });
   }
-
-  const lookupNights = document.querySelector('#lookup-nights');
-  if (lookupNights) {
-    lookupNights.addEventListener('input', () => {
-      const n = Math.max(1, Math.min(14, Number(lookupNights.value) || 1));
-      const el = document.querySelector('[data-nights-days]');
-      if (el) el.textContent = String(tripDayCount(n));
-    });
-  }
 }
 
+restoreShareIfPresent();
 render();
+
+window.addEventListener('hashchange', () => {
+  if (location.hash.startsWith('#trip=')) {
+    restoreShareIfPresent();
+    render();
+  }
+});
+
+if (import.meta.env.PROD && 'serviceWorker' in navigator && !window.Capacitor?.isNativePlatform?.()) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register(assetUrl('sw.js'), { scope: import.meta.env.BASE_URL }).catch(() => {});
+  });
+}

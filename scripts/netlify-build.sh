@@ -7,6 +7,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+echo "==> Running planner unit tests…"
+node planner/server/prefs.test.mjs
+node planner/server/scoring-improve.test.mjs
+node planner/server/ai.test.mjs
+
 echo "==> Building planner (Vite)…"
 cd planner
 npm ci

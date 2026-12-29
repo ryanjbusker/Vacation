@@ -1,25 +1,27 @@
-import { assetUrl } from './assets.js';
+/**
+ * API client. Set VITE_API_BASE to an absolute origin (e.g. https://example.netlify.app)
+ * when the frontend is bundled inside a native shell such as Capacitor.
+ */
+const API_BASE = String(import.meta.env?.VITE_API_BASE || '').replace(/\/$/, '');
 
-/** Resolve API paths for Vite (`/api/...`) or Netlify function fallback. */
 export function apiUrl(path) {
-  const cleaned = String(path).replace(/^\//, '');
-  // Prefer same-origin /api (Vite middleware or Netlify redirect)
-  if (typeof window !== 'undefined') {
-    const base = window.location.pathname.includes('/planner')
-      ? window.location.pathname.replace(/\/$/, '').replace(/\/index\.html$/, '')
-      : '';
-    // When app is at domain root via Vite, /api/discover works.
-    return `/${cleaned}`;
+  return `${API_BASE}/${String(path).replace(/^\//, '')}`;
+}
+
+async function postJson(path, body) {
+  try {
+    return await fetch(apiUrl(path), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error('You appear to be offline or the planner service is unreachable.');
   }
-  return assetUrl(cleaned);
 }
 
 export async function discoverDestinations(prefs) {
-  const res = await fetch(apiUrl('api/discover'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(prefs),
-  });
+  const res = await postJson('api/discover', prefs);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.error || `Discover failed (${res.status})`);
@@ -28,21 +30,16 @@ export async function discoverDestinations(prefs) {
 }
 
 export async function fetchAiItinerary(destination, prefs) {
-  const res = await fetch(apiUrl('api/itinerary'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ destination, prefs }),
-  });
-  if (!res.ok) return null;
+  const res = await postJson('api/itinerary', { destination, prefs });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Itinerary service failed (${res.status})`);
+  }
   return res.json();
 }
 
 export async function lookupPlace(body) {
-  const res = await fetch(apiUrl('api/lookup'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+  const res = await postJson('api/lookup', body);
   const data = await res.json().catch(() => ({}));
   if (!res.ok && !data.destination) {
     throw new Error(data.error || `Lookup failed (${res.status})`);

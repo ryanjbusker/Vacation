@@ -158,7 +158,7 @@ out tags center 40;
 
     for (const el of elements) {
       const tags = el.tags || {};
-      const n = tags.name;
+      const n = tags['name:en'] || tags.name;
       if (!n) continue;
       const center = el.center || { lat: el.lat, lon: el.lon };
       if (el.type === 'relation' || tags.route === 'hiking' || tags.route === 'foot') {
