@@ -2,9 +2,24 @@
  * Score destinations against user preferences (weighted activities + budget + nights + region).
  */
 
-const ACTIVITY_IDS = ['sightseeing', 'hiking', 'outdoors', 'city', 'backpacking'];
+const ACTIVITY_IDS = ['sightseeing', 'hiking', 'outdoors', 'city', 'backpacking', 'beach'];
 
-const EVEN_WEIGHTS = Object.fromEntries(ACTIVITY_IDS.map((id) => [id, 20]));
+const EVEN_WEIGHTS = {
+  sightseeing: 18,
+  hiking: 18,
+  outdoors: 18,
+  city: 16,
+  backpacking: 15,
+  beach: 15,
+};
+
+export const TRIP_OCCASIONS = [
+  { id: '', label: 'No specific occasion' },
+  { id: 'honeymoon', label: 'Honeymoon' },
+  { id: 'family', label: 'Family' },
+  { id: 'adventure', label: 'Adventure' },
+  { id: 'friends', label: 'Friends' },
+];
 
 export function normalizeWeights(weights) {
   const safe =
@@ -57,11 +72,17 @@ export function defaultPrefs(destination = null, prefs = {}) {
     }
   }
 
+  const occasionRaw = String(incoming.occasion || '').toLowerCase();
+  const occasion = ['honeymoon', 'family', 'adventure', 'friends'].includes(occasionRaw)
+    ? occasionRaw
+    : null;
+
   return {
     ...incoming,
     nights,
     budget: Number(incoming.budget) > 0 ? Number(incoming.budget) : budget,
     region,
+    occasion,
     weights: normalizeWeights(weights),
   };
 }
@@ -114,7 +135,8 @@ export function suggestPrefsForDestination(dest, nights = 4, homeAirport = 'IAH'
     .sort((a, b) => weightsForSliders[b] - weightsForSliders[a])
     .slice(0, 4)
     .map((id) => {
-      const label = id === 'city' ? 'City' : id.charAt(0).toUpperCase() + id.slice(1);
+      const label =
+        id === 'city' ? 'City' : id === 'beach' ? 'Beach & relax' : id.charAt(0).toUpperCase() + id.slice(1);
       return `${label} ${weightsForSliders[id]}%`;
     })
     .join(' / ');
@@ -184,19 +206,22 @@ export function normalizeAirportCode(code) {
   return HOME_AIRPORTS[c] ? c : 'IAH';
 }
 
-export function estimateFlightCost(dest, homeAirport = 'IAH') {
+export function estimateFlightCost(dest, homeAirport = 'IAH', opts = {}) {
   const home = HOME_AIRPORTS[normalizeAirportCode(homeAirport)];
+  const arrival = opts.arrivalAirport || dest?.arrivalAirport || null;
   const destPt =
-    dest?.lat != null && dest?.lon != null
-      ? { lat: dest.lat, lon: dest.lon }
-      : dest?.country === 'INTL'
-        ? { lat: 48.8, lon: 2.3 }
-        : { lat: 39.8, lon: -101.5 };
+    arrival?.lat != null && arrival?.lon != null
+      ? { lat: arrival.lat, lon: arrival.lon }
+      : dest?.lat != null && dest?.lon != null
+        ? { lat: dest.lat, lon: dest.lon }
+        : dest?.country === 'INTL'
+          ? { lat: 48.8, lon: 2.3 }
+          : { lat: 39.8, lon: -101.5 };
   const mi = haversineMi(home, destPt);
   let roundTrip;
   if (mi < 150) {
     roundTrip = 0;
-  } else if (dest?.country === 'INTL' || mi > 2500) {
+  } else if (dest?.country === 'INTL' || arrival?.island || mi > 2500) {
     roundTrip = Math.min(1800, Math.max(350, 150 + mi * 0.16));
   } else {
     roundTrip = Math.min(700, Math.max(180, 120 + mi * 0.15));
@@ -205,6 +230,8 @@ export function estimateFlightCost(dest, homeAirport = 'IAH') {
     flights: Math.round(roundTrip / 10) * 10,
     homeAirport: home.code,
     homeCity: home.city,
+    arrivalAirport: arrival?.code || null,
+    arrivalAirportName: arrival?.name || arrival?.label || null,
     estimatedMiles: Math.round(mi),
   };
 }
@@ -216,7 +243,9 @@ export function estimateTripCost(dest, nights, opts = {}) {
   const food = (Number(dest.dailyFood) || 0) * days;
   const activities = (Number(dest.dailyActivities) || 0) * nightsSafe;
   const localTransport = Number(dest.transportIn) || 0;
-  const flight = estimateFlightCost(dest, opts.homeAirport || 'IAH');
+  const flight = estimateFlightCost(dest, opts.homeAirport || 'IAH', {
+    arrivalAirport: opts.arrivalAirport || dest?.arrivalAirport,
+  });
   const subtotalGround = lodging + food + activities + localTransport;
   const total = subtotalGround + flight.flights;
   return {
@@ -228,6 +257,8 @@ export function estimateTripCost(dest, nights, opts = {}) {
     flights: flight.flights,
     homeAirport: flight.homeAirport,
     homeCity: flight.homeCity,
+    arrivalAirport: flight.arrivalAirport,
+    arrivalAirportName: flight.arrivalAirportName,
     estimatedFlightMiles: flight.estimatedMiles,
     subtotalGround,
     total,
@@ -766,11 +797,12 @@ function takeIdeas(plan, keys, count, { allowHikes = false } = {}) {
 }
 
 const FOCUS_FALLBACKS = {
-  sightseeing: ['sightseeing', 'city', 'outdoors'],
+  sightseeing: ['sightseeing', 'city', 'outdoors', 'beach'],
   city: ['city', 'sightseeing', 'outdoors'],
-  outdoors: ['outdoors', 'sightseeing', 'city'],
+  outdoors: ['outdoors', 'beach', 'sightseeing', 'city'],
   hiking: ['hiking', 'outdoors', 'sightseeing'],
   backpacking: ['backpacking', 'hiking', 'outdoors', 'sightseeing'],
+  beach: ['beach', 'outdoors', 'sightseeing', 'city'],
 };
 
 function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_MI, light = false } = {}) {
@@ -809,7 +841,14 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
     }
   }
 
-  if (!theme) {
+  if (focus === 'beach' && !theme) {
+    items.push(...takeIdeas(plan, ['beach'], light ? 2 : 3));
+    if (items.length < 2) {
+      items.push(...takeIdeas(plan, ['outdoors', 'sightseeing'], 2 - items.length));
+    }
+  }
+
+  if (!theme && focus !== 'beach') {
     if (trailFocus && !route) {
       items.push(...takeIdeas(plan, ['hiking', 'backpacking'], 1));
       if (items.length) items.push(...takeIdeas(plan, ['outdoors', 'sightseeing'], 1));
@@ -828,19 +867,50 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
       outdoors: `Open-air afternoon in the parks and green spaces around ${dest.name}.`,
       city: `Neighborhood wandering, local food, and a museum in ${dest.name}.`,
       sightseeing: `Museum or landmark visit in ${dest.name}.`,
+      beach: `Beach morning and a sunset lookout near ${dest.name}.`,
     };
     items.push(filler[focus] || filler.sightseeing);
   }
 
-  // A trail day with no trail left is really an outdoors or sightseeing day.
+  // Realign the focus label to what is actually on the day.
   let shownFocus = focus === 'backpacking' ? 'hiking' : focus;
   if (trailFocus && !route && !(dest.itineraryIdeas?.hiking || []).includes(items[0]) && !(dest.itineraryIdeas?.backpacking || []).includes(items[0]) && !items[0].startsWith('Guided') && !items[0].startsWith('Trail-skills')) {
-    shownFocus = (dest.itineraryIdeas?.outdoors || []).includes(items[0]) ? 'outdoors' : 'sightseeing';
+    shownFocus = (dest.itineraryIdeas?.beach || []).includes(items[0])
+      ? 'beach'
+      : (dest.itineraryIdeas?.outdoors || []).includes(items[0])
+        ? 'outdoors'
+        : 'sightseeing';
+  }
+  // Keep an intentional beach day labeled beach when its items came from the beach list.
+  const inferred = inferDayFocus(items, shownFocus);
+  if (focus === 'beach' && (dest.itineraryIdeas?.beach || []).some((n) => items.some((it) => String(it).includes(n)))) {
+    shownFocus = 'beach';
+  } else if (focus === 'beach' && /\b(beach|bay|snorkel|stingray|reef|sunset|harbour|harbor)\b/i.test(items.join(' '))) {
+    shownFocus = 'beach';
+  } else {
+    shownFocus = inferred;
   }
 
   const title = theme && dayNum !== 1 && dayNum !== totalDays
     ? theme.title
     : dayTitle(dest, dayNum, totalDays, shownFocus, route, theme ? [theme.title] : items);
+
+  const tips = tipForFocus(shownFocus, plan.weights);
+  // Inter-island logistics tip when a stop is clearly on Barbuda (not "…Antigua and Barbuda" labels).
+  for (const it of items) {
+    const label = String(it);
+    if (
+      /\bantigua\b/i.test(dest.name) &&
+      /\bbarbuda\b/i.test(label) &&
+      !/\bantigua\b/i.test(label) &&
+      !/^barbuda$/i.test(dest.name)
+    ) {
+      tips.unshift(
+        'Barbuda is a separate island — budget a ferry (~90 min) or short flight, or keep the day on Antigua.',
+      );
+      break;
+    }
+  }
 
   return {
     day: dayNum,
@@ -850,13 +920,35 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
     route,
     segment: null,
     routeMeta: route ? { name: route.name, kind: 'day-hike', difficulty: route.difficulty } : null,
-    tips: tipForFocus(shownFocus),
+    tips: tips.slice(0, 4),
     pacing: route && isHardHike(route) ? 'hard' : 'normal',
   };
 }
 
+/** Keep the day focus label honest about the scheduled items. */
+export function inferDayFocus(items = [], fallback = 'sightseeing') {
+  const text = (items || []).join(' ').toLowerCase();
+  if (!text.trim()) return fallback;
+  if (/\b(beach|snorkel(?:ing)?|reef|catamaran|sail(?:ing)?|swim(?:ming)?|stingray|resort|spa|sunset)\b/.test(text)) {
+    return 'beach';
+  }
+  if (/\b(\d+(\.\d+)?\s*mi|trail|hike|trek|backpack)\b/.test(text) && !/\bsnorkel|beach day\b/.test(text)) {
+    return 'hiking';
+  }
+  if (/\b(museum|gallery|cathedral|temple|old town|market|neighborhood|district|nightlife|dinner|food)\b/.test(text)) {
+    return 'city';
+  }
+  if (/\b(lookout|viewpoint|park|garden|lake|falls|forest|nature|drive|scenic|heights)\b/.test(text)) {
+    return 'outdoors';
+  }
+  if (/\b(fort|dockyard|ruins|heritage|landmark|castle|monument|plantation|windmill)\b/.test(text)) {
+    return 'sightseeing';
+  }
+  return fallback;
+}
+
 function dayTitle(dest, dayNum, totalDays, focus, route, ideaSlice) {
-  const place = dest.name.split('&')[0].trim();
+  const place = dest.name.split(/&|,/)[0].trim();
   if (dayNum === 1) return `Arrive in ${place}`;
   if (dayNum === totalDays) return `Departure from ${place}`;
   if (route) return shortLabel(route.name);
@@ -866,6 +958,7 @@ function dayTitle(dest, dayNum, totalDays, focus, route, ideaSlice) {
     outdoors: 'Outdoors day',
     city: 'Neighborhoods & culture',
     backpacking: 'Trail day',
+    beach: 'Beach & relax',
   };
   const first = String(ideaSlice[0] || '');
   if (first && first.length <= 48) return `${labels[focus] || 'Explore'}: ${first}`;
@@ -878,15 +971,20 @@ function shortLabel(text) {
   return `${s.slice(0, 45)}…`;
 }
 
-function tipForFocus(focus) {
+function tipForFocus(focus, weights = {}) {
   const map = {
     sightseeing: ['Buy timed tickets where needed.', 'Start popular sights early.'],
     hiking: ['Check trail conditions and weather.', 'Carry water and layers.'],
     outdoors: ['Pack sun and rain protection.', 'Leave No Trace.'],
     city: ['Mix big sights with neighborhood wandering.', 'Reserve one popular dinner.'],
     backpacking: ['Confirm permits.', 'Know bail-out points.'],
+    beach: ['Pack reef-safe sunscreen and water shoes.', 'Save late afternoon for a sunset lookout or quiet beach.'],
   };
-  return map[focus] || [];
+  const tips = [...(map[focus] || [])];
+  if ((weights.beach || 0) >= 30 && focus === 'beach') {
+    tips.push('Leave open time for resort pool or spa.');
+  }
+  return tips;
 }
 
 export function formatMoney(n) {

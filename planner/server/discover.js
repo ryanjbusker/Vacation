@@ -30,6 +30,8 @@ import {
 } from '../src/lib/scoring.js';
 import { knownPlacePoints } from './classicRoutes.js';
 import { groqChatJson, getAiStatus, resolveGroqModelCandidates, pickBestGroqModel } from './groq.js';
+import { isVisitablePoi, inferFocusFromItems, filterVisitableNames } from './poiFilter.js';
+import { needsInterIslandTransfer } from './airports.js';
 
 export { getAiStatus };
 
@@ -114,6 +116,8 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
     highlights: ideas.highlights.length ? ideas.highlights : dest.highlights,
     transportBlurb: grounded.transportIn,
     trailhead: grounded.trailhead,
+    arrivalAirport: features.arrivalAirport || null,
+    ferryTips: ideas.ferryTips || [],
     featuresSummary: {
       trailCount: features.trails.length,
       campCount: features.camps.length,
@@ -121,7 +125,8 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
       trailNames: features.trails.slice(0, 8).map((t) => t.name),
       attractionNames: features.attractions.slice(0, 8),
       dayThemes: ideas.dayThemes || null,
-    placePoints: features.points || {},
+      placePoints: features.points || {},
+      arrivalAirport: features.arrivalAirport || null,
     },
     noVerifiedBackpacking,
     noVerifiedRouteNote: note,
@@ -138,15 +143,28 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
     .filter(([, w]) => w > 0)
     .sort((a, b) => b[1] - a[1])
     .map(([k, w]) => ({ focus: k, weightPct: Math.round(w) }));
+  const allowedPlaces = filterVisitableNames([
+    ...(dest.itineraryIdeas?.sightseeing || []),
+    ...(dest.itineraryIdeas?.outdoors || []),
+    ...(dest.itineraryIdeas?.beach || []),
+    ...(dest.itineraryIdeas?.city || []),
+    ...(dest.itineraryIdeas?.hiking || []),
+    ...(features?.attractions || []),
+    ...(dest.routes || []).map((r) => r.name),
+  ]);
   return {
     destination: dest.name,
     region: dest.region,
     nights: prefs.nights,
     dayCount: baseItinerary.length,
+    occasion: prefs.occasion || null,
     /** User-set interest weights — day focus MUST follow these, not a generic park profile. */
     userWeights: weights,
     orderedFocus,
     transport: dest.transportBlurb || features?.transport || null,
+    arrivalAirport: dest.arrivalAirport || features?.arrivalAirport || null,
+    ferryTips: dest.ferryTips || [],
+    allowedPlaces: allowedPlaces.slice(0, 40),
     backpackingRoute: bpRoute
       ? {
           name: bpRoute.name,
@@ -166,7 +184,7 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
       .filter((r) => r.activity === 'hiking')
       .slice(0, 6)
       .map((r) => ({ name: r.name, distanceMi: r.distanceMi, elevationFt: r.elevationFt })),
-    attractions: [...new Set(dest.itineraryIdeas?.sightseeing || features?.attractions || [])].slice(0, 24),
+    attractions: allowedPlaces.slice(0, 24),
     ideasByFocus: Object.fromEntries(
       orderedFocus.map(({ focus }) => [focus, (dest.itineraryIdeas?.[focus] || []).slice(0, 12)]),
     ),
@@ -190,21 +208,73 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
   };
 }
 
-function itinerarySystemPrompt(dayCount) {
+function itinerarySystemPrompt(dayCount, occasion = null) {
+  const occasionLine =
+    occasion === 'honeymoon'
+      ? '- Occasion is Honeymoon: favor beach time, sunset lookouts, romantic dinners, spa/resort downtime, and unhurried pacing. Avoid packing the days.'
+      : occasion === 'family'
+        ? '- Occasion is Family: favor easy shared activities, beaches/parks with short transfers, and downtime.'
+        : occasion === 'adventure'
+          ? '- Occasion is Adventure: favor hikes, water sports, and active days while still using only listed places.'
+          : occasion === 'friends'
+            ? '- Occasion is Friends: mix social nights, beaches or viewpoints, and a couple of active days.'
+            : '';
   return `You compose the final day-by-day vacation itinerary from retrieved facts only.
 Rules:
-- Honor userWeights / orderedFocus: heavy hiking or backpacking → trail days; heavy city or sightseeing → museums, neighborhoods, culture; heavy outdoors → scenic/nature days that are not necessarily long hikes.
-- Keep each draft day's focus exactly; fill that day with ideasByFocus items for that focus.
+- Honor userWeights / orderedFocus: heavy hiking or backpacking → trail days; heavy city or sightseeing → museums, neighborhoods, culture; heavy outdoors → scenic/nature days that are not necessarily long hikes; heavy beach → beaches, snorkel/reef, harbour time, sunset spots, and resort/relax blocks.
+- Keep each draft day's focus exactly; fill that day with ideasByFocus items for that focus. The focus label MUST match the items (beach days are not "city").
 - Keep each draft day's pacing. On rest, travel, and light days do not add long hikes. Schedule at most one day hike per day and never two hard hikes (≥10 mi) on consecutive days.
-- Use ONLY place names, trails, camps, and attractions present in the facts for THIS destination.
+- Use ONLY place names from allowedPlaces / attractions / dayHikes / ideasByFocus / draft items. Never invent Wikipedia topics, people, sports teams, political offices, pandemics, or "Tourism in X" articles.
 - Do not invent Camp 1/Camp 2 or landmarks outside the lists.
 - Never borrow trails from another park (e.g. do not use Yosemite's Mist Trail / Glacier Point when the destination is Glacier National Park).
 - Each attraction may appear on at most one day.
 - For city/sightseeing-weighted trips, give each day a distinct theme/neighborhood title.
 - For backpacking days that include a segment, keep start/end/sleep/distance/elevation from that segment; you may improve titles and tips.
-- Transport tips: at most 1 short line using the provided transport blurb (airport IATA + drive/shuttle).
+- Transport tips: at most 1 short line using the provided transport blurb / arrivalAirport. Never invent a drive from a mainland hub (JFK, LHR, …) to an island. If a day visits a separate island, include the ferry/flight tip from ferryTips or drop that stop.
+${occasionLine}
 - Return ONLY valid JSON (no markdown): { "days": [ { "day":1, "title":"", "focus":"", "items":[""], "tips":[""] } ] }
 - The "days" array MUST have exactly ${dayCount} entries (day 1..${dayCount}).`;
+}
+
+function buildAllowedPlaceKeys(dest = {}) {
+  const names = [
+    ...(dest.routes || []).map((r) => r.name),
+    ...Object.values(dest.itineraryIdeas || {}).flat(),
+    ...(dest.highlights || []),
+  ];
+  return new Set(
+    filterVisitableNames(names)
+      .map((n) =>
+        String(n)
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^\p{L}\p{N}]+/gu, ''),
+      )
+      .filter(Boolean),
+  );
+}
+
+function itemLooksAllowed(item, allowedKeys) {
+  const raw = String(item || '').trim();
+  if (!raw) return false;
+  // Logistics / tips lines are fine
+  if (/^(getting|trailhead|fly into|take a|ferry|sleep:|shower|repack|settle|reserve|confirm|build buffer)/i.test(raw)) {
+    return true;
+  }
+  if (!isVisitablePoi(raw) && !/\bmi\b|ft gain|sleep:|→/i.test(raw)) {
+    // Whole item is a non-visitable Wikipedia title
+    if (/^[A-Z][^.]{2,80}$/.test(raw) && !/\d+\s*mi/.test(raw)) return false;
+  }
+  const key = raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+  if (!allowedKeys.size) return isVisitablePoi(raw) || /\bmi\b|→|sleep:/i.test(raw);
+  if ([...allowedKeys].some((a) => a.length >= 4 && (key.includes(a) || a.includes(key)))) return true;
+  // Allow descriptive lines that mention an allowed place
+  return false;
 }
 
 function mergeAiDays(parsed, baseItinerary, dest = {}) {
@@ -213,6 +283,7 @@ function mergeAiDays(parsed, baseItinerary, dest = {}) {
     const text = (items || []).join(' ').toLowerCase();
     return hikes.filter((h) => text.includes(String(h.name).toLowerCase()));
   };
+  const allowedKeys = buildAllowedPlaceKeys(dest);
   if (!Array.isArray(parsed?.days) || !parsed.days.length) {
     return { itinerary: null, error: 'groq_missing_days_array' };
   }
@@ -233,29 +304,50 @@ function mergeAiDays(parsed, baseItinerary, dest = {}) {
     const base = baseItinerary[i];
     let items = Array.isArray(d.items) && d.items.length ? d.items : base?.items;
     let title = d.title || base?.title;
+    // Drop non-visitable / off-list AI inventions (people, pandemics, "Tourism in X", …)
+    if (!base?.segment && Array.isArray(items)) {
+      const filtered = items.filter((it) => itemLooksAllowed(it, allowedKeys));
+      const rejected = items.length - filtered.length;
+      if (rejected > 0 && filtered.length < Math.max(1, Math.ceil(items.length / 2))) {
+        items = base.items;
+        title = base.title;
+      } else if (rejected > 0) {
+        items = filtered.length ? filtered : base.items;
+      }
+    }
     // Enforce pacing: the AI may reword, but may not add hikes the plan ruled out.
     if (!base?.segment) {
       const allowed = new Set(hikesIn(base?.items).map((h) => h.name));
       if (base?.route) allowed.add(base.route.name);
       const extra = hikesIn(items).filter((h) => !allowed.has(h.name));
       const restricted = ['rest', 'travel', 'light'].includes(base?.pacing);
-      const offFocus = base?.focus === 'city' || base?.focus === 'sightseeing';
+      const offFocus = base?.focus === 'city' || base?.focus === 'sightseeing' || base?.focus === 'beach';
       if (extra.length && (restricted || offFocus || extra.some((h) => isHardHike(h)) || hikesIn(items).length > 1)) {
         items = base.items;
         title = base.title;
       }
     }
+    // Island logistics: if a remaining item is on another island, attach ferry tip
+    let tips = Array.isArray(d.tips) ? [...d.tips] : [...(base?.tips || [])];
+    for (const it of items || []) {
+      const ferry = needsInterIslandTransfer(dest.name, it);
+      if (ferry.needed && ferry.tip && !tips.some((t) => /ferry|separate island/i.test(t))) {
+        tips = [ferry.tip, ...tips].slice(0, 4);
+      }
+    }
+    const focus = inferFocusFromItems(items, base?.focus || d.focus || 'sightseeing');
     const { stops, ...rest } = base || {};
     return {
       ...rest,
       title,
       items,
-      tips: Array.isArray(d.tips) ? d.tips : base?.tips,
+      tips,
       day: i + 1,
       segment: base?.segment || null,
       route: base?.route || null,
       routeMeta: base?.routeMeta || null,
-      focus: base?.focus || d.focus || 'sightseeing',
+      // Prefer base focus when it still matches contents; otherwise realign the label.
+      focus: base?.focus && inferFocusFromItems(items, base.focus) === base.focus ? base.focus : focus,
     };
   });
 
@@ -280,7 +372,7 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
   const aiTimeoutMs = Number(process.env.AI_TIMEOUT_MS) || 12000;
   const facts = buildAiFacts(dest, prefs, baseItinerary, features);
   const messages = [
-    { role: 'system', content: itinerarySystemPrompt(baseItinerary.length) },
+    { role: 'system', content: itinerarySystemPrompt(baseItinerary.length, prefs.occasion) },
     { role: 'user', content: JSON.stringify(facts) },
   ];
 
@@ -385,12 +477,51 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
     const points = knownPlacePoints(dest.name, dest);
     if (Object.keys(points).length) dest = { ...dest, placePoints: points };
   }
+  if (features?.arrivalAirport && !dest.arrivalAirport) {
+    dest = { ...dest, arrivalAirport: features.arrivalAirport };
+  }
+  if (features?.transport && !dest.transportBlurb) {
+    dest = { ...dest, transportBlurb: features.transport };
+  }
   const base = buildItinerary(dest, safePrefs);
   const itinerary = [...base];
   if (dest.noVerifiedRouteNote && itinerary[0]) {
     itinerary[0] = {
       ...itinerary[0],
       tips: [dest.noVerifiedRouteNote, ...(itinerary[0].tips || [])],
+    };
+  }
+  // Ensure arrival tip uses the resolved airport (never a mainland hub for islands).
+  if (dest.transportBlurb && itinerary[0]) {
+    const tips = itinerary[0].tips || [];
+    const hasFly = tips.some((t) => /fly into/i.test(t)) || (itinerary[0].items || []).some((t) => /fly into/i.test(t));
+    if (!hasFly) {
+      itinerary[0] = {
+        ...itinerary[0],
+        tips: [dest.transportBlurb, ...tips].slice(0, 4),
+      };
+    } else {
+      // Replace any tip that invents a mainland-hub drive
+      itinerary[0] = {
+        ...itinerary[0],
+        tips: tips
+          .map((t) =>
+            /fly into\s+(jfk|ewr|lhr|lgw|atl)\b/i.test(t) || /drive.*(jfk|from (new york|houston|london))/i.test(t)
+              ? dest.transportBlurb
+              : t,
+          )
+          .slice(0, 4),
+      };
+    }
+  }
+  // Honeymoon / beach: nudge arrival tip toward relaxed pacing
+  if (safePrefs.occasion === 'honeymoon' && itinerary[0]) {
+    itinerary[0] = {
+      ...itinerary[0],
+      tips: [
+        'Honeymoon pacing: keep the first afternoon light — beach or resort time after you land.',
+        ...(itinerary[0].tips || []),
+      ].slice(0, 4),
     };
   }
 

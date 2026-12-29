@@ -383,12 +383,12 @@ function guessCountry(desc, extract, url) {
 export function inferScores(kind, text = '') {
   const t = text.toLowerCase();
   const base = {
-    park: { sightseeing: 70, hiking: 90, outdoors: 95, city: 15, backpacking: 80 },
-    heritage: { sightseeing: 95, hiking: 40, outdoors: 55, city: 45, backpacking: 15 },
-    city: { sightseeing: 85, hiking: 20, outdoors: 30, city: 95, backpacking: 5 },
-  }[kind] || { sightseeing: 60, hiking: 40, outdoors: 50, city: 40, backpacking: 20 };
+    park: { sightseeing: 70, hiking: 90, outdoors: 95, city: 15, backpacking: 80, beach: 10 },
+    heritage: { sightseeing: 95, hiking: 40, outdoors: 55, city: 45, backpacking: 15, beach: 25 },
+    city: { sightseeing: 85, hiking: 20, outdoors: 30, city: 95, backpacking: 5, beach: 15 },
+  }[kind] || { sightseeing: 60, hiking: 40, outdoors: 50, city: 40, backpacking: 20, beach: 15 };
 
-  const scores = { ...base };
+  const scores = { ...base, beach: base.beach ?? 10 };
   if (/hike|trail|trek|backcountry|wilderness|alpine/.test(t)) {
     scores.hiking = Math.min(100, scores.hiking + 10);
     scores.outdoors = Math.min(100, scores.outdoors + 8);
@@ -398,9 +398,12 @@ export function inferScores(kind, text = '') {
     scores.city = Math.min(100, scores.city + 10);
     scores.sightseeing = Math.min(100, scores.sightseeing + 8);
   }
-  if (/beach|coast|island|reef/.test(t)) {
+  if (/beach|coast|island|reef|caribbean|archipelago|snorkel|harbour|harbor/.test(t)) {
     scores.outdoors = Math.min(100, scores.outdoors + 8);
     scores.sightseeing = Math.min(100, scores.sightseeing + 5);
+    scores.beach = Math.min(100, Math.max(scores.beach, 55) + 25);
+    scores.hiking = Math.max(10, scores.hiking - 15);
+    scores.backpacking = Math.max(5, scores.backpacking - 20);
   }
   return scores;
 }
@@ -552,6 +555,8 @@ export const QUERY_PLACE_ALIASES = {
   barcelona: ['Barcelona'],
   prague: ['Prague'],
   dubrovnik: ['Dubrovnik'],
+  antigua: ['Antigua and Barbuda', 'Antigua'],
+  barbuda: ['Antigua and Barbuda'],
 };
 
 /** Landform / dictionary-style concepts that should rank below parks for short queries. */

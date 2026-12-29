@@ -10,6 +10,7 @@ cd "$ROOT"
 echo "==> Running planner unit tests…"
 node planner/server/prefs.test.mjs
 node planner/server/scoring-improve.test.mjs
+node planner/server/antigua-quality.test.mjs
 node planner/server/ai.test.mjs
 
 echo "==> Building planner (Vite)…"

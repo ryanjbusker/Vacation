@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node server/prefs.test.mjs && node server/routes-isolation.test.mjs && node server/scoring-improve.test.mjs && node server/ai.test.mjs && node server/lookup.test.mjs"
+    "test": "node server/prefs.test.mjs && node server/routes-isolation.test.mjs && node server/scoring-improve.test.mjs && node server/antigua-quality.test.mjs && node server/ai.test.mjs && node server/lookup.test.mjs"
   },
   "devDependencies": {
     "vite": "^6.2.0"

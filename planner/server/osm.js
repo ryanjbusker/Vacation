@@ -224,6 +224,7 @@ out tags center 40;
       routes: near(routes).sort((a, b) => (b.distanceMi || 0) - (a.distanceMi || 0)),
       trailheads: near(trailheads),
       camps: near(camps),
+      attractions: [],
       origin,
       maxMi,
     };
@@ -232,6 +233,72 @@ out tags center 40;
   } catch (err) {
     console.warn('OSM fetch failed', err.message);
     if (cached?.value) return cached.value;
-    return { routes: [], trailheads: [], camps: [], error: err.message };
+    return { routes: [], trailheads: [], camps: [], attractions: [], error: err.message };
+  }
+}
+
+/**
+ * Query OSM for beaches, viewpoints, museums, forts, marinas, and tourist attractions.
+ */
+export async function fetchOsmTourismFeatures({ lat, lon, nameHint = '', timeoutMs = 8000 } = {}) {
+  if (lat == null || lon == null) return { attractions: [], points: {} };
+  const origin = { lat: Number(lat), lon: Number(lon) };
+  const pad = nameHint.toLowerCase().match(/antigua|barbuda|island|caribbean/) ? 0.35 : 0.18;
+  const maxMi = pad > 0.25 ? 28 : 14;
+  const b = bboxAround(origin.lat, origin.lon, pad);
+  const box = `${b.south},${b.west},${b.north},${b.east}`;
+  const overpassTimeoutSec = Math.max(5, Math.floor(timeoutMs / 1000) - 1);
+  const query = `
+[out:json][timeout:${overpassTimeoutSec}];
+(
+  node["natural"="beach"]["name"](${box});
+  way["natural"="beach"]["name"](${box});
+  node["tourism"~"attraction|viewpoint|museum|artwork"]["name"](${box});
+  way["tourism"~"attraction|viewpoint|museum"]["name"](${box});
+  node["historic"~"fort|castle|ruins|monument|archaeological_site"]["name"](${box});
+  way["historic"~"fort|castle|ruins|monument|archaeological_site"]["name"](${box});
+  node["leisure"~"park|nature_reserve|marina|garden"]["name"](${box});
+  node["amenity"~"restaurant|cafe|marketplace"]["name"](${box});
+);
+out tags center 60;
+`;
+  try {
+    const data = await postOverpass(query, timeoutMs);
+    const attractions = [];
+    const points = {};
+    const seen = new Set();
+    for (const el of data.elements || []) {
+      const tags = el.tags || {};
+      const n = tags['name:en'] || tags.name;
+      if (!n || n.length < 3) continue;
+      const key = n.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const center = el.center || { lat: el.lat, lon: el.lon };
+      if (center.lat == null || center.lon == null) continue;
+      const mi = haversineMi(origin, center);
+      if (mi > maxMi) continue;
+      const kind =
+        tags.natural === 'beach'
+          ? 'beach'
+          : tags.tourism === 'viewpoint'
+            ? 'viewpoint'
+            : tags.tourism || tags.historic || tags.leisure || tags.amenity || 'attraction';
+      attractions.push({
+        source: 'osm',
+        name: n,
+        kind,
+        lat: center.lat,
+        lon: center.lon,
+        osmTags: tags,
+        distanceFromCenterMi: mi,
+      });
+      points[n] = { lat: center.lat, lon: center.lon };
+    }
+    attractions.sort((a, b) => a.distanceFromCenterMi - b.distanceFromCenterMi);
+    return { attractions: attractions.slice(0, 40), points };
+  } catch (err) {
+    console.warn('OSM tourism fetch failed', err.message);
+    return { attractions: [], points: {}, error: err.message };
   }
 }

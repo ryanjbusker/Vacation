@@ -9,6 +9,7 @@ export const ACTIVITY_KEYS = [
   { id: 'outdoors', label: 'Outdoors', hint: 'Parks, nature, camping vibes' },
   { id: 'city', label: 'City activities', hint: 'Food, culture, nightlife' },
   { id: 'backpacking', label: 'Backpacking', hint: 'Multi-night wilderness routes' },
+  { id: 'beach', label: 'Beach & relax', hint: 'Beaches, snorkel, sunsets, resort time' },
 ];
 
 export const DESTINATIONS = [
