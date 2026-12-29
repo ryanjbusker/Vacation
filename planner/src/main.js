@@ -670,25 +670,59 @@ function liveCostHtml(cost, cmp) {
     · <span class="budget-status budget-${cmp.status}">${escapeHtml(cmp.label)}</span>`;
 }
 
+let liveDriveTimer = null;
+async function refreshDriveRouteForLiveCost() {
+  const dest = state.lookup?.dest;
+  if (!dest) return;
+  const mode = state.prefs.travelMode || 'fly';
+  if (mode !== 'drive' && mode !== 'either') {
+    state.driveRoute = null;
+    return;
+  }
+  const home = state.prefs.home || DEFAULT_HOME;
+  if (isNotDrivable(dest, home).ok === false) {
+    state.driveRoute = null;
+    return;
+  }
+  const drive = await fetchDriveRoute(home, dest);
+  if (drive.ok && drive.route) state.driveRoute = drive.route;
+}
+
 function updateLiveCost() {
   const el = document.querySelector('[data-live-cost]');
   if (!el || !state.lookup?.dest) return;
   readPrefsFromDom();
-  const cost = estimateTripCost(state.lookup.dest, state.prefs.nights, costOptsFromPrefs());
-  if (state.lookup.autoBudget && !cost.notDrivable) {
-    state.prefs.budget = Math.max(400, Math.ceil((cost.total * 1.15) / 100) * 100);
-    document.querySelector('#place-budget').value = state.prefs.budget;
-  }
-  el.innerHTML = liveCostHtml(cost, budgetComparison(cost, state.prefs.budget));
-  const warnHost = document.querySelector('.place-tune');
-  const existing = warnHost?.querySelector('.drive-warning');
-  const html = driveWarningHtml(state.lookup.dest);
-  if (existing) existing.remove();
-  if (html && warnHost) {
-    const wrap = document.createElement('div');
-    wrap.innerHTML = html;
-    const travel = warnHost.querySelector('.travel-mode-field');
-    travel?.after(wrap.firstElementChild);
+  clearTimeout(liveDriveTimer);
+  const mode = state.prefs.travelMode || 'fly';
+  const apply = () => {
+    if (!document.querySelector('[data-live-cost]') || !state.lookup?.dest) return;
+    const cost = estimateTripCost(state.lookup.dest, state.prefs.nights, costOptsFromPrefs());
+    if (state.lookup.autoBudget && !cost.notDrivable && cost.total > 0) {
+      state.prefs.budget = Math.max(400, Math.ceil((cost.total * 1.15) / 100) * 100);
+      const budgetEl = document.querySelector('#place-budget');
+      if (budgetEl) budgetEl.value = state.prefs.budget;
+    }
+    const liveEl = document.querySelector('[data-live-cost]');
+    if (liveEl) liveEl.innerHTML = liveCostHtml(cost, budgetComparison(cost, state.prefs.budget));
+    const warnHost = document.querySelector('.place-tune');
+    const existing = warnHost?.querySelector('.drive-warning');
+    const html = driveWarningHtml(state.lookup.dest);
+    if (existing) existing.remove();
+    if (html && warnHost) {
+      const wrap = document.createElement('div');
+      wrap.innerHTML = html;
+      const travel = warnHost.querySelector('.travel-mode-field');
+      travel?.after(wrap.firstElementChild);
+    }
+    const gen = document.querySelector('[data-action="place-generate"]');
+    if (gen) gen.disabled = Boolean(cost.notDrivable);
+  };
+  apply();
+  if (mode === 'drive' || mode === 'either') {
+    liveDriveTimer = setTimeout(async () => {
+      await refreshDriveRouteForLiveCost();
+      apply();
+    }, 350);
   }
 }
 

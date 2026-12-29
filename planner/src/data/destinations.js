@@ -994,7 +994,7 @@ export const DESTINATIONS = [
     dailyActivities: 30,
     transportIn: 40,
     image: 'images/big-bend.jpg',
-    imageFallback: 'https://images.unsplash.com/photo-1469854523086-cc02fe5d8800?w=1200&q=80',
+    imageFallback: 'https://images.unsplash.com/photo-1506905925346-21bda4d32df4?w=1200&q=80',
     highlights: ['Santa Elena Canyon', 'Lost Mine Trail', 'Chisos Basin', 'Balanced Rock'],
     routes: [
       {

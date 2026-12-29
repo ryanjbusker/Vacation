@@ -36,13 +36,14 @@ export function categoryFromStop(stop = {}) {
  */
 export function focusFromStops(stops = [], fallback = 'sightseeing') {
   const blob = stops
-    .map((s) => `${s.name || ''} ${s.type || ''} ${s.kind || ''}`)
+    .map((s) => `${s.name || ''} ${s.type || ''} ${s.kind || ''} ${s.category || ''}`)
     .join(' ')
     .toLowerCase();
   if (/\bbackpacking\b/.test(blob)) return 'backpacking';
   if (/\b(fort|dockyard|museum|ruin|historic|monument|castle)\b/.test(blob)) return 'sightseeing';
   if (/\b(beach|cove|bay|snorkel)\b/.test(blob)) return 'beach';
   if (/\b(trail|hike|hiking)\b/.test(blob)) return 'hiking';
+  if (/\b(outdoors|nature|park|viewpoint|lookout|bridge)\b/.test(blob)) return 'outdoors';
   if (/\b(relax|spa|resort)\b/.test(blob)) return 'relax';
   if (/\b(food|restaurant|market)\b/.test(blob)) return 'food';
   return fallback;

@@ -266,7 +266,7 @@ export function wrapItineraryWithDriveDays(itinerary, dest, driveCost, roadStops
   const driveOutItems = [
     `Drive from ${driveCost?.homeLabel || 'home'} (~${driveCost?.durationText || '?'}, ${driveCost?.oneWayMi || '?'} mi).`,
     overnight.nights
-      ? `Plan ${overnight.nights} overnight stop${overnight.nights > 1 ? 's' : ''} — drives over ~${DRIVE_OVERNIGHT_HOURS} hours.`
+      ? `Plan ${overnight.nights} overnight stop${overnight.nights > 1 ? 's' : ''} — this leg is ~${driveCost?.durationText || `${Math.round(outHours)} hr`}, over the ~${DRIVE_OVERNIGHT_HOURS}-hour same-day comfort limit.`
       : 'Same-day arrival if you leave early.',
     ...roadStops.slice(0, 2).map((s) => s.name),
   ];
