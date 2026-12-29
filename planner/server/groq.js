@@ -157,6 +157,80 @@ function isJsonModeUnsupported(status, detail = '') {
   );
 }
 
+/** Groq json_object mode rejected the model output (common with long/occasion prompts). */
+export function isJsonValidationError(status, detail = '') {
+  if (status !== 400) return false;
+  const d = String(detail).toLowerCase();
+  return (
+    d.includes('failed to validate json') ||
+    d.includes('failed_generation') ||
+    d.includes('invalid json') ||
+    d.includes('json validate')
+  );
+}
+
+export function isRateLimitError(status, detail = '') {
+  if (status === 429) return true;
+  const d = String(detail).toLowerCase();
+  return d.includes('rate limit') || d.includes('too many requests') || d.includes('tpm') || d.includes('rpm');
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Slim the user facts payload for a retry after JSON validation failure.
+ * Keeps dayCount / draft / weights; drops bulky optional lists.
+ */
+export function slimFactsPayload(facts) {
+  if (!facts || typeof facts !== 'object') return facts;
+  const ideas = facts.ideasByFocus || {};
+  return {
+    destination: facts.destination,
+    region: facts.region,
+    nights: facts.nights,
+    dayCount: facts.dayCount,
+    occasion: facts.occasion || null,
+    userWeights: facts.userWeights,
+    orderedFocus: facts.orderedFocus,
+    transport: typeof facts.transport === 'string' ? facts.transport.slice(0, 180) : facts.transport,
+    arrivalAirport: facts.arrivalAirport
+      ? {
+          code: facts.arrivalAirport.code || null,
+          label: facts.arrivalAirport.label || facts.arrivalAirport.name || null,
+        }
+      : null,
+    allowedPlaces: (facts.allowedPlaces || []).slice(0, 16),
+    attractions: (facts.attractions || []).slice(0, 12),
+    ideasByFocus: Object.fromEntries(
+      Object.entries(ideas).map(([k, v]) => [k, (Array.isArray(v) ? v : []).slice(0, 5)]),
+    ),
+    draft: (facts.draft || []).map((d) => ({
+      day: d.day,
+      title: d.title,
+      focus: d.focus,
+      pacing: d.pacing,
+      items: (d.items || []).slice(0, 4),
+      segment: d.segment
+        ? {
+            start: d.segment.start,
+            end: d.segment.end,
+            distanceMi: d.segment.distanceMi,
+            sleep: d.segment.sleep,
+          }
+        : null,
+    })),
+  };
+}
+
+/** Short system prompt for JSON-validation retries (avoids occasion prose breaking JSON). */
+export function simplifiedItinerarySystemPrompt(dayCount) {
+  return `Return ONLY valid JSON for a ${dayCount}-day itinerary. No markdown, no commentary.
+Schema: {"days":[{"day":1,"title":"","focus":"","items":[""],"tips":[""]}]}
+Rules: use only place names from the user JSON; keep each draft day's focus and pacing; exactly ${dayCount} days; tips are short plain ASCII strings.`;
+}
+
 /** Extract first JSON object from model text (handles fences / prose). */
 export function extractFirstJsonObject(text) {
   if (!text) return null;
@@ -224,12 +298,20 @@ async function postChatCompletion({ key, model, messages, useJsonMode, signal })
 }
 
 /**
- * Chat completion with model fallback (one retry on 404/decommissioned)
- * and JSON-mode fallback (prompt + parse first object).
+ * Chat completion with resilient retries:
+ * - JSON-mode → plain prompt parse on unsupported / failed_generation
+ * - 429 → brief backoff, then next available model
+ * - 404/decommissioned → next model
+ * - Optional simplified messages after a JSON validation failure
  *
  * @returns {{ ok: true, model: string, parsed: object, note?: string } | { ok: false, error: string, model: string|null }}
  */
-export async function groqChatJson({ messages, timeoutMs = 12000 } = {}) {
+export async function groqChatJson({
+  messages,
+  timeoutMs = 12000,
+  /** Optional alternate messages used after a JSON-validation 400. */
+  simplifiedMessages = null,
+} = {}) {
   const key = groqKey();
   if (!key) return { ok: false, error: 'groq_key_missing', model: null };
 
@@ -246,24 +328,43 @@ export async function groqChatJson({ messages, timeoutMs = 12000 } = {}) {
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   let lastError = null;
   let lastModel = candidates[0];
+  const notes = [];
 
   try {
-    // Primary model + one fallback when the model is missing / decommissioned.
-    const maxModels = Math.min(2, candidates.length);
+    // Try a few models: primary + fallbacks for 404 / 429 / JSON validation.
+    const maxModels = Math.min(4, candidates.length);
 
     for (let m = 0; m < maxModels; m++) {
       const model = candidates[m];
       lastModel = model;
-      let useJsonMode = true;
 
-      for (let modePass = 0; modePass < 2; modePass++) {
+      // Passes: (1) json_object (2) no json_object (3) simplified messages, no json_object
+      const passes = [
+        { useJsonMode: true, msgs: messages, tag: null },
+        { useJsonMode: false, msgs: messages, tag: 'json_mode_fallback' },
+      ];
+      if (simplifiedMessages) {
+        passes.push({
+          useJsonMode: false,
+          msgs: simplifiedMessages,
+          tag: 'simplified_prompt_retry',
+        });
+      }
+
+      let skipModel = false;
+      for (let p = 0; p < passes.length; p++) {
+        if (skipModel) break;
+        const { useJsonMode, msgs, tag } = passes[p];
+        // Skip redundant pass 2 if pass 1 already ran without json mode
+        if (p === 1 && passes[0].useJsonMode === false) continue;
+
         let res;
         let rawText;
         try {
           ({ res, rawText } = await postChatCompletion({
             key,
             model,
-            messages,
+            messages: msgs,
             useJsonMode,
             signal: ctrl.signal,
           }));
@@ -280,51 +381,68 @@ export async function groqChatJson({ messages, timeoutMs = 12000 } = {}) {
           try {
             const errJson = JSON.parse(rawText);
             const msg = errJson?.error?.message || errJson?.message;
-            if (msg) detail = `HTTP ${res.status}: ${String(msg).slice(0, 160)}`;
+            if (msg) detail = `HTTP ${res.status}: ${String(msg).slice(0, 200)}`;
           } catch {
             if (rawText) detail = `HTTP ${res.status}: ${rawText.slice(0, 120)}`;
           }
 
-          if (useJsonMode && isJsonModeUnsupported(res.status, detail)) {
-            useJsonMode = false;
-            continue; // same model, no response_format
+          if (useJsonMode && (isJsonModeUnsupported(res.status, detail) || isJsonValidationError(res.status, detail))) {
+            lastError = `groq_request_failed (${model}): ${detail}`;
+            notes.push(isJsonValidationError(res.status, detail) ? 'json_validation_retry' : 'json_mode_unsupported');
+            continue; // next pass: no response_format / simplified
+          }
+
+          if (isRateLimitError(res.status, detail)) {
+            lastError = `groq_request_failed (${model}): ${detail}`;
+            notes.push('rate_limit_backoff');
+            await sleep(600 + m * 200);
+            skipModel = true; // try next model
+            break;
           }
 
           if (isModelUnavailableError(res.status, detail)) {
             lastError = `groq_request_failed (${model}): ${detail}`;
-            modelsCache = null; // re-list on next warm call
-            break; // next model
+            modelsCache = null;
+            skipModel = true;
+            break;
           }
 
-          return {
-            ok: false,
-            error: `groq_request_failed (${model}): ${detail}`,
-            model,
-          };
+          // Non-retryable for this model — still try next model on 5xx
+          lastError = `groq_request_failed (${model}): ${detail}`;
+          if (res.status >= 500 && m + 1 < maxModels) {
+            skipModel = true;
+            break;
+          }
+          return { ok: false, error: lastError, model };
         }
 
         let data;
         try {
           data = JSON.parse(rawText);
         } catch {
-          return { ok: false, error: 'groq_response_not_json', model };
+          lastError = 'groq_response_not_json';
+          continue;
         }
 
         const text = data.choices?.[0]?.message?.content || '';
         if (!text) {
-          return { ok: false, error: 'groq_empty_content', model };
+          lastError = 'groq_empty_content';
+          continue;
         }
 
         const parsed = extractFirstJsonObject(text);
         if (!parsed || typeof parsed !== 'object') {
-          return { ok: false, error: 'groq_content_json_parse_failed', model };
+          lastError = 'groq_content_json_parse_failed';
+          // Try next pass (plain / simplified) before giving up on this model
+          continue;
         }
 
+        const noteParts = [...notes, tag].filter(Boolean);
         return {
           ok: true,
           model,
           parsed,
-          note: useJsonMode ? null : 'json_mode_fallback',
+          note: noteParts.length ? noteParts.join('; ') : null,
         };
       }
     }

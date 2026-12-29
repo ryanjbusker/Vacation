@@ -29,9 +29,17 @@ import {
   isHardHike,
 } from '../src/lib/scoring.js';
 import { knownPlacePoints } from './classicRoutes.js';
-import { groqChatJson, getAiStatus, resolveGroqModelCandidates, pickBestGroqModel } from './groq.js';
+import {
+  groqChatJson,
+  getAiStatus,
+  resolveGroqModelCandidates,
+  pickBestGroqModel,
+  slimFactsPayload,
+  simplifiedItinerarySystemPrompt,
+} from './groq.js';
 import { isVisitablePoi, inferFocusFromItems, filterVisitableNames } from './poiFilter.js';
 import { needsInterIslandTransfer } from './airports.js';
+import { placeCanonicalKey, placesAreSame } from '../src/lib/placeNames.js';
 
 export { getAiStatus };
 
@@ -209,31 +217,33 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
 }
 
 function itinerarySystemPrompt(dayCount, occasion = null) {
+  // Keep occasion guidance short and ASCII-only — long romantic prose often breaks
+  // Groq json_object validation ("Failed to validate JSON" / failed_generation).
   const occasionLine =
     occasion === 'honeymoon'
-      ? '- Occasion is Honeymoon: favor beach time, sunset lookouts, romantic dinners, spa/resort downtime, and unhurried pacing. Avoid packing the days.'
+      ? '- Occasion: honeymoon. Prefer unhurried beach or sunset stops and one nice dinner tip. Keep tips short.'
       : occasion === 'family'
-        ? '- Occasion is Family: favor easy shared activities, beaches/parks with short transfers, and downtime.'
+        ? '- Occasion: family. Prefer easy shared stops and short transfers. Keep tips short.'
         : occasion === 'adventure'
-          ? '- Occasion is Adventure: favor hikes, water sports, and active days while still using only listed places.'
+          ? '- Occasion: adventure. Prefer active outdoor stops from the lists. Keep tips short.'
           : occasion === 'friends'
-            ? '- Occasion is Friends: mix social nights, beaches or viewpoints, and a couple of active days.'
+            ? '- Occasion: friends. Mix social evenings with beaches or viewpoints from the lists. Keep tips short.'
             : '';
   return `You compose the final day-by-day vacation itinerary from retrieved facts only.
 Rules:
-- Honor userWeights / orderedFocus: heavy hiking or backpacking → trail days; heavy city or sightseeing → museums, neighborhoods, culture; heavy outdoors → scenic/nature days that are not necessarily long hikes; heavy beach → beaches, snorkel/reef, harbour time, sunset spots, and resort/relax blocks.
-- Keep each draft day's focus exactly; fill that day with ideasByFocus items for that focus. The focus label MUST match the items (beach days are not "city").
-- Keep each draft day's pacing. On rest, travel, and light days do not add long hikes. Schedule at most one day hike per day and never two hard hikes (≥10 mi) on consecutive days.
-- Use ONLY place names from allowedPlaces / attractions / dayHikes / ideasByFocus / draft items. Never invent Wikipedia topics, people, sports teams, political offices, pandemics, or "Tourism in X" articles.
+- Honor userWeights / orderedFocus: heavy hiking or backpacking -> trail days; heavy city or sightseeing -> museums and neighborhoods; heavy outdoors -> scenic nature days; heavy beach -> beaches, snorkel/reef, sunset spots (not historic dockyards unless no beach remains).
+- Set each day's focus to match its items (label a dockyard/fort day sightseeing, a beach day beach).
+- Keep each draft day's pacing. On rest, travel, and light days do not add long hikes. At most one day hike per day; never two hard hikes (>=10 mi) on consecutive days.
+- Use ONLY place names from allowedPlaces / attractions / dayHikes / ideasByFocus / draft items. Never invent Wikipedia topics, people, sports teams, political offices, pandemics, or Tourism-in-X articles.
 - Do not invent Camp 1/Camp 2 or landmarks outside the lists.
-- Never borrow trails from another park (e.g. do not use Yosemite's Mist Trail / Glacier Point when the destination is Glacier National Park).
-- Each attraction may appear on at most one day.
-- For city/sightseeing-weighted trips, give each day a distinct theme/neighborhood title.
-- For backpacking days that include a segment, keep start/end/sleep/distance/elevation from that segment; you may improve titles and tips.
-- Transport tips: at most 1 short line using the provided transport blurb / arrivalAirport. Never invent a drive from a mainland hub (JFK, LHR, …) to an island. If a day visits a separate island, include the ferry/flight tip from ferryTips or drop that stop.
+- Never borrow trails from another park.
+- Each place at most once across the whole trip (treat aliases as the same place, e.g. Nelson's Dockyard = Antigua Naval Dockyard).
+- For backpacking days with a segment, keep start/end/sleep/distance from that segment; you may improve titles and tips.
+- Transport tips: at most 1 short line from transport / arrivalAirport. Never invent a drive from a mainland hub (JFK, LHR) to an island.
 ${occasionLine}
-- Return ONLY valid JSON (no markdown): { "days": [ { "day":1, "title":"", "focus":"", "items":[""], "tips":[""] } ] }
-- The "days" array MUST have exactly ${dayCount} entries (day 1..${dayCount}).`;
+- Output MUST be valid JSON only (no markdown fences, no trailing commentary). Use plain ASCII in strings.
+- Schema: {"days":[{"day":1,"title":"","focus":"","items":[""],"tips":[""]}]}
+- The days array MUST have exactly ${dayCount} entries (day 1..${dayCount}).`;
 }
 
 function buildAllowedPlaceKeys(dest = {}) {
@@ -300,6 +310,7 @@ function mergeAiDays(parsed, baseItinerary, dest = {}) {
     });
   }
 
+  const usedPlaces = new Set();
   const itinerary = daysIn.map((d, i) => {
     const base = baseItinerary[i];
     let items = Array.isArray(d.items) && d.items.length ? d.items : base?.items;
@@ -327,6 +338,28 @@ function mergeAiDays(parsed, baseItinerary, dest = {}) {
         title = base.title;
       }
     }
+    // Dedupe places already used on earlier days (including aliases).
+    if (!base?.segment && Array.isArray(items)) {
+      items = items.filter((it) => {
+        if (/^(getting|trailhead|fly into|take a|ferry|sleep:|shower|repack|settle)/i.test(it)) return true;
+        const key = placeCanonicalKey(it);
+        if (!key || key.length < 4) return true;
+        if ([...usedPlaces].some((u) => placesAreSame(u, it) || u === key)) return false;
+        usedPlaces.add(key);
+        return true;
+      });
+      if (!items.length) items = (base?.items || []).filter((it) => {
+        const key = placeCanonicalKey(it);
+        if (!key || [...usedPlaces].some((u) => placesAreSame(u, it) || u === key)) return false;
+        usedPlaces.add(key);
+        return true;
+      });
+    } else if (base?.segment) {
+      for (const part of [base.segment.start, base.segment.end]) {
+        const key = placeCanonicalKey(part);
+        if (key) usedPlaces.add(key);
+      }
+    }
     // Island logistics: if a remaining item is on another island, attach ferry tip
     let tips = Array.isArray(d.tips) ? [...d.tips] : [...(base?.tips || [])];
     for (const it of items || []) {
@@ -335,6 +368,7 @@ function mergeAiDays(parsed, baseItinerary, dest = {}) {
         tips = [ferry.tip, ...tips].slice(0, 4);
       }
     }
+    // Always label the day from its actual stops.
     const focus = inferFocusFromItems(items, base?.focus || d.focus || 'sightseeing');
     const { stops, ...rest } = base || {};
     return {
@@ -346,8 +380,7 @@ function mergeAiDays(parsed, baseItinerary, dest = {}) {
       segment: base?.segment || null,
       route: base?.route || null,
       routeMeta: base?.routeMeta || null,
-      // Prefer base focus when it still matches contents; otherwise realign the label.
-      focus: base?.focus && inferFocusFromItems(items, base.focus) === base.focus ? base.focus : focus,
+      focus,
     };
   });
 
@@ -375,9 +408,17 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
     { role: 'system', content: itinerarySystemPrompt(baseItinerary.length, prefs.occasion) },
     { role: 'user', content: JSON.stringify(facts) },
   ];
+  const simplifiedMessages = [
+    { role: 'system', content: simplifiedItinerarySystemPrompt(baseItinerary.length) },
+    { role: 'user', content: JSON.stringify(slimFactsPayload(facts)) },
+  ];
 
   if (useGroq) {
-    const result = await groqChatJson({ messages, timeoutMs: aiTimeoutMs });
+    const result = await groqChatJson({
+      messages,
+      simplifiedMessages,
+      timeoutMs: aiTimeoutMs,
+    });
     if (!result.ok) {
       return { itinerary: null, error: result.error, model: result.model };
     }

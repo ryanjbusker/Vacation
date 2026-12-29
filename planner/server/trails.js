@@ -952,9 +952,10 @@ export function buildGroundedIdeas(dest, features, routes) {
   };
   const cityList = guide?.city || pick(/museum|market|gallery|district|quarter|old town|street|neighbo|plaza|square|night|food|caf|village|harbour|harbor|dockyard/i, sightList);
   const outdoorList = guide?.outdoors || pick(/lake|park|garden|river|falls|meadow|beach|grove|forest|island|cove|canyon|view|lookout|heights|drive/i, sightList.slice(0, 8));
+  // Beach bucket: real beaches / snorkel sites only — not historic dockyards or harbours.
   const beachList = pick(
-    /beach|bay|reef|snorkel|cove|harbour|harbor|marina|catamaran|stingray|dockyard/i,
-    outdoorList.filter((s) => /beach|bay|reef|harbour|harbor|marina|heights|lookout/i.test(s)),
+    /beach|reef|snorkel|stingray|cove|catamaran|(half moon|darkwood|galleon)\s*bay/i,
+    outdoorList.filter((s) => /beach|reef|snorkel|stingray|cove/i.test(s)),
   );
   // Enrich beach list with OSM beaches tagged as such
   for (const [n, m] of Object.entries(meta)) {
@@ -978,7 +979,9 @@ export function buildGroundedIdeas(dest, features, routes) {
       outdoors: outdoorList.length ? outdoorList : beachList,
       city: cityList,
       backpacking: hikeList.slice(0, 2),
-      beach: beachList.length ? beachList : outdoorList.filter((s) => /beach|bay|reef|harbour|lookout|heights/i.test(s)),
+      beach: beachList.length
+        ? beachList
+        : outdoorList.filter((s) => /beach|reef|snorkel|stingray|cove/i.test(s)),
     },
     noVerifiedRouteNote: null,
   };
