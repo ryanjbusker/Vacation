@@ -43,8 +43,11 @@ export async function resolveRoadTripTowns(home, dest, route) {
     }
 
     const hint = nearestRoadTownHint(sample, home, dest, { used });
-    // Prefer a known worthwhile town when reverse geocode is a county/highway label
-    if (hint && (!town || /county|township|precinct|highway|interstate/i.test(town.name))) {
+    // Prefer a known worthwhile town when reverse geocode is thin or a county/highway label
+    const townIsWeak =
+      !town ||
+      /county|township|precinct|parish|highway|interstate|unincorporated/i.test(town.name || '');
+    if (hint && townIsWeak) {
       town = {
         name: hint.name,
         lat: hint.lat,

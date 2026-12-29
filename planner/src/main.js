@@ -739,7 +739,9 @@ function renderResults() {
           <p>${results.length} matches for your weights, budget, and ${state.prefs.nights}-night / ${days}-day trip. Costs are estimates.
           ${
             meta
-              ? ` <span class="meta-pill">${meta.liveCount || liveN} live · ${meta.curatedCount ?? '—'} curated seed</span>`
+              ? meta.travelMode === 'drive'
+                ? ` <span class="meta-pill">${meta.total || results.length} within ${escapeHtml(String(meta.maxDriveHours || state.prefs.maxDriveHours))}h of ${escapeHtml(meta.homeLabel || state.prefs.home?.label || 'home')}</span>`
+                : ` <span class="meta-pill">${meta.liveCount ?? liveN} live · ${meta.curatedCount ?? '—'} curated seed</span>`
               : ''
           }
           </p>

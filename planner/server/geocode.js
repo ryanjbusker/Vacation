@@ -110,17 +110,20 @@ export async function reverseGeocode(lat, lon, { timeoutMs = 8000 } = {}) {
   try {
     const data = await nominatimFetch(url, timeoutMs);
     const addr = data?.address || {};
+    // Prefer real settlements — skip county/highway labels (agents treat those as bad stop towns).
     const name =
       addr.city ||
       addr.town ||
       addr.village ||
       addr.hamlet ||
       addr.municipality ||
-      addr.county ||
-      data?.name ||
+      addr.suburb ||
       null;
     const state = addr.state || addr.region || '';
-    const label = name ? (state ? `${name}, ${state}` : name) : data?.display_name?.split(',').slice(0, 2).join(',').trim();
+    let label = name ? (state ? `${name}, ${state}` : name) : null;
+    if (!label && data?.name && !/county|township|precinct|parish|highway|interstate/i.test(data.name)) {
+      label = state ? `${data.name}, ${state}` : data.name;
+    }
     const out = label
       ? { name: label, lat: Number(lat), lon: Number(lon), raw: name, state }
       : null;
@@ -172,8 +175,15 @@ export const ROAD_TOWN_HINTS = [
   { name: 'Abilene, TX', lat: 32.4487, lon: -99.7331, tip: 'West Texas overnight option' },
   { name: 'Colorado Springs, CO', lat: 38.8339, lon: -104.8214, tip: 'Front Range overnight' },
   { name: 'Pueblo, CO', lat: 38.2544, lon: -104.6091, tip: 'I-25 corridor stop' },
+  { name: 'Trinidad, CO', lat: 37.1695, lon: -104.5005, tip: 'I-25 Raton Pass gateway' },
+  { name: 'Raton, NM', lat: 36.9034, lon: -104.4392, tip: 'Raton Pass overnight' },
   { name: 'Santa Fe, NM', lat: 35.687, lon: -105.9378, tip: 'Plaza town overnight' },
+  { name: 'Albuquerque, NM', lat: 35.0844, lon: -106.6504, tip: 'I-25 / I-40 hub' },
+  { name: 'Santa Rosa, NM', lat: 34.9387, lon: -104.6825, tip: 'I-40 Route 66 stop' },
+  { name: 'Roswell, NM', lat: 33.3943, lon: -104.523, tip: 'US-285 overnight toward Big Bend' },
+  { name: 'Carlsbad, NM', lat: 32.4207, lon: -104.2288, tip: 'Caverns Highway overnight' },
   { name: 'Amarillo, TX', lat: 35.222, lon: -101.8313, tip: 'Panhandle overnight' },
+  { name: 'Lubbock, TX', lat: 33.5779, lon: -101.8552, tip: 'South Plains overnight' },
   { name: 'Oklahoma City, OK', lat: 35.4676, lon: -97.5164, tip: 'I-40 corridor stop' },
   { name: 'Dallas, TX', lat: 32.7767, lon: -96.797, tip: 'Metroplex break' },
   { name: 'Houston, TX', lat: 29.7604, lon: -95.3698, tip: 'Gulf Coast metro stop' },
@@ -203,7 +213,7 @@ export function nearestRoadTownHint(point, home, dest, { used = new Set() } = {}
       best = t;
     }
   }
-  return best && bestScore < 80 ? best : null;
+  return best && bestScore < 140 ? best : null;
 }
 
 export async function handleGeocodeRequest(body = {}) {
