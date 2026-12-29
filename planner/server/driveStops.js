@@ -81,9 +81,21 @@ export async function resolveRoadTripTowns(home, dest, route) {
 export async function handleDriveStopsRequest(body = {}) {
   const home = body.home;
   const dest = body.dest || body.destination;
-  const route = body.route;
+  let route = body.route || {};
   if (!home?.lat || !dest?.lat) {
     return { error: 'Missing home or destination coordinates', towns: [], stops: [] };
+  }
+  // Client usually passes OSRM geometry; if missing, fetch it server-side.
+  if (!route?.durationHours || !route?.geometry) {
+    try {
+      const { fetchDriveRoute } = await import('../src/lib/drive.js');
+      const drive = await fetchDriveRoute(home, dest, { timeoutMs: 12000 });
+      if (drive?.ok && drive.route) {
+        route = { ...drive.route, ...route };
+      }
+    } catch (err) {
+      console.warn('drive-stops OSRM fetch failed', err.message);
+    }
   }
   return resolveRoadTripTowns(home, dest, route || {});
 }

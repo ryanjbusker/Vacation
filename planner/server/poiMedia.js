@@ -89,15 +89,23 @@ export async function fetchWikipediaMedia(titles, { timeoutMs = 10000 } = {}) {
 
 function mapKindToExplore(kind = '', name = '') {
   const blob = `${kind} ${name}`.toLowerCase();
-  if (/beach|bay|cove/.test(blob)) return 'beach';
-  if (/restaurant|cafe|café|marketplace|bakery|food/.test(blob)) return 'food';
-  if (/bar|pub|nightclub|nightlife/.test(blob)) return 'nightlife';
-  if (/marina|snorkel|dive|kayak|reef|aquarium|water/.test(blob)) return 'water';
-  if (/boat|tour|cruise|catamaran|excursion/.test(blob)) return 'tour';
-  if (/trail|hike/.test(blob)) return 'trail';
-  if (/park|garden|nature|viewpoint|lookout/.test(blob)) return 'outdoors';
-  if (/fort|dockyard|museum|ruin|historic|monument|plantation/.test(blob)) return 'sight';
-  return kind || 'sight';
+  // Historic forts / dockyards before substring "bar" (Barrington) or "bay" restaurants.
+  if (/\b(fort|dockyard|museum|ruin|historic|monument|plantation|castle|palace|cathedral)\b/.test(blob)) {
+    return 'sight';
+  }
+  if (/\b(restaurant|cafe|café|marketplace|bakery|food|dining)\b/.test(blob)) return 'food';
+  if (/\b(nightclub|nightlife|pub|biergarten)\b/.test(blob) || /(^|[\s&])bars?\b/.test(blob)) {
+    return 'nightlife';
+  }
+  if (/\b(beach|cove)\b/.test(blob) || (/\bbay\b/.test(blob) && !/\brestaurant/.test(blob))) return 'beach';
+  if (/\b(marina|snorkel|dive|kayak|reef|aquarium|water)\b/.test(blob)) return 'water';
+  if (/\b(boat|tour|cruise|catamaran|excursion|zip\s*line)\b/.test(blob)) return 'tour';
+  if (/\b(trail|hike)\b/.test(blob)) return 'trail';
+  if (/\b(park|garden|nature|viewpoint|lookout)\b/.test(blob)) return 'outdoors';
+  if (['food', 'nightlife', 'beach', 'water', 'tour', 'trail', 'outdoors', 'sight'].includes(kind)) {
+    return kind;
+  }
+  return 'sight';
 }
 
 /**
@@ -111,38 +119,52 @@ export async function enrichAttractionMedia(attractionMeta = {}, { placeName = '
   // Prefer "Name, Place" for disambiguation on Wikipedia
   const titled = titles.map((n) => (placeName ? `${n}, ${placeName.split(/&|,/)[0].trim()}` : n));
   const mediaByTitle = await fetchWikipediaMedia([...titles, ...titled].slice(0, 24));
+  const placeShort = placeName.split(/&|,/)[0].trim();
 
-  const out = {};
-  let geocodeBudget = 8;
-  let commonsBudget = 10;
-  for (const [name, info] of entries) {
-    const placeShort = placeName.split(/&|,/)[0].trim();
-    const media =
-      mediaByTitle[name] ||
-      mediaByTitle[`${name}, ${placeShort}`] ||
-      {};
-    let lat = info.lat ?? points[name]?.lat ?? null;
-    let lon = info.lon ?? points[name]?.lon ?? null;
+  // Parallelize geocode + commons fallbacks (bounded) so Netlify stays under the enrich budget.
+  const needGeo = entries
+    .filter(([name, info]) => (info.lat ?? points[name]?.lat) == null || (info.lon ?? points[name]?.lon) == null)
+    .slice(0, 6);
+  const needCommons = entries
+    .filter(([name, info]) => {
+      const media = mediaByTitle[name] || mediaByTitle[`${name}, ${placeShort}`] || {};
+      return !(info.image || media.image);
+    })
+    .slice(0, 8);
 
-    if ((lat == null || lon == null) && geocodeBudget > 0) {
-      geocodeBudget -= 1;
+  const geoResults = await Promise.all(
+    needGeo.map(async ([name]) => {
       try {
-        const geo = await geocodePlace(`${name}, ${placeShort || placeName}`);
+        const geo = await geocodePlace(`${name}, ${placeShort || placeName}`, { timeoutMs: 4500 });
         if (geo?.source === 'nominatim' && geo.lat != null) {
-          lat = geo.lat;
-          lon = geo.lon;
+          return [name, { lat: geo.lat, lon: geo.lon }];
         }
       } catch {
         /* ignore */
       }
-    }
+      return [name, null];
+    }),
+  );
+  const geoByName = Object.fromEntries(geoResults.filter(([, v]) => v));
 
-    let image = info.image || media.image || null;
-    if (!image && commonsBudget > 0) {
-      commonsBudget -= 1;
-      image = await commonsThumb(`${name} ${placeShort}`.trim());
-    }
+  const commonsResults = await Promise.all(
+    needCommons.map(async ([name]) => {
+      const url = await commonsThumb(`${name} ${placeShort}`.trim());
+      return [name, url];
+    }),
+  );
+  const commonsByName = Object.fromEntries(commonsResults.filter(([, v]) => v));
 
+  const out = {};
+  for (const [name, info] of entries) {
+    const media =
+      mediaByTitle[name] ||
+      mediaByTitle[`${name}, ${placeShort}`] ||
+      {};
+    const geo = geoByName[name];
+    const lat = info.lat ?? points[name]?.lat ?? geo?.lat ?? null;
+    const lon = info.lon ?? points[name]?.lon ?? geo?.lon ?? null;
+    const image = info.image || media.image || commonsByName[name] || null;
     const kind = mapKindToExplore(info.kind || info.category, name);
     out[name] = {
       ...info,

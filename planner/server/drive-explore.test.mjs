@@ -25,6 +25,7 @@ import {
   orderByNearestNeighbor,
   filterCardsByWeights,
   filterCardsByCategory,
+  normalizeCategory,
 } from '../src/lib/explore.js';
 import { inferDayFocus, estimateTripCost, placesNearEachOther, tripDayCount } from '../src/lib/scoring.js';
 import { DESTINATIONS } from '../src/data/destinations.js';
@@ -206,8 +207,12 @@ const antiguaGuatemala = {
   assert.ok(water.length >= 1);
   const tours = filterCardsByCategory(cards, 'tour');
   assert.ok(tours.length >= 1);
+  assert.ok(filterCardsByCategory(cards, 'tours').length >= 1, 'tours alias chip');
   const filtered = filterCardsByWeights(cards, { beach: 80, hiking: 0, city: 0, sightseeing: 0 });
   assert.ok(filtered.every((c) => c.category === 'beach' || c.category === 'water'));
+  // "Barrington" must not become nightlife via substring "bar"
+  assert.equal(normalizeCategory('Fort Barrington'), 'sight');
+  assert.equal(normalizeCategory("Dan's Bar & Grill"), 'nightlife');
   console.log('ok: 300m dedupe, explore photos/descriptions, weight+chip filters');
 }
 

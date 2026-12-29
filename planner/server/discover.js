@@ -45,6 +45,7 @@ import { discoverDriveCandidates } from './nearby.js';
 import { DEFAULT_HOME, withinMaxDriveHours } from '../src/lib/drive.js';
 import { dedupeByProximity } from '../src/lib/explore.js';
 import { enrichAttractionMedia } from './poiMedia.js';
+import { resolveArrivalAirport } from './airports.js';
 
 export { getAiStatus };
 
@@ -536,13 +537,21 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
   let dest = destination;
   let features = null;
 
+  // Airport resolve is curated/fast — always race it so Explore/flight tips survive slow OSM.
+  const airportPromise = dest?.live
+    ? resolveArrivalAirport(dest, { timeoutMs: 5000 }).catch(() => null)
+    : Promise.resolve(null);
+
   if (dest?.live) {
     // Cap enrichment so Groq still has budget inside Netlify's ~26–30s limit.
+    // Without AI keys, spend more of the budget on OSM/Wikipedia so Explore cards populate.
+    const hasAi = Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY);
+    const enrichBudgetMs = hasAi ? 12000 : 22000;
     const enrich = enrichDestinationWithTrails(dest, nights);
     let timer;
     const timed = await Promise.race([
       enrich.then((v) => ({ ok: true, v })),
-      new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false }), 10000); }),
+      new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false }), enrichBudgetMs); }),
     ]);
     clearTimeout(timer);
     if (timed.ok) {
@@ -557,8 +566,11 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
     const points = knownPlacePoints(dest.name, dest);
     if (Object.keys(points).length) dest = { ...dest, placePoints: points };
   }
+  const fastAirport = await airportPromise;
   if (features?.arrivalAirport && !dest.arrivalAirport) {
     dest = { ...dest, arrivalAirport: features.arrivalAirport };
+  } else if (fastAirport && !dest.arrivalAirport) {
+    dest = { ...dest, arrivalAirport: fastAirport };
   }
   if (features?.transport && !dest.transportBlurb) {
     dest = { ...dest, transportBlurb: features.transport };

@@ -287,12 +287,19 @@ out tags center 80;
           : tags.tourism === 'viewpoint'
             ? 'viewpoint'
             : tags.tourism || tags.historic || tags.leisure || tags.amenity || tags.sport || 'attraction';
-      if (/restaurant|cafe|marketplace|bakery/i.test(String(tags.amenity || ''))) kind = 'food';
-      if (/bar|pub|nightclub|biergarten/i.test(String(tags.amenity || ''))) kind = 'nightlife';
+      if (/\b(restaurant|cafe|marketplace|bakery)\b/i.test(String(tags.amenity || ''))) kind = 'food';
+      // Only explicit drink/nightlife amenities — not substring "bar" inside names like Barrington.
+      if (/\b(pub|nightclub|biergarten)\b/i.test(String(tags.amenity || '')) || tags.amenity === 'bar') {
+        kind = 'nightlife';
+      }
       if (/marina|aquarium|water_park|scuba|surfing|sailing/i.test(`${tags.leisure || ''} ${tags.tourism || ''} ${tags.sport || ''}`)) {
         kind = 'water';
       }
-      if (/boat|tour|excursion/i.test(`${n} ${tags.tourism || ''} ${tags.shop || ''}`)) kind = 'tour';
+      if (/\b(boat|tour|excursion)\b/i.test(`${n} ${tags.tourism || ''} ${tags.shop || ''}`)) kind = 'tour';
+      // Historic forts/castles stay sights even if another tag raced first.
+      if (/\b(fort|castle|ruins|monument|archaeological_site)\b/i.test(String(tags.historic || ''))) {
+        kind = 'sight';
+      }
       attractions.push({
         source: 'osm',
         name: n,

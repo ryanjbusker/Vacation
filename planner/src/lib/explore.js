@@ -17,15 +17,24 @@ const CATEGORY_ALIASES = {
 
 export function normalizeCategory(raw = '') {
   const s = String(raw).toLowerCase();
-  for (const [cat, keys] of Object.entries(CATEGORY_ALIASES)) {
-    if (keys.some((k) => s.includes(k))) return cat;
+  // Historic / named sights before short tokens like "bar" inside Barrington.
+  if (/\b(fort|dockyard|castle|palace|cathedral|plantation|museum|monument|ruin)\b/.test(s)) {
+    return 'sight';
   }
-  if (/\b(fort|dockyard|castle|palace|cathedral|plantation)\b/.test(s)) return 'sight';
-  if (/\bbeach|cove|bay\b/.test(s)) return 'beach';
-  if (/\b(restaurant|cafe|café|market)\b/.test(s)) return 'food';
-  if (/\b(bar|pub|nightclub|nightlife)\b/.test(s)) return 'nightlife';
-  if (/\b(boat|tour|cruise|catamaran)\b/.test(s)) return 'tour';
-  if (/\b(marina|snorkel|dive|kayak|reef)\b/.test(s)) return 'water';
+  if (/\b(restaurant|cafe|café|marketplace|bakery|dining|cuisine)\b/.test(s)) return 'food';
+  if (/\b(nightclub|nightlife|pub|biergarten)\b/.test(s) || /(^|[\s&])bars?\b/.test(s)) {
+    return 'nightlife';
+  }
+  if (/\b(beach|cove)\b/.test(s) || (/\bbay\b/.test(s) && !/\brestaurant/.test(s))) return 'beach';
+  if (/\b(marina|snorkel|dive|kayak|reef|aquarium)\b/.test(s)) return 'water';
+  if (/\b(boat|tour|cruise|catamaran|excursion|zip\s*line)\b/.test(s)) return 'tour';
+  if (/\b(trail|hike|hiking|trek|path)\b/.test(s)) return 'trail';
+  if (/\b(park|garden|nature|viewpoint|lookout|outdoors|wildlife|reserve)\b/.test(s)) return 'outdoors';
+  for (const [cat, keys] of Object.entries(CATEGORY_ALIASES)) {
+    if (keys.some((k) => (k.length <= 3 ? new RegExp(`\\b${k}\\b`, 'i').test(s) : s.includes(k)))) {
+      return cat;
+    }
+  }
   return 'sight';
 }
 
@@ -145,9 +154,14 @@ export function filterCardsByCategory(cards, category = 'all') {
   if (category === 'water') {
     return (cards || []).filter((c) => c.category === 'water' || c.category === 'beach');
   }
-  if (category === 'tour') {
+  if (category === 'tour' || category === 'tours') {
     return (cards || []).filter(
       (c) => c.category === 'tour' || /\b(tour|cruise|catamaran|boat|zip\s*line|excursion)\b/i.test(c.name),
+    );
+  }
+  if (category === 'nightlife') {
+    return (cards || []).filter(
+      (c) => c.category === 'nightlife' || /(^|[\s&])bars?\b|\b(pub|nightclub|nightlife)\b/i.test(c.name),
     );
   }
   return (cards || []).filter((c) => c.category === category);
