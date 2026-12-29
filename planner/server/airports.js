@@ -10,7 +10,8 @@ import { haversineMi } from './osm.js';
 /** Curated IATA for islands / parks where Wikidata may be slow or ambiguous. */
 export const CURATED_ARRIVAL_AIRPORTS = [
   {
-    re: /\bantigua|\bbarbuda\b/i,
+    // Caribbean Antigua & Barbuda only — not Antigua Guatemala
+    re: /\bantigua and barbuda\b|\bbarbuda\b|(?:\bantigua\b(?![^\n]{0,40}\bguatemala\b))/i,
     code: 'ANU',
     name: 'V. C. Bird International Airport',
     lat: 17.1367,
@@ -18,12 +19,20 @@ export const CURATED_ARRIVAL_AIRPORTS = [
     island: true,
   },
   {
-    re: /\bst\.?\s*john'?s\b.*antigua|english harbour/i,
+    re: /\bst\.?\s*john'?s\b.*(?:antigua and barbuda|antigua)|english harbour/i,
     code: 'ANU',
     name: 'V. C. Bird International Airport',
     lat: 17.1367,
     lon: -61.7931,
     island: true,
+  },
+  {
+    re: /\bantigua guatemala\b|\bguatemala\b.*\bantigua\b/i,
+    code: 'GUA',
+    name: 'La Aurora International Airport (GUA)',
+    lat: 14.5833,
+    lon: -90.5275,
+    island: false,
   },
   {
     re: /\bbarbados|\bbridgetown\b/i,
@@ -310,9 +319,10 @@ export async function resolveArrivalAirport(dest, { timeoutMs = 8000 } = {}) {
 
   const best = candidates[0];
   if (best) {
-    const island = /\bisland|archipelago|caribbean|antigua|barbuda|hawaii|maldives/i.test(
-      `${dest?.name || ''} ${dest?.region || ''} ${dest?.extract || ''}`,
-    );
+    const blob = `${dest?.name || ''} ${dest?.region || ''} ${dest?.extract || ''}`;
+    const island =
+      /\bisland|archipelago|caribbean|barbuda|hawaii|maldives/i.test(blob) ||
+      (/\bantigua\b/i.test(blob) && !/\bguatemala\b/i.test(blob));
     return {
       ...best,
       island,

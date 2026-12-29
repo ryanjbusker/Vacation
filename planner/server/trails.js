@@ -136,8 +136,13 @@ function placeRelevanceTokens(placeName) {
 }
 
 function isCoastalPlace(placeName = '') {
-  return /\b(antigua|barbuda|barbados|jamaica|caribbean|island|archipelago|beach|coast|maldives|hawaii|fiji|bahamas)\b/i.test(
-    placeName,
+  const s = String(placeName || '');
+  if (/\bguatemala\b/i.test(s)) return false;
+  return (
+    /\b(antigua and barbuda|barbuda|barbados|jamaica|caribbean|island|archipelago|beach|coast|maldives|hawaii|fiji|bahamas)\b/i.test(
+      s,
+    ) ||
+    (/\bantigua\b/i.test(s) && !/\bguatemala\b/i.test(s))
   );
 }
 
@@ -596,6 +601,8 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
       lat: extra.lat ?? nameOrObj?.lat ?? null,
       lon: extra.lon ?? nameOrObj?.lon ?? null,
       kind: extra.kind || nameOrObj?.kind || 'attraction',
+      description: extra.description || nameOrObj?.description || null,
+      image: extra.image || nameOrObj?.image || null,
       interIsland: ferry.needed ? ferry.tip : null,
       source: extra.source || nameOrObj?.source || 'mixed',
     });
@@ -608,7 +615,9 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
     pushAttr(x.name, { source: 'wikipedia' });
   }
 
-  const preferMainIsland = /\bantigua and barbuda\b|\bantigua\b/i.test(name);
+  const preferMainIsland =
+    /\bantigua and barbuda\b/i.test(name) ||
+    (/\bantigua\b/i.test(name) && !/\bguatemala\b/i.test(name));
   const deduped = [];
   const seenAttr = new Set();
   const foldAttr = (n) =>

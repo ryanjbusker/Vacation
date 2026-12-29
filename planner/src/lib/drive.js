@@ -29,6 +29,13 @@ function haversineMi(a, b) {
   return R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
 }
 
+/** Caribbean Antigua & Barbuda — not Antigua Guatemala. */
+export function isCaribbeanAntigua(blob = '') {
+  const s = String(blob).toLowerCase();
+  if (/\bguatemala\b/.test(s)) return false;
+  return /\bantigua and barbuda\b/.test(s) || (/\bbarbuda\b/.test(s) && !/\bguatemala\b/.test(s));
+}
+
 /**
  * Overseas / island destinations that cannot be driven from the US mainland.
  */
@@ -36,8 +43,17 @@ export function isNotDrivable(dest, home = DEFAULT_HOME) {
   if (!dest) return { ok: false, reason: 'No destination selected.' };
   const blob = `${dest.name || ''} ${dest.region || ''} ${dest.country || ''} ${dest.kind || ''} ${dest.extract || ''}`.toLowerCase();
 
+  // Antigua Guatemala is inland Central America — drivable with effort, but still INTL.
+  if (/\bguatemala\b/.test(blob) && /\bantigua\b/.test(blob)) {
+    if (dest.country === 'INTL' || dest.country === 'International') {
+      return {
+        ok: false,
+        reason: `${dest.name} is in Central America — treat this as a fly trip from ${home.label || 'home'} (or plan a long international drive separately).`,
+      };
+    }
+  }
+
   if (dest.country === 'INTL' || dest.country === 'International') {
-    // Contiguous Canada/Mexico can be driven; islands and overseas cannot.
     if (/\b(canada|mexico|ontario|quebec|alberta|british columbia|baja|sonora)\b/.test(blob)) {
       return { ok: true, reason: null };
     }
@@ -48,10 +64,19 @@ export function isNotDrivable(dest, home = DEFAULT_HOME) {
   }
 
   if (
-    /\b(antigua|barbuda|barbados|jamaica|bahamas|hawaii|hawaii|caribbean|archipelago|maldives|fiji|puerto rico|usvi|virgin islands|guam|samoa)\b/.test(
+    isCaribbeanAntigua(blob) ||
+    /\b(barbados|jamaica|bahamas|hawaii|caribbean|archipelago|maldives|fiji|puerto rico|usvi|virgin islands|guam|samoa)\b/.test(
       blob,
     )
   ) {
+    return {
+      ok: false,
+      reason: `${dest.name} is an island destination — driving from ${home.label || 'home'} isn't possible. Fly into the local airport instead.`,
+    };
+  }
+
+  // Bare "Antigua" without Guatemala → Caribbean island
+  if (/\bantigua\b/.test(blob) && !/\bguatemala\b/.test(blob) && (dest.kind === 'island' || /\bcaribbean|barbuda\b/.test(blob))) {
     return {
       ok: false,
       reason: `${dest.name} is an island destination — driving from ${home.label || 'home'} isn't possible. Fly into the local airport instead.`,
@@ -62,7 +87,6 @@ export function isNotDrivable(dest, home = DEFAULT_HOME) {
     return { ok: false, reason: 'No map coordinates for this place — cannot estimate a drive.' };
   }
 
-  // Alaska / Hawaii US edge cases
   if (/\balaska\b/.test(blob) && home.lat < 50) {
     return {
       ok: false,
@@ -86,10 +110,6 @@ export function estimateFuelCost(distanceMi, { mpg = DEFAULT_MPG, gasPrice = DEF
   };
 }
 
-/**
- * Overnight stops for a one-way drive over ~9–10 hours.
- * Returns count of nights on the road (each way).
- */
 export function overnightStopsForHours(hoursOneWay) {
   const h = Math.max(0, Number(hoursOneWay) || 0);
   if (h <= DRIVE_OVERNIGHT_HOURS) return { nights: 0, stops: [] };
@@ -106,7 +126,6 @@ export function overnightStopsForHours(hoursOneWay) {
   return { nights, stops };
 }
 
-/** Straight-line × 1.25 fallback when OSRM is unavailable. */
 export function estimateDriveFallback(home, dest) {
   const straight = haversineMi(home, dest);
   if (straight == null) return null;
@@ -131,9 +150,9 @@ export function formatDriveDuration(hours) {
 }
 
 /**
- * Query public OSRM for driving route. Falls back to estimateDriveFallback.
+ * Query public OSRM for driving route (with simplified GeoJSON geometry).
  */
-export async function fetchDriveRoute(home, dest, { timeoutMs = 8000 } = {}) {
+export async function fetchDriveRoute(home, dest, { timeoutMs = 10000 } = {}) {
   const check = isNotDrivable(dest, home);
   if (!check.ok) {
     return { ok: false, notDrivable: true, reason: check.reason, route: null };
@@ -147,7 +166,7 @@ export async function fetchDriveRoute(home, dest, { timeoutMs = 8000 } = {}) {
   try {
     const url =
       `https://router.project-osrm.org/route/v1/driving/` +
-      `${home.lon},${home.lat};${dest.lon},${dest.lat}?overview=false&alternatives=false`;
+      `${home.lon},${home.lat};${dest.lon},${dest.lat}?overview=simplified&geometries=geojson&alternatives=false`;
     const res = await fetch(url, {
       signal: ctrl.signal,
       headers: { Accept: 'application/json' },
@@ -167,7 +186,7 @@ export async function fetchDriveRoute(home, dest, { timeoutMs = 8000 } = {}) {
         durationHours,
         durationText: formatDriveDuration(durationHours),
         source: 'osrm',
-        geometry: null,
+        geometry: route.geometry || null,
       },
     };
   } catch {
@@ -181,9 +200,6 @@ export async function fetchDriveRoute(home, dest, { timeoutMs = 8000 } = {}) {
   }
 }
 
-/**
- * Full round-trip drive cost breakdown for a trip.
- */
 export function estimateDriveTripCost(dest, nights, opts = {}) {
   const home = opts.home || DEFAULT_HOME;
   const oneWay = opts.route || estimateDriveFallback(home, dest);
@@ -196,7 +212,6 @@ export function estimateDriveTripCost(dest, nights, opts = {}) {
     gasPrice: opts.gasPrice ?? DEFAULT_GAS_PRICE,
   });
   const overnight = overnightStopsForHours(oneWay.durationHours);
-  // Round-trip overnight lodging on the road (both directions)
   const overnightLodging = overnight.nights * 2 * (opts.overnightNightly || 110);
   const lodging = (Number(dest.nightlyLodging) || 0) * Math.max(1, Number(nights) || 1);
   const days = Math.max(1, Number(nights) || 1) + 1;
@@ -233,53 +248,88 @@ export function estimateDriveTripCost(dest, nights, opts = {}) {
 }
 
 /**
- * Suggest a few road-trip waypoints for long US drives (name + approx coords).
- * Deterministic midpoints — not a live POI search.
+ * Build road-trip stop suggestions from OSRM geometry samples + optional reverse-geocoded towns.
+ * `towns` is an array of { name, lat, lon, tip? } aligned with overnight fractions.
  */
-export function suggestRoadTripStops(home, dest, hoursOneWay) {
-  if (!home || !dest || hoursOneWay < DRIVE_OVERNIGHT_HOURS) return [];
+export function suggestRoadTripStops(home, dest, hoursOneWay, { geometry = null, towns = [] } = {}) {
+  if (!home || !dest || hoursOneWay < DRIVE_OVERNIGHT_HOURS * 0.85) return [];
+  const overnight = overnightStopsForHours(hoursOneWay);
+  const n = Math.max(overnight.nights, hoursOneWay >= 16 ? 2 : 1);
   const stops = [];
-  const n = hoursOneWay >= 16 ? 2 : 1;
   for (let i = 1; i <= n; i++) {
     const t = i / (n + 1);
+    const town = towns[i - 1];
+    let lat = town?.lat;
+    let lon = town?.lon;
+    if ((lat == null || lon == null) && geometry?.coordinates?.length) {
+      const coords = geometry.coordinates;
+      const idx = Math.min(coords.length - 1, Math.round(t * (coords.length - 1)));
+      lon = coords[idx][0];
+      lat = coords[idx][1];
+    }
+    if (lat == null || lon == null) {
+      lat = home.lat + (dest.lat - home.lat) * t;
+      lon = home.lon + (dest.lon - home.lon) * t;
+    }
     stops.push({
-      name: i === 1 ? 'Scenic highway stop' : 'Second overnight town',
-      lat: home.lat + (dest.lat - home.lat) * t,
-      lon: home.lon + (dest.lon - home.lon) * t,
+      name: town?.name || `Highway stop ${i}`,
+      lat,
+      lon,
       kind: 'roadtrip',
       category: 'drive',
-      description: `Stretch-and-fuel stop about ${Math.round(t * 100)}% of the way to ${dest.name}.`,
-      durationHours: 1,
+      description: town?.tip || `Stop about ${Math.round(t * 100)}% of the way to ${dest.name}.`,
+      tip: town?.tip || null,
+      durationHours: overnight.nights ? 10 : 1,
+      fractionAlong: t,
     });
   }
   return stops;
 }
 
 /**
- * Prepend/append drive days to a destination itinerary.
+ * Replace first and last days of an itinerary with drive-out / drive-home.
+ * Keeps total length = nights+1 (does NOT append extra days).
  */
 export function wrapItineraryWithDriveDays(itinerary, dest, driveCost, roadStops = []) {
   const days = [...(itinerary || [])];
+  if (!days.length) {
+    days.push({
+      day: 1,
+      title: `Explore ${dest?.name || 'destination'}`,
+      focus: 'outdoors',
+      items: [],
+      tips: [],
+      pacing: 'normal',
+    });
+  }
   const place = (dest?.name || 'destination').split(/&|,/)[0].trim();
   const outHours = driveCost?.durationHours || 0;
   const overnight = overnightStopsForHours(outHours);
+  const stopNames = roadStops.slice(0, 2).map((s) => s.name);
   const driveOutItems = [
     `Drive from ${driveCost?.homeLabel || 'home'} (~${driveCost?.durationText || '?'}, ${driveCost?.oneWayMi || '?'} mi).`,
     overnight.nights
-      ? `Plan ${overnight.nights} overnight stop${overnight.nights > 1 ? 's' : ''} — this leg is ~${driveCost?.durationText || `${Math.round(outHours)} hr`}, over the ~${DRIVE_OVERNIGHT_HOURS}-hour same-day comfort limit.`
+      ? `Overnight in ${stopNames[0] || 'a highway town'} — this leg is ~${driveCost?.durationText || `${Math.round(outHours)} hr`} (over ~${DRIVE_OVERNIGHT_HOURS}h same-day comfort).`
       : 'Same-day arrival if you leave early.',
-    ...roadStops.slice(0, 2).map((s) => s.name),
-  ];
+    ...stopNames.map((n, i) => (i === 0 && overnight.nights ? `Overnight stop: ${n}` : `Road stop: ${n}`)),
+    ...(days[0]?.items || []).filter((it) => !/^(arrive|fly|settle|getting)/i.test(String(it))).slice(0, 1),
+  ].filter(Boolean);
+
+  const lastIdx = days.length - 1;
   const driveBackItems = [
     `Drive home (~${driveCost?.durationText || '?'}, ${driveCost?.oneWayMi || '?'} mi).`,
-    overnight.nights ? 'Mirror your outbound overnight plan on the return.' : 'Leave with buffer for traffic.',
-  ];
+    overnight.nights
+      ? `Mirror your outbound overnight (${stopNames[0] || 'highway town'}) on the return.`
+      : 'Leave with buffer for traffic.',
+    ...(days[lastIdx]?.items || []).filter((it) => !/^(depart|fly|drive home)/i.test(String(it))).slice(0, 1),
+  ].filter(Boolean);
 
   const driveOut = {
+    ...days[0],
     day: 1,
     title: `Drive to ${place}`,
     focus: 'outdoors',
-    items: driveOutItems,
+    items: driveOutItems.slice(0, 5),
     tips: ['Pack snacks and a full tank.', 'Share live location with someone at home.'],
     pacing: 'travel',
     segment: null,
@@ -290,26 +340,32 @@ export function wrapItineraryWithDriveDays(itinerary, dest, driveCost, roadStops
       .map((s) => ({ name: s.name, lat: s.lat, lon: s.lon }))
       .slice(0, 3),
   };
+
   const driveBack = {
-    day: days.length + 2,
+    ...days[lastIdx],
+    day: days.length,
     title: `Drive home from ${place}`,
     focus: 'outdoors',
-    items: driveBackItems,
+    items: driveBackItems.slice(0, 5),
     tips: ['Check weather and road closures before you leave.'],
     pacing: 'travel',
     segment: null,
     route: null,
     routeMeta: { kind: 'drive', name: 'Return drive' },
+    stops: roadStops
+      .filter((s) => s.lat != null)
+      .map((s) => ({ name: s.name, lat: s.lat, lon: s.lon }))
+      .slice(0, 2),
   };
 
-  // Shift existing day numbers
-  const middle = days.map((d, i) => ({ ...d, day: i + 2 }));
+  if (days.length === 1) {
+    return [{ ...driveOut, day: 1 }];
+  }
+
+  const middle = days.slice(1, -1).map((d, i) => ({ ...d, day: i + 2 }));
   return [driveOut, ...middle, driveBack].map((d, i) => ({ ...d, day: i + 1 }));
 }
 
-/**
- * Score how drive-friendly a destination is given max hours and home.
- */
 export function driveFitScore(dest, home, maxHours = 12) {
   const check = isNotDrivable(dest, home);
   if (!check.ok) return 0;
@@ -317,8 +373,15 @@ export function driveFitScore(dest, home, maxHours = 12) {
   if (!est) return 30;
   if (est.durationHours <= maxHours * 0.6) return 100;
   if (est.durationHours <= maxHours) return 75;
-  if (est.durationHours <= maxHours * 1.3) return 40;
-  return 10;
+  if (est.durationHours <= maxHours * 1.15) return 35;
+  return 0;
+}
+
+/** Hard filter: true if one-way drive fits under maxHours. */
+export function withinMaxDriveHours(dest, home, maxHours = 12) {
+  if (driveFitScore(dest, home, maxHours) <= 0) return false;
+  const est = estimateDriveFallback(home, dest);
+  return Boolean(est && est.durationHours <= maxHours * 1.05);
 }
 
 export { haversineMi as driveHaversineMi };

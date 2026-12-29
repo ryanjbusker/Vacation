@@ -46,3 +46,21 @@ export async function lookupPlace(body) {
   }
   return data;
 }
+
+export async function geocodeHome(query) {
+  const res = await postJson('api/geocode', { query });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Geocode failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchDriveStops({ home, dest, route }) {
+  const res = await postJson('api/drive-stops', { home, dest, route });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Drive stops failed (${res.status})`);
+  }
+  return res.json();
+}

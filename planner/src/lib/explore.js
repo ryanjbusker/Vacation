@@ -7,12 +7,12 @@ import { driveHaversineMi } from './drive.js';
 const CATEGORY_ALIASES = {
   beach: ['beach', 'coast', 'snorkel', 'swim', 'cove', 'bay'],
   trail: ['trail', 'hike', 'hiking', 'trek', 'backpacking', 'path'],
-  sight: ['sight', 'fort', 'dockyard', 'museum', 'viewpoint', 'lookout', 'ruin', 'historic', 'monument'],
-  food: ['food', 'restaurant', 'cafe', 'dining', 'market', 'cuisine'],
-  tour: ['tour', 'excursion', 'boat', 'cruise', 'guided'],
-  nightlife: ['nightlife', 'bar', 'club', 'music', 'evening'],
-  outdoors: ['outdoors', 'park', 'nature', 'wildlife', 'camp'],
-  water: ['water', 'kayak', 'paddle', 'surf', 'dive'],
+  sight: ['sight', 'fort', 'dockyard', 'museum', 'viewpoint', 'lookout', 'ruin', 'historic', 'monument', 'plantation'],
+  food: ['food', 'restaurant', 'cafe', 'café', 'dining', 'market', 'cuisine', 'bakery'],
+  tour: ['tour', 'excursion', 'boat', 'cruise', 'guided', 'catamaran'],
+  nightlife: ['nightlife', 'bar', 'club', 'pub', 'music', 'evening', 'nightclub'],
+  outdoors: ['outdoors', 'park', 'nature', 'wildlife', 'camp', 'garden', 'reserve'],
+  water: ['water', 'kayak', 'paddle', 'surf', 'dive', 'marina', 'reef', 'aquarium', 'snorkel'],
 };
 
 export function normalizeCategory(raw = '') {
@@ -20,8 +20,12 @@ export function normalizeCategory(raw = '') {
   for (const [cat, keys] of Object.entries(CATEGORY_ALIASES)) {
     if (keys.some((k) => s.includes(k))) return cat;
   }
-  if (/\b(fort|dockyard|castle|palace|cathedral)\b/.test(s)) return 'sight';
+  if (/\b(fort|dockyard|castle|palace|cathedral|plantation)\b/.test(s)) return 'sight';
   if (/\bbeach|cove|bay\b/.test(s)) return 'beach';
+  if (/\b(restaurant|cafe|café|market)\b/.test(s)) return 'food';
+  if (/\b(bar|pub|nightclub|nightlife)\b/.test(s)) return 'nightlife';
+  if (/\b(boat|tour|cruise|catamaran)\b/.test(s)) return 'tour';
+  if (/\b(marina|snorkel|dive|kayak|reef)\b/.test(s)) return 'water';
   return 'sight';
 }
 
@@ -30,10 +34,6 @@ export function categoryFromStop(stop = {}) {
   return normalizeCategory(blob);
 }
 
-/**
- * Infer day focus from stop types — keep backpacking when present;
- * fort/dockyard → sightseeing; beach → beach; etc.
- */
 export function focusFromStops(stops = [], fallback = 'sightseeing') {
   const blob = stops
     .map((s) => `${s.name || ''} ${s.type || ''} ${s.kind || ''} ${s.category || ''}`)
@@ -49,18 +49,12 @@ export function focusFromStops(stops = [], fallback = 'sightseeing') {
   return fallback;
 }
 
-/**
- * Haversine meters between two lat/lon points.
- */
 export function distanceMeters(a, b) {
   const mi = driveHaversineMi(a, b);
   if (mi == null) return Infinity;
   return mi * 1609.344;
 }
 
-/**
- * Deduplicate places within ~threshold meters (default 300m), not just by name.
- */
 export function dedupeByProximity(places, { thresholdM = 300, nameKey = 'name' } = {}) {
   const out = [];
   for (const p of places || []) {
@@ -88,13 +82,78 @@ export function dedupeByProximity(places, { thresholdM = 300, nameKey = 'name' }
   return out;
 }
 
+function slug(s) {
+  return String(s)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 40);
+}
+
+function estimateDuration(cat) {
+  const c = normalizeCategory(cat);
+  if (c === 'trail' || c === 'outdoors') return 4;
+  if (c === 'beach' || c === 'water') return 3;
+  if (c === 'tour') return 3.5;
+  if (c === 'nightlife') return 2.5;
+  if (c === 'food') return 1.5;
+  return 2;
+}
+
 /**
- * Build activity cards from destination ideas, routes, AI stops, and live features.
+ * Map interest weights → categories that should remain after filtering.
+ * High weight (≥20) keeps matching categories; if nothing qualifies, keep all.
  */
-export function buildActivityCards(dest, { features = [], weights = {} } = {}) {
+export function categoriesFromWeights(weights = {}) {
+  const w = weights || {};
+  const cats = new Set();
+  if ((w.beach || 0) >= 15) {
+    cats.add('beach');
+    cats.add('water');
+  }
+  if ((w.hiking || 0) >= 15 || (w.outdoors || 0) >= 20) {
+    cats.add('trail');
+    cats.add('outdoors');
+  }
+  if ((w.sightseeing || 0) >= 15 || (w.culture || 0) >= 15) {
+    cats.add('sight');
+    cats.add('tour');
+  }
+  if ((w.city || 0) >= 15 || (w.food || 0) >= 15) {
+    cats.add('food');
+    cats.add('nightlife');
+    cats.add('sight');
+  }
+  if ((w.nightlife || 0) >= 15) cats.add('nightlife');
+  if ((w.relax || 0) >= 20) {
+    cats.add('beach');
+    cats.add('water');
+  }
+  return cats;
+}
+
+export function filterCardsByWeights(cards, weights = {}) {
+  const allowed = categoriesFromWeights(weights);
+  if (!allowed.size) return cards;
+  const filtered = (cards || []).filter((c) => allowed.has(c.category));
+  // If weights wipe everything, fall back to full list
+  return filtered.length ? filtered : cards;
+}
+
+export function filterCardsByCategory(cards, category = 'all') {
+  if (!category || category === 'all') return cards;
+  return (cards || []).filter((c) => c.category === category);
+}
+
+/**
+ * Build activity cards from destination ideas, routes, attractionMeta, and features.
+ */
+export function buildActivityCards(dest, { features = [], weights = {}, attractionMeta = null } = {}) {
   const cards = [];
   const push = (card) => {
     if (!card?.name) return;
+    const lat = card.lat ?? null;
+    const lon = card.lon ?? null;
     cards.push({
       id: card.id || `act-${cards.length}-${slug(card.name)}`,
       name: card.name,
@@ -102,22 +161,54 @@ export function buildActivityCards(dest, { features = [], weights = {} } = {}) {
       description: card.description || card.extract || card.tip || '',
       image: card.image || card.thumbnail || null,
       durationHours: card.durationHours ?? estimateDuration(card.category || card.type),
-      lat: card.lat ?? null,
-      lon: card.lon ?? null,
+      lat,
+      lon,
       source: card.source || 'curated',
+      needsGeocode: lat == null || lon == null,
     });
   };
+
+  const meta = attractionMeta || dest?.attractionMeta || {};
+  for (const [name, info] of Object.entries(meta)) {
+    if (!info || typeof info !== 'object') continue;
+    push({
+      name,
+      category: info.kind || info.category || name,
+      description: info.description || info.extract || `Point of interest in ${dest?.name || 'this place'}`,
+      image: info.image || info.thumbnail || null,
+      lat: info.lat,
+      lon: info.lon,
+      source: info.source || 'poi',
+      durationHours: info.durationHours,
+    });
+  }
+
+  for (const f of features || []) {
+    push({
+      name: f.name || f.title,
+      category: f.type || f.category || f.kind || 'sight',
+      description: f.description || f.extract || '',
+      image: f.thumbnail || f.image,
+      lat: f.lat,
+      lon: f.lon,
+      source: f.source || 'poi',
+      durationHours: f.durationHours,
+    });
+  }
 
   const ideas = dest?.itineraryIdeas;
   if (Array.isArray(ideas)) {
     for (const idea of ideas) {
+      const pt = dest.placePoints?.[idea];
+      const m = meta[idea];
       push({
         name: idea,
         category: idea,
-        description: `Suggested for ${dest.name}`,
+        description: m?.description || `Suggested for ${dest.name}`,
+        image: m?.image || null,
         durationHours: 2.5,
-        lat: dest.lat,
-        lon: dest.lon,
+        lat: pt?.lat ?? m?.lat ?? null,
+        lon: pt?.lon ?? m?.lon ?? null,
         source: 'idea',
       });
     }
@@ -125,13 +216,15 @@ export function buildActivityCards(dest, { features = [], weights = {} } = {}) {
     for (const [cat, list] of Object.entries(ideas)) {
       for (const idea of list || []) {
         const pt = dest.placePoints?.[idea];
+        const m = meta[idea];
         push({
           name: idea,
           category: cat,
-          description: `Suggested for ${dest.name}`,
+          description: m?.description || `Suggested for ${dest.name}`,
+          image: m?.image || pt?.image || null,
           durationHours: estimateDuration(cat),
-          lat: pt?.lat ?? dest.lat,
-          lon: pt?.lon ?? dest.lon,
+          lat: pt?.lat ?? m?.lat ?? null,
+          lon: pt?.lon ?? m?.lon ?? null,
           source: 'idea',
         });
       }
@@ -153,49 +246,24 @@ export function buildActivityCards(dest, { features = [], weights = {} } = {}) {
   }
 
   for (const h of dest?.highlights || []) {
+    const pt = dest.placePoints?.[h];
+    const m = meta[h];
     push({
       name: h,
       category: h,
-      description: `Highlight in ${dest.name}`,
-      lat: dest.lat,
-      lon: dest.lon,
+      description: m?.description || `Highlight in ${dest.name}`,
+      image: m?.image || null,
+      lat: pt?.lat ?? m?.lat ?? null,
+      lon: pt?.lon ?? m?.lon ?? null,
       source: 'highlight',
     });
   }
 
-  for (const f of features || []) {
-    push({
-      name: f.name || f.title,
-      category: f.type || f.category || f.kind || 'sight',
-      description: f.description || f.extract || '',
-      image: f.thumbnail || f.image,
-      lat: f.lat,
-      lon: f.lon,
-      source: f.source || 'poi',
-      durationHours: f.durationHours,
-    });
-  }
-
-  const deduped = dedupeByProximity(cards, { thresholdM: 300 });
-  return scoreAndSortCards(deduped, weights);
-}
-
-function slug(s) {
-  return String(s)
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 40);
-}
-
-function estimateDuration(cat) {
-  const c = normalizeCategory(cat);
-  if (c === 'trail' || c === 'outdoors') return 4;
-  if (c === 'beach' || c === 'water') return 3;
-  if (c === 'tour') return 3.5;
-  if (c === 'nightlife') return 2.5;
-  if (c === 'food') return 1.5;
-  return 2;
+  // Prefer cards with coordinates; keep need-geocode ones for later enrichment
+  let deduped = dedupeByProximity(cards, { thresholdM: 300 });
+  // Merge better descriptions/images onto name duplicates already handled by proximity
+  deduped = scoreAndSortCards(deduped, weights);
+  return filterCardsByWeights(deduped, weights);
 }
 
 export function scoreAndSortCards(cards, weights = {}) {
@@ -203,10 +271,12 @@ export function scoreAndSortCards(cards, weights = {}) {
     beach: Number(weights.beach) || 0,
     hiking: Number(weights.hiking) || 0,
     outdoors: Number(weights.outdoors) || 0,
-    culture: Number(weights.culture) || 0,
-    food: Number(weights.food) || 0,
+    culture: Number(weights.culture) || Number(weights.sightseeing) || 0,
+    food: Number(weights.food) || Number(weights.city) || 0,
     nightlife: Number(weights.nightlife) || 0,
     relax: Number(weights.relax) || 0,
+    sightseeing: Number(weights.sightseeing) || 0,
+    city: Number(weights.city) || 0,
   };
   return [...cards]
     .map((c) => {
@@ -215,19 +285,18 @@ export function scoreAndSortCards(cards, weights = {}) {
       if (cat === 'beach' || cat === 'water') score += w.beach * 8 + w.relax * 3;
       if (cat === 'trail') score += w.hiking * 10 + w.outdoors * 5;
       if (cat === 'outdoors') score += w.outdoors * 8 + w.hiking * 4;
-      if (cat === 'sight') score += w.culture * 8;
-      if (cat === 'food') score += w.food * 10;
-      if (cat === 'nightlife') score += w.nightlife * 10;
-      if (cat === 'tour') score += w.culture * 3 + w.outdoors * 3;
+      if (cat === 'sight') score += w.sightseeing * 8 + w.culture * 4;
+      if (cat === 'food') score += w.food * 10 + w.city * 4;
+      if (cat === 'nightlife') score += w.nightlife * 10 + w.city * 3;
+      if (cat === 'tour') score += w.sightseeing * 3 + w.outdoors * 3 + w.beach * 2;
+      if (c.image) score += 8;
+      if (c.description && c.description.length > 40) score += 5;
+      if (c.lat != null) score += 4;
       return { ...c, score };
     })
     .sort((a, b) => b.score - a.score);
 }
 
-/**
- * Re-rank remaining suggestions to minimize travel from already-picked items.
- * Nearby options first; distance/drive-time from picks.
- */
 export function rerankByProximity(candidates, picks, { maxNearMi = 25 } = {}) {
   if (!picks?.length) {
     return {
@@ -267,16 +336,11 @@ export function rerankByProximity(candidates, picks, { maxNearMi = 25 } = {}) {
   return { near, rest, all: scored };
 }
 
-/**
- * Cluster picks into `nights` days by proximity (greedy nearest-neighbor seed + assign).
- * Orders each day to minimize travel (nearest-neighbor tour from day centroid).
- */
 export function clusterPicksIntoDays(picks, nights) {
   const list = (picks || []).filter(Boolean);
   const n = Math.max(1, Math.min(Number(nights) || 1, Math.max(1, list.length)));
   if (!list.length) return [];
 
-  // Seed: spread picks across the map (farthest-point sampling)
   const withCoords = list.filter((p) => p.lat != null && p.lon != null);
   const without = list.filter((p) => p.lat == null || p.lon == null);
   const seeds = [];
@@ -301,7 +365,6 @@ export function clusterPicksIntoDays(picks, nights) {
   const clusters = seeds.map((s) => [s]);
   const assigned = new Set(seeds);
 
-  // Assign remaining with coords to nearest seed cluster
   for (const p of withCoords) {
     if (assigned.has(p)) continue;
     let bestI = 0;
@@ -318,14 +381,12 @@ export function clusterPicksIntoDays(picks, nights) {
     assigned.add(p);
   }
 
-  // Round-robin place items without coords
   without.forEach((p, i) => {
     const idx = clusters.length ? i % clusters.length : 0;
     if (!clusters[idx]) clusters[idx] = [];
     clusters[idx].push(p);
   });
 
-  // Ensure we have exactly n days (merge or pad)
   while (clusters.length > n) {
     const last = clusters.pop();
     clusters[clusters.length - 1].push(...last);
@@ -348,7 +409,6 @@ export function clusterPicksIntoDays(picks, nights) {
   }));
 }
 
-/** Nearest-neighbor ordering starting from centroid-ish first point. */
 export function orderByNearestNeighbor(items) {
   const pts = [...(items || [])];
   if (pts.length <= 1) return pts;

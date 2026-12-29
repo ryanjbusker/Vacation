@@ -394,10 +394,14 @@ export function isCoastalBeachDestination(name = '', text = '') {
   ) {
     if (!/\b(beach|reef|snorkel|caribbean|maldives|bahamas)\b/.test(blob)) return false;
   }
+  if (/\bguatemala\b/.test(blob) && /\bantigua\b/.test(blob)) {
+    return false;
+  }
   if (
-    /\b(beach|reef|snorkel|caribbean|archipelago|maldives|bahamas|antigua|barbuda|barbados|jamaica|hawaii|fiji|aruba|curaçao|curacao|st\.?\s*lucia|seaside resort|oceanfront|amalfi)\b/.test(
+    /\b(beach|reef|snorkel|caribbean|archipelago|maldives|bahamas|antigua and barbuda|barbuda|barbados|jamaica|hawaii|fiji|aruba|curaçao|curacao|st\.?\s*lucia|seaside resort|oceanfront|amalfi)\b/.test(
       blob,
-    )
+    ) ||
+    (/\bantigua\b/.test(blob) && !/\bguatemala\b/.test(blob))
   ) {
     return true;
   }
@@ -588,7 +592,9 @@ export const QUERY_PLACE_ALIASES = {
   prague: ['Prague'],
   dubrovnik: ['Dubrovnik'],
   antigua: ['Antigua and Barbuda', 'Antigua'],
+  'antigua and barbuda': ['Antigua and Barbuda'],
   barbuda: ['Antigua and Barbuda'],
+  'antigua guatemala': ['Antigua Guatemala'],
 };
 
 /** Landform / dictionary-style concepts that should rank below parks for short queries. */

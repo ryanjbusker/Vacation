@@ -15,7 +15,7 @@ import {
   TRIP_OCCASIONS,
 } from './lib/scoring.js';
 import { assetUrl } from './lib/assets.js';
-import { discoverDestinations, fetchAiItinerary, lookupPlace } from './lib/api.js';
+import { discoverDestinations, fetchAiItinerary, lookupPlace, geocodeHome, fetchDriveStops } from './lib/api.js';
 import { mountTripMap, destroyTripMap, hasMapData } from './lib/map.js';
 import {
   listTrips,
@@ -34,12 +34,12 @@ import {
   fetchDriveRoute,
   wrapItineraryWithDriveDays,
   suggestRoadTripStops,
-  overnightStopsForHours,
 } from './lib/drive.js';
 import {
   buildActivityCards,
   rerankByProximity,
   clusterPicksIntoDays,
+  filterCardsByCategory,
   EXPLORE_CATEGORIES,
 } from './lib/explore.js';
 
@@ -93,7 +93,7 @@ const state = {
   driveWarning: null,
 };
 
-const FEATURED = ['banff', 'zion', 'big-bend', 'antigua', 'barcelona'];
+const FEATURED = ['banff', 'zion', 'big-bend', 'barcelona', 'asheville'];
 
 const app = document.querySelector('#app');
 
@@ -912,18 +912,37 @@ function renderItinerary() {
 }
 
 function renderExplorePanel(dest) {
-  const features = Object.entries(dest.placePoints || {}).map(([name, p]) => ({
+  const meta = dest.attractionMeta || {};
+  const features = Object.entries(meta).map(([name, p]) => ({
     name,
     lat: p.lat,
     lon: p.lon,
-    type: p.type || p.kind,
-    source: 'poi',
+    type: p.kind || p.category || p.type,
+    category: p.category || p.kind,
+    description: p.description,
+    image: p.image || p.thumbnail,
+    source: p.source || 'poi',
   }));
-  const allCards = buildActivityCards(dest, { features, weights: state.prefs.weights });
+  // Also include placePoints that may not be in meta yet
+  for (const [name, p] of Object.entries(dest.placePoints || {})) {
+    if (meta[name]) continue;
+    features.push({
+      name,
+      lat: p.lat,
+      lon: p.lon,
+      type: p.type || p.kind,
+      source: 'poi',
+    });
+  }
+  const allCards = buildActivityCards(dest, {
+    features,
+    weights: state.prefs.weights,
+    attractionMeta: meta,
+  });
   const pickedIds = new Set(state.myPlan.map((p) => p.id));
   const remaining = allCards.filter((c) => !pickedIds.has(c.id));
   const cat = state.exploreCategory || 'all';
-  const filtered = cat === 'all' ? remaining : remaining.filter((c) => c.category === cat);
+  const filtered = filterCardsByCategory(remaining, cat);
   const ranked = rerankByProximity(filtered, state.myPlan);
   const near = ranked.near;
   const rest = ranked.rest;
@@ -1111,18 +1130,24 @@ function readPrefsFromDom() {
   document.querySelectorAll('[data-weight]').forEach((el) => {
     weights[el.dataset.weight] = Number(el.value);
   });
+  const prevHome = state.prefs.home || DEFAULT_HOME;
   const home = {
-    ...(state.prefs.home || DEFAULT_HOME),
+    ...prevHome,
     label: homeLabel || DEFAULT_HOME.label,
-    // Keep Katy coords when label still refers to Katy / Houston area
-    lat: /katy/i.test(homeLabel) ? DEFAULT_HOME.lat : state.prefs.home?.lat ?? DEFAULT_HOME.lat,
-    lon: /katy/i.test(homeLabel) ? DEFAULT_HOME.lon : state.prefs.home?.lon ?? DEFAULT_HOME.lon,
+    lat: prevHome.lat ?? DEFAULT_HOME.lat,
+    lon: prevHome.lon ?? DEFAULT_HOME.lon,
+    nearAirport: prevHome.nearAirport || homeAirport || DEFAULT_HOME.nearAirport,
   };
+  // If user picked a nearer airport from geocode, prefer it when fly mode
+  const resolvedAirport =
+    home.nearAirport && HOME_AIRPORTS[home.nearAirport]
+      ? home.nearAirport
+      : homeAirport;
   state.prefs = {
     budget,
     nights,
     region,
-    homeAirport,
+    homeAirport: resolvedAirport,
     occasion,
     weights,
     travelMode: ['fly', 'drive', 'either'].includes(travelMode) ? travelMode : 'fly',
@@ -1131,6 +1156,45 @@ function readPrefsFromDom() {
     gasPrice,
     maxDriveHours,
   };
+}
+
+async function geocodeHomeFromInput(force = false) {
+  const label = String(
+    document.querySelector('#home-location')?.value ||
+      document.querySelector('#place-home-location')?.value ||
+      state.prefs.home?.label ||
+      '',
+  ).trim();
+  if (!label) return state.prefs.home;
+  if (
+    !force &&
+    state.prefs.home?.label === label &&
+    state.prefs.home?.lat != null &&
+    state.prefs.home?.source
+  ) {
+    return state.prefs.home;
+  }
+  try {
+    const data = await geocodeHome(label);
+    if (data?.home?.lat != null) {
+      state.prefs.home = {
+        label: data.home.label || label,
+        lat: data.home.lat,
+        lon: data.home.lon,
+        nearAirport: data.home.nearAirport || state.prefs.homeAirport || 'IAH',
+        source: data.home.source || 'nominatim',
+      };
+      if (data.home.nearAirport) {
+        state.prefs.homeAirport = data.home.nearAirport;
+        const sel = document.querySelector('#home-airport, #place-home-airport');
+        if (sel) sel.value = data.home.nearAirport;
+      }
+      return state.prefs.home;
+    }
+  } catch (err) {
+    console.warn('Home geocode failed', err);
+  }
+  return state.prefs.home;
 }
 
 let toastTimer = null;
@@ -1147,24 +1211,32 @@ function showToast(msg, ms = 2800) {
 
 async function runSearch() {
   readPrefsFromDom();
+  await geocodeHomeFromInput(true);
   state.loading = true;
   state.loadingKind = 'discover';
   state.error = null;
   state.loadingMessage =
-    'Searching Wikidata for parks & heritage sites, then pulling Wikipedia photos and summaries…';
+    state.prefs.travelMode === 'drive'
+      ? `Finding places within ~${state.prefs.maxDriveHours || 12} hours of ${state.prefs.home?.label || 'home'}…`
+      : 'Searching Wikidata for parks & heritage sites, then pulling Wikipedia photos and summaries…';
   state.step = 'loading';
   render();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 
   try {
     const payload = await discoverDestinations(state.prefs);
-    const pool = payload.destinations?.length ? payload.destinations : DESTINATIONS;
+    const pool = payload.destinations?.length ? payload.destinations : [];
     state.discoverMeta = payload.meta || null;
-    state.results = rankDestinations(pool, state.prefs);
+    state.results = rankDestinations(pool.length ? pool : DESTINATIONS, state.prefs);
     if (!state.results.length) {
-      // Absolute fallback
-      state.results = rankDestinations(DESTINATIONS, state.prefs);
-      state.error = 'Live discovery returned no matches for that filter — showing curated seeds.';
+      if (state.prefs.travelMode === 'drive') {
+        state.results = rankDestinations(DESTINATIONS, state.prefs);
+        state.error =
+          'No places within your max drive hours — try raising the slider or switching to Either/Fly.';
+      } else {
+        state.results = rankDestinations(DESTINATIONS, state.prefs);
+        state.error = 'Live discovery returned no matches for that filter — showing curated seeds.';
+      }
     }
   } catch (err) {
     console.warn(err);
@@ -1206,8 +1278,11 @@ async function buildItineraryForItem(item) {
   const home = state.prefs.home || DEFAULT_HOME;
   const mode = state.prefs.travelMode || 'fly';
 
+  await geocodeHomeFromInput();
+  const homeNow = state.prefs.home || home;
+
   if (mode === 'drive') {
-    const check = isNotDrivable(item.dest, home);
+    const check = isNotDrivable(item.dest, homeNow);
     if (!check.ok) {
       state.driveWarning = check.reason;
       state.loading = false;
@@ -1216,9 +1291,9 @@ async function buildItineraryForItem(item) {
       setStep('itinerary');
       return;
     }
-    state.loadingMessage = `Estimating drive from ${home.label} to ${item.dest.name}…`;
+    state.loadingMessage = `Estimating drive from ${homeNow.label} to ${item.dest.name}…`;
     render();
-    const drive = await fetchDriveRoute(home, item.dest);
+    const drive = await fetchDriveRoute(homeNow, item.dest);
     if (drive.notDrivable) {
       state.driveWarning = drive.reason;
       state.loading = false;
@@ -1227,9 +1302,9 @@ async function buildItineraryForItem(item) {
     }
     state.driveRoute = drive.route;
   } else if (mode === 'either') {
-    const check = isNotDrivable(item.dest, home);
+    const check = isNotDrivable(item.dest, homeNow);
     if (check.ok) {
-      const drive = await fetchDriveRoute(home, item.dest);
+      const drive = await fetchDriveRoute(homeNow, item.dest);
       if (drive.ok) state.driveRoute = drive.route;
     }
   }
@@ -1262,15 +1337,29 @@ async function buildItineraryForItem(item) {
   const cost = estimateTripCost(state.selected.dest, state.prefs.nights, costOptsFromPrefs());
   state.selected.cost = cost;
 
-  // Wrap with drive days when driving (or Either recommends drive)
+  // Replace day 1 + last day with drive days (keeps nights+1 length)
   const useDriveDays =
     mode === 'drive' || (mode === 'either' && cost.recommendedMode === 'drive' && cost.mode === 'drive');
   if (useDriveDays && state.driveRoute) {
-    const roadStops = suggestRoadTripStops(home, state.selected.dest, state.driveRoute.durationHours);
-    itinerary = wrapItineraryWithDriveDays(itinerary, state.selected.dest, { ...cost, ...state.driveRoute }, roadStops);
-    if (overnightStopsForHours(state.driveRoute.durationHours).nights) {
-      // already reflected in drive day items
+    let roadStops = suggestRoadTripStops(homeNow, state.selected.dest, state.driveRoute.durationHours, {
+      geometry: state.driveRoute.geometry,
+    });
+    try {
+      const resolved = await fetchDriveStops({
+        home: homeNow,
+        dest: state.selected.dest,
+        route: state.driveRoute,
+      });
+      if (resolved?.stops?.length) roadStops = resolved.stops;
+    } catch (err) {
+      console.warn('Drive stop towns unavailable', err);
     }
+    itinerary = wrapItineraryWithDriveDays(
+      itinerary,
+      state.selected.dest,
+      { ...cost, ...state.driveRoute, homeLabel: homeNow.label },
+      roadStops,
+    );
   }
 
   state.itinerary = itinerary;
@@ -1458,9 +1547,14 @@ async function generatePlaceFirstItinerary() {
   const dest = state.lookup?.dest;
   if (!dest) return;
   readPrefsFromDom();
+  await geocodeHomeFromInput(true);
   state.lookup.autoBudget = false;
   state.prefs.region = 'ANY';
   const scored = scoreDestination(dest, state.prefs);
+  if (!scored) {
+    showToast('This place isn’t reachable with your current Drive settings.');
+    return;
+  }
   const item = { dest, ...scored };
   state.results = [item];
   await buildItineraryForItem(item);
@@ -1551,14 +1645,23 @@ function currentTrip() {
 function findExploreCard(id) {
   const dest = state.selected?.dest;
   if (!dest) return null;
-  const features = Object.entries(dest.placePoints || {}).map(([name, p]) => ({
+  const meta = dest.attractionMeta || {};
+  const features = Object.entries(meta).map(([name, p]) => ({
     name,
     lat: p.lat,
     lon: p.lon,
-    type: p.type || p.kind,
-    source: 'poi',
+    type: p.kind || p.category,
+    description: p.description,
+    image: p.image || p.thumbnail,
+    source: p.source || 'poi',
   }));
-  return buildActivityCards(dest, { features, weights: state.prefs.weights }).find((c) => c.id === id) || null;
+  return (
+    buildActivityCards(dest, {
+      features,
+      weights: state.prefs.weights,
+      attractionMeta: meta,
+    }).find((c) => c.id === id) || null
+  );
 }
 
 const actions = {
@@ -1753,6 +1856,22 @@ function bindEvents() {
     });
   });
 
+  for (const sel of ['#home-location', '#place-home-location']) {
+    const el = document.querySelector(sel);
+    el?.addEventListener('change', async () => {
+      readPrefsFromDom();
+      await geocodeHomeFromInput(true);
+      updateLiveCost();
+      // Reflect geocoded label
+      if (state.prefs.home?.label && el) el.value = state.prefs.home.label;
+    });
+    el?.addEventListener('blur', async () => {
+      readPrefsFromDom();
+      await geocodeHomeFromInput(true);
+      updateLiveCost();
+    });
+  }
+
   for (const sel of [
     '#place-nights',
     '#place-budget',
@@ -1761,8 +1880,6 @@ function bindEvents() {
     '#place-gas-price',
     '#mpg',
     '#gas-price',
-    '#home-location',
-    '#place-home-location',
   ]) {
     const el = document.querySelector(sel);
     el?.addEventListener('input', updateLiveCost);

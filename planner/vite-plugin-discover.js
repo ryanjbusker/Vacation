@@ -4,6 +4,8 @@ import {
   buildGroundedItinerary,
   getAiStatus,
 } from './server/discover.js';
+import { handleGeocodeRequest } from './server/geocode.js';
+import { handleDriveStopsRequest } from './server/driveStops.js';
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -70,6 +72,18 @@ export function discoverApiPlugin() {
             const result = await handleLookupRequest(body);
             const status = result.error && !result.destination ? 404 : 200;
             return send(res, status, result);
+          }
+
+          if (req.url === '/api/geocode' && req.method === 'POST') {
+            const body = await readBody(req);
+            const result = await handleGeocodeRequest(body);
+            return send(res, 200, result);
+          }
+
+          if (req.url === '/api/drive-stops' && req.method === 'POST') {
+            const body = await readBody(req);
+            const result = await handleDriveStopsRequest(body);
+            return send(res, 200, result);
           }
 
           return next();

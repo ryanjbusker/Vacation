@@ -12,6 +12,8 @@ node planner/server/prefs.test.mjs
 node planner/server/scoring-improve.test.mjs
 node planner/server/antigua-quality.test.mjs
 node planner/server/ai.test.mjs
+node planner/server/drive-explore.test.mjs
+node planner/server/lookup-antigua.test.mjs
 
 echo "==> Building planner (Vite)…"
 cd planner

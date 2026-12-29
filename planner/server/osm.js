@@ -253,14 +253,17 @@ export async function fetchOsmTourismFeatures({ lat, lon, nameHint = '', timeout
 (
   node["natural"="beach"]["name"](${box});
   way["natural"="beach"]["name"](${box});
-  node["tourism"~"attraction|viewpoint|museum|artwork"]["name"](${box});
+  node["tourism"~"attraction|viewpoint|museum|artwork|zoo|aquarium|theme_park"]["name"](${box});
   way["tourism"~"attraction|viewpoint|museum"]["name"](${box});
   node["historic"~"fort|castle|ruins|monument|archaeological_site"]["name"](${box});
   way["historic"~"fort|castle|ruins|monument|archaeological_site"]["name"](${box});
-  node["leisure"~"park|nature_reserve|marina|garden"]["name"](${box});
-  node["amenity"~"restaurant|cafe|marketplace"]["name"](${box});
+  node["leisure"~"park|nature_reserve|marina|garden|water_park"]["name"](${box});
+  node["amenity"~"restaurant|cafe|marketplace|bar|pub|nightclub|biergarten"]["name"](${box});
+  node["shop"="boat"]["name"](${box});
+  node["sport"~"scuba_diving|surfing|sailing"]["name"](${box});
+  node["tourism"="apartment"]["name"](${box});
 );
-out tags center 60;
+out tags center 80;
 `;
   try {
     const data = await postOverpass(query, timeoutMs);
@@ -278,12 +281,18 @@ out tags center 60;
       if (center.lat == null || center.lon == null) continue;
       const mi = haversineMi(origin, center);
       if (mi > maxMi) continue;
-      const kind =
+      let kind =
         tags.natural === 'beach'
           ? 'beach'
           : tags.tourism === 'viewpoint'
             ? 'viewpoint'
-            : tags.tourism || tags.historic || tags.leisure || tags.amenity || 'attraction';
+            : tags.tourism || tags.historic || tags.leisure || tags.amenity || tags.sport || 'attraction';
+      if (/restaurant|cafe|marketplace|bakery/i.test(String(tags.amenity || ''))) kind = 'food';
+      if (/bar|pub|nightclub|biergarten/i.test(String(tags.amenity || ''))) kind = 'nightlife';
+      if (/marina|aquarium|water_park|scuba|surfing|sailing/i.test(`${tags.leisure || ''} ${tags.tourism || ''} ${tags.sport || ''}`)) {
+        kind = 'water';
+      }
+      if (/boat|tour|excursion/i.test(`${n} ${tags.tourism || ''} ${tags.shop || ''}`)) kind = 'tour';
       attractions.push({
         source: 'osm',
         name: n,
@@ -292,8 +301,9 @@ out tags center 60;
         lon: center.lon,
         osmTags: tags,
         distanceFromCenterMi: mi,
+        description: tags.description || tags.note || null,
       });
-      points[n] = { lat: center.lat, lon: center.lon };
+      points[n] = { lat: center.lat, lon: center.lon, kind };
     }
     attractions.sort((a, b) => a.distanceFromCenterMi - b.distanceFromCenterMi);
     return { attractions: attractions.slice(0, 40), points };
