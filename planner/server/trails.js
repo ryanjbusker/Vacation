@@ -4,7 +4,7 @@
  */
 
 import { USER_AGENT, fetchJson, runSparql } from './wikidata.js';
-import { fetchOsmTrailFeatures, haversineMi } from './osm.js';
+import { fetchOsmTrailFeatures, fetchOsmTourismFeatures, haversineMi } from './osm.js';
 import {
   findClassicCorridor,
   classicRouteForNights,
@@ -16,6 +16,15 @@ import {
   normalizePlaceKey,
   milesBetween,
 } from './classicRoutes.js';
+import { isVisitablePoi, filterVisitableNames, isVisitablePoiTitle } from './poiFilter.js';
+import {
+  resolveArrivalAirport,
+  extractDestinationIata,
+  buildArrivalTransportTip,
+  needsInterIslandTransfer,
+  CURATED_ARRIVAL_AIRPORTS,
+  isOriginHubCode,
+} from './airports.js';
 
 const WIKI_API = 'https://en.wikipedia.org/w/api.php';
 const VOYAGE_API = 'https://en.wikivoyage.org/w/api.php';
@@ -126,18 +135,35 @@ function placeRelevanceTokens(placeName) {
     .filter((t) => t.length > 2 && !stop.has(t));
 }
 
+function isCoastalPlace(placeName = '') {
+  return /\b(antigua|barbuda|barbados|jamaica|caribbean|island|archipelago|beach|coast|maldives|hawaii|fiji|bahamas)\b/i.test(
+    placeName,
+  );
+}
+
 /**
  * Wikipedia search for trails / attractions near a place.
  * Queries are scoped to the place name only — no cross-park keywords (JMT, High Sierra).
+ * Coastal places search beaches/harbours instead of lake/trek (which matched people named Lake).
  */
 export async function fetchWikipediaTrailMentions(placeName) {
   const place = (placeName || '').trim();
   if (place.length < 3) return [];
-  const queries = [
-    `"${place}" (trail OR hike OR hiking)`,
-    `"${place}" (backpacking OR trek OR overlook OR lake)`,
-  ];
-  const tokens = placeRelevanceTokens(place);
+  const short = place.split(/[,(]/)[0].trim();
+  // Prefer the main island name for archipelagic countries (Antigua and Barbuda → Antigua)
+  const searchPlace =
+    /\bantigua and barbuda\b/i.test(place) ? 'Antigua' : short.length >= 3 ? short : place;
+  const coastal = isCoastalPlace(place);
+  const queries = coastal
+    ? [
+        `"${searchPlace}" (beach OR bay OR harbour OR harbor OR dockyard OR lookout OR fort)`,
+        `"${searchPlace}" (reef OR "devil's bridge" OR "fig tree" OR stingray OR "half moon" OR plantation)`,
+      ]
+    : [
+        `"${searchPlace}" (trail OR hike OR hiking)`,
+        `"${searchPlace}" (backpacking OR trek OR overlook OR waterfall)`,
+      ];
+  const tokens = placeRelevanceTokens(searchPlace);
   const seen = new Set();
   const out = [];
   for (const qRaw of queries) {
@@ -149,16 +175,19 @@ export async function fetchWikipediaTrailMentions(placeName) {
         if (seen.has(s.title)) continue;
         seen.add(s.title);
         if (/disambiguation|list of|^hiking$/i.test(s.title)) continue;
+        if (!isVisitablePoiTitle(s.title)) continue;
         if (nameBelongsToOtherPark(s.title, place)) continue;
         const blob = `${s.title} ${(s.snippet || '').replace(/<[^>]+>/g, '')}`.toLowerCase();
         // Require at least one distinctive place token in title or snippet
         if (tokens.length && !tokens.some((t) => blob.includes(t))) continue;
+        const kind = /trail|hike|path|walk|trek|circuit|route|overlook/i.test(s.title)
+          ? 'trail'
+          : 'attraction';
+        if (!isVisitablePoi(s.title, { kind })) continue;
         out.push({
           source: 'wikipedia',
           name: s.title,
-          kind: /trail|hike|path|walk|trek|circuit|route|overlook|lake/i.test(s.title)
-            ? 'trail'
-            : 'attraction',
+          kind,
           snippet: (s.snippet || '').replace(/<[^>]+>/g, ''),
           wikiTitle: s.title,
           distanceMi: null,
@@ -173,11 +202,86 @@ export async function fetchWikipediaTrailMentions(placeName) {
 }
 
 /**
+ * Wikidata tourist attractions / beaches / landmarks located in or part of the place.
+ */
+export async function fetchWikidataAttractions(placeName, { qid = null, timeoutMs = 10000 } = {}) {
+  const full = (placeName || '').split(/[,(]/)[0].trim();
+  if (!full || full.length < 3) return [];
+  const safe = full.replace(/"/g, '');
+  // Prefer Antigua over "Antigua and Barbuda" for label contains
+  const phrase = /\bantigua and barbuda\b/i.test(safe) ? 'Antigua' : safe;
+
+  const placeClause = qid
+    ? `{ ?item wdt:P131* wd:${qid} } UNION { ?item wdt:P276 wd:${qid} } UNION { ?item wdt:P17 wd:${qid} }`
+    : `{
+    ?place rdfs:label "${phrase}"@en .
+    { ?item wdt:P131* ?place } UNION { ?item wdt:P276 ?place } UNION { ?item wdt:P361 ?place }
+  } UNION {
+    ?item rdfs:label ?label . FILTER(LANG(?label) = "en")
+    FILTER(CONTAINS(LCASE(?label), LCASE("${phrase}")))
+  }`;
+
+  const query = `
+SELECT DISTINCT ?item ?itemLabel ?coord ?type WHERE {
+  ${placeClause}
+  ?item wdt:P31/wdt:P279* ?type .
+  VALUES ?type {
+    wd:Q570116 wd:Q40080 wd:Q22698 wd:Q839954 wd:Q33506 wd:Q23413
+    wd:Q18247357 wd:Q2972118 wd:Q44782 wd:Q57821 wd:Q12518 wd:Q1778821
+    wd:Q46169 wd:Q179049 wd:Q4989906
+  }
+  OPTIONAL { ?item wdt:P625 ?coord . }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+}
+LIMIT 30
+`;
+  try {
+    const data = await runSparql(query, timeoutMs);
+    const rows = data?.results?.bindings || [];
+    const out = [];
+    const seen = new Set();
+    for (const r of rows) {
+      const name = r.itemLabel?.value;
+      if (!name || seen.has(name.toLowerCase())) continue;
+      if (!isVisitablePoi(name)) continue;
+      seen.add(name.toLowerCase());
+      let lat = null;
+      let lon = null;
+      const m = String(r.coord?.value || '').match(/Point\(([-\d.]+)\s+([-\d.]+)\)/);
+      if (m) {
+        lon = Number(m[1]);
+        lat = Number(m[2]);
+      }
+      out.push({
+        source: 'wikidata',
+        name,
+        kind: 'attraction',
+        lat,
+        lon,
+        qid: (r.item?.value || '').split('/').pop() || null,
+      });
+    }
+    return out;
+  } catch (err) {
+    console.warn('fetchWikidataAttractions failed', err.message);
+    return [];
+  }
+}
+
+/** Prefer a more useful Wikivoyage page when the destination is a country/archipelago. */
+function voyagePageTitle(placeName) {
+  const raw = String(placeName || '').split(/[,(]/)[0].trim();
+  if (/\bantigua and barbuda\b/i.test(raw)) return 'Antigua';
+  if (/\bst\.?\s*kitts and nevis\b/i.test(raw)) return 'Saint Kitts';
+  return raw;
+}
+
+/**
  * Wikivoyage: transport blurb + see/do names from page summary / parse.
  */
-export async function fetchWikivoyage(placeName) {
-  const title = placeName.split(/[,(]/)[0].trim();
-  const out = { transport: null, see: [], sleep: [], eat: [], title: null };
+export async function fetchWikivoyage(placeName, { arrivalAirport = null } = {}) {
+  const title = voyagePageTitle(placeName);
+  const out = { transport: null, see: [], sleep: [], eat: [], title: null, getInWikitext: null };
   try {
     const summary = await getJson(`${VOYAGE_SUMMARY}/${encodeURIComponent(title.replace(/ /g, '_'))}`, 12000);
     if (summary?.title && summary.type !== 'disambiguation') {
@@ -189,7 +293,7 @@ export async function fetchWikivoyage(placeName) {
   }
 
   try {
-    // Pull "Get in" + "See" section indexes
+    // Pull "Get in" + "See" / "Do" section indexes
     const sections = await getJson(
       `${VOYAGE_API}?action=parse&page=${encodeURIComponent(out.title || title)}&prop=sections&format=json`,
       12000,
@@ -197,7 +301,7 @@ export async function fetchWikivoyage(placeName) {
     const secs = sections.parse?.sections || [];
     const getIn = secs.find((s) => /get in|arrive/i.test(s.line));
     const see = secs.find((s) => /^see$/i.test(s.line) || /see and do|attractions/i.test(s.line));
-    const doSec = secs.find((s) => /^do$/i.test(s.line) || /hike|outdoor/i.test(s.line));
+    const doSec = secs.find((s) => /^do$/i.test(s.line));
 
     if (getIn) {
       const parsed = await getJson(
@@ -205,7 +309,8 @@ export async function fetchWikivoyage(placeName) {
         12000,
       );
       const wt = parsed.parse?.wikitext?.['*'] || '';
-      out.transport = summarizeTransport(wt, title);
+      out.getInWikitext = wt;
+      out.transport = summarizeTransport(wt, placeName, arrivalAirport);
     }
 
     for (const sec of [see, doSec].filter(Boolean)) {
@@ -214,13 +319,13 @@ export async function fetchWikivoyage(placeName) {
         12000,
       );
       const wt = parsed.parse?.wikitext?.['*'] || '';
-      out.see.push(...extractListingNames(wt).slice(0, 8));
+      out.see.push(...extractListingNames(wt).slice(0, 12));
     }
   } catch (err) {
     console.warn('wikivoyage parse failed', err.message);
   }
 
-  out.see = [...new Set(out.see)].slice(0, 10);
+  out.see = filterVisitableNames([...new Set(out.see)]).slice(0, 16);
   return out;
 }
 
@@ -240,33 +345,28 @@ function stripWikiMarkup(text) {
     .trim();
 }
 
-const IATA_HINTS = [
-  { re: /dubrovnik|dbv\b/i, code: 'DBV', label: 'Dubrovnik Airport (DBV)' },
-  { re: /yosemite|fresno|fat\b/i, code: 'FAT', label: 'Fresno Yosemite (FAT) or Mammoth (MMH)' },
-  { re: /smoky|knoxville|tys\b/i, code: 'TYS', label: 'Knoxville (TYS) or Asheville (AVL)' },
-  { re: /zion|st\.?\s*george|sgu\b/i, code: 'SGU', label: 'St. George (SGU) or Las Vegas (LAS)' },
-  { re: /glacier national|kalispell|flathead|fca\b/i, code: 'FCA', label: 'Glacier Park International / Kalispell (FCA)' },
-  { re: /prague|prg\b/i, code: 'PRG', label: 'Prague (PRG)' },
-  { re: /barcelona|bcn\b/i, code: 'BCN', label: 'Barcelona (BCN)' },
-  { re: /banff|calgary|yyc\b/i, code: 'YYC', label: 'Calgary (YYC)' },
-];
-
 /**
  * Return 1–2 clean transport lines: airport (IATA), drive/shuttle, entrance.
- * Never return airline lists, landing-strip trivia, or wiki markup.
+ * Never invent a drive from a mainland hub (JFK, LHR, …) to an island.
  */
-function summarizeTransport(wikitext, place) {
+export function summarizeTransport(wikitext, place, arrivalAirport = null) {
   const classic = classicTransportBlurb(place);
   if (classic) return classic;
 
-  const blob = stripWikiMarkup(wikitext);
-  const iataMatch = blob.match(/\b([A-Z]{3})\b/);
-  const hint = IATA_HINTS.find((h) => h.re.test(place) || h.re.test(blob));
-  const airportLine = hint
-    ? `Fly into ${hint.label}.`
-    : iataMatch
-      ? `Fly into ${iataMatch[1]}.`
-      : `Fly into the nearest major airport serving ${place}.`;
+  const curated = CURATED_ARRIVAL_AIRPORTS.find((a) => a.re.test(String(place || '')));
+  const iataFromWiki = extractDestinationIata(wikitext);
+  let airport = arrivalAirport;
+  if (!airport && curated) {
+    airport = {
+      code: curated.code,
+      name: curated.name,
+      label: `${curated.name} (${curated.code})`,
+      island: curated.island,
+    };
+  }
+  if (!airport && iataFromWiki && !isOriginHubCode(iataFromWiki)) {
+    airport = { code: iataFromWiki, name: iataFromWiki, label: iataFromWiki, island: false };
+  }
 
   const lines = String(wikitext || '')
     .split('\n')
@@ -274,40 +374,76 @@ function summarizeTransport(wikitext, place) {
     .filter((l) => l.length > 30);
 
   const junk = (l) =>
-    /landing strip|airline|seasonal\)|aer lingus|aeroflot|bmibaby|no gas\/petrol|thumb|your own boat|marina|immi?grat/i.test(
+    /landing strip|airline|seasonal\)|aer lingus|aeroflot|bmibaby|jetblue|british airways|no gas\/petrol|thumb|your own boat|immi?grat|from the us|from canada|from europe|new york-jfk|london gatwick/i.test(
       l,
     ) || (l.split(',').length >= 4 && /air/i.test(l));
 
   const shuttle = lines.find(
-    (l) => /shuttle|transfer|bus from the airport|airport bus|taxi to/i.test(l) && !junk(l),
+    (l) => /shuttle|transfer|bus from the airport|airport bus|taxi to|taxi or/i.test(l) && !junk(l),
   );
   const road = lines.find(
     (l) => /highway|entrance|drive|route \d|road to|visitor center|pile gate|old town/i.test(l) && !junk(l),
   );
-
-  const second = shuttle
-    ? `${shuttle.slice(0, 120).replace(/\.$/, '')}.`
-    : road
-      ? `${road.slice(0, 120).replace(/\.$/, '')}.`
-      : `Drive or take a shuttle to the main entrance or old town for ${place}.`;
-
-  return `${airportLine} ${second}`;
+  const localHint = shuttle || road || null;
+  return buildArrivalTransportTip({ name: place }, airport, {
+    localHint: localHint ? localHint.slice(0, 120) : null,
+  });
 }
 
 function extractListingNames(wikitext) {
   const names = [];
+  const push = (n) => {
+    const clean = stripWikiMarkup(String(n || ''))
+      .replace(/[,;:.\s]+$/, '')
+      .trim();
+    if (clean && clean.length >= 3 && clean.length < 80) names.push(clean);
+  };
+
   const re = /\{\{\s*(?:see|do|listing|sleep|eat)[\s\S]*?\|\s*name\s*=\s*([^}|\n]+)/gi;
   let m;
-  while ((m = re.exec(wikitext))) {
+  while ((m = re.exec(wikitext))) push(m[1]);
+
+  // {{marker|type=see|name=…}}
+  const markerRe = /\{\{\s*marker[^}]*\|\s*name\s*=\s*([^}|\n]+)/gi;
+  while ((m = markerRe.exec(wikitext))) push(m[1]);
+
+  // '''[[Link]]''' or '''[[Link|Label]]'''
+  const linkRe = /'''\[\[([^\]|]+)(?:\|([^\]]+))?\]\]'''/g;
+  while ((m = linkRe.exec(wikitext))) push(m[2] || m[1]);
+
+  // '''Plain bold name''' (Nelson's Dockyard, Shirley Heights Lookout, …)
+  const boldRe = /'''([^'\n[\]]{3,70})'''/g;
+  while ((m = boldRe.exec(wikitext))) {
     const n = m[1].trim();
-    if (n && n.length < 80) names.push(n);
+    // Skip section-ish or activity verbs alone
+    if (/^(scuba diving|sailing|party|hike|cricket|carnival)$/i.test(n)) {
+      // Keep activity nouns that map to places when followed by place cues in same line — skip bare verbs
+      continue;
+    }
+    push(n);
   }
-  // Also [[Link]] headings
-  const linkRe = /'''\[\[([^\]|]+)(?:\|[^\]]+)?\]\]'''/g;
-  while ((m = linkRe.exec(wikitext))) {
-    names.push(m[1].trim());
+
+  // Capitalized place cues: Shirley Heights Lookout, Fig Tree Drive, Devil's Bridge
+  const placeCueRe =
+    /\b([A-Z][A-Za-z'.-]+(?:\s+[A-Z][A-Za-z'.-]+){0,3}\s+(?:Beach|Bay|Harbour|Harbor|Dockyard|Lookout|Heights|Drive|Point|Bridge|Park|Garden|Fort|Museum|Plantation|Reef|Marina|Hope))\b/g;
+  while ((m = placeCueRe.exec(wikitext))) push(m[1]);
+
+  // "Darkwood beach" style (proper name + lowercase beach/bay)
+  const softBeachRe = /\b([A-Z][A-Za-z'.-]+(?:\s+[A-Z][A-Za-z'.-]+)?)\s+(beach|bay)\b/g;
+  while ((m = softBeachRe.exec(wikitext))) {
+    push(`${m[1]} ${m[2].charAt(0).toUpperCase()}${m[2].slice(1)}`);
   }
-  return names;
+
+  return filterVisitableNames(names).filter((n) => {
+    if (/^(is|of|the|a|an|and|not|while|good|party|snorkeling|recommended|locals|small|southern|historic|old|british|views)\b/i.test(n)) {
+      return false;
+    }
+    if (/\b(recommended|snorkeling|fragment|southern end|while the|good views|party at|historic english)\b/i.test(n)) {
+      return false;
+    }
+    if ((n.match(/\s+/g) || []).length > 5) return false;
+    return true;
+  });
 }
 
 function settledValue(result, fallback) {
@@ -335,13 +471,15 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
   // Classic corridors already ship named camps/trails/transport — skip network I/O.
   if (hasClassic) {
     const corridor = findClassicCorridor(name, dest);
+    const airport = await resolveArrivalAirport(dest, { timeoutMs: 4000 }).catch(() => null);
     return {
       trails: [],
       trailheads: [],
       camps: [],
       attractions: (corridor.sights || []).map((s) => s.name),
       points: knownPlacePoints(name, dest),
-      transport: classicTransportBlurb(name, dest),
+      transport: classicTransportBlurb(name, dest) || buildArrivalTransportTip(dest, airport),
+      arrivalAirport: airport,
       osmError: null,
       voyageTitle: null,
       themes: cityDayThemes(name),
@@ -351,12 +489,14 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
 
   const guide = cityOutdoorGuide(name);
   if (guide) {
+    const airport = await resolveArrivalAirport(dest, { timeoutMs: 4000 }).catch(() => null);
     return {
       trails: guide.hikes.map((h) => ({ ...h, source: 'guide', kind: 'trail' })),
       trailheads: [],
       camps: [],
       attractions: (cityDayThemes(name) || []).flatMap((th) => th.items),
-      transport: classicTransportBlurb(name, dest),
+      transport: classicTransportBlurb(name, dest) || buildArrivalTransportTip(dest, airport),
+      arrivalAirport: airport,
       osmError: null,
       voyageTitle: null,
       themes: cityDayThemes(name),
@@ -364,11 +504,16 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
     };
   }
 
+  const airportPromise = resolveArrivalAirport(dest, { timeoutMs: Math.min(timeoutMs, 7000) });
+
   const tasks = [
     fetchOsmTrailFeatures({ lat, lon, nameHint: name, timeoutMs }),
+    fetchOsmTourismFeatures({ lat, lon, nameHint: name, timeoutMs }),
     fetchWikidataTrails(name),
+    fetchWikidataAttractions(name, { qid: dest.qid, timeoutMs }),
     fetchWikipediaTrailMentions(name),
-    fetchWikivoyage(name),
+    airportPromise.then((airport) => fetchWikivoyage(name, { arrivalAirport: airport })),
+    airportPromise,
   ];
 
   const settled = await Promise.allSettled(
@@ -376,20 +521,24 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
       Promise.race([
         p,
         new Promise((_, reject) =>
-          setTimeout(() => reject(new Error(`feature gather timeout ${timeoutMs}ms`)), timeoutMs + 500),
+          setTimeout(() => reject(new Error(`feature gather timeout ${timeoutMs}ms`)), timeoutMs + 800),
         ),
       ]),
     ),
   );
 
   const osm = settledValue(settled[0], { routes: [], trailheads: [], camps: [], error: 'osm-timeout' });
-  const wdTrails = settledValue(settled[1], []);
-  const wikiMentions = settledValue(settled[2], []);
-  const voyage = settledValue(settled[3], { transport: null, see: [], title: null });
+  const osmTourism = settledValue(settled[1], { attractions: [], points: {} });
+  const wdTrails = settledValue(settled[2], []);
+  const wdAttractions = settledValue(settled[3], []);
+  const wikiMentions = settledValue(settled[4], []);
+  const voyage = settledValue(settled[5], { transport: null, see: [], title: null });
+  const arrivalAirport = settledValue(settled[6], null);
 
   const trailMap = new Map();
   const addTrail = (t) => {
     if (!t?.name) return;
+    if (!isVisitablePoi(t.name, { kind: 'trail' })) return;
     if (nameBelongsToOtherPark(t.name, name, dest)) return;
     if (!nearDestination(t, dest, 30)) return;
     const key = t.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -413,14 +562,12 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
     ...wikiMentions.filter((x) => x.kind === 'trail'),
   ].forEach(addTrail);
 
-  // Filter out the park itself as a "trail"
   const placeKey = name.toLowerCase().replace(/[^a-z0-9]+/g, '');
   let trails = [...trailMap.values()].filter((t) => {
     const k = t.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
-    return k !== placeKey && !/^list of/i.test(t.name);
+    return k !== placeKey && !/^list of/i.test(t.name) && isVisitablePoi(t.name, { kind: 'trail' });
   });
 
-  // Prefer items that look like trails
   trails.sort((a, b) => {
     const score = (t) =>
       (/trail|path|loop|creek|falls|dome|rim|trek|lake|overlook/i.test(t.name) ? 5 : 0) +
@@ -431,35 +578,112 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
   });
 
   const noiseAttraction = (n) =>
-    /picnic area|landscape viewing|dalmatinerbahn|scenery stop|gateway town dinner|stargazing|recovery|\boffice\b|\bprefecture\b|\bagency\b|\buniversity\b|\brailway station\b/i.test(
+    /picnic area|landscape viewing|dalmatinerbahn|scenery stop|gateway town dinner|stargazing|recovery|\boffice\b|\bprefecture\b|\bagency\b|\buniversity\b|\brailway station\b|^cricket$|^scuba diving$|^sailing$|^party$|^carnival$/i.test(
       n,
     ) || n.toLowerCase().replace(/[^a-z0-9]+/g, '') === placeKey;
 
-  const attractions = [
-    ...voyage.see,
-    ...wikiMentions.filter((x) => x.kind === 'attraction').map((x) => x.name),
-  ]
-    .map((n) => stripWikiMarkup(n).replace(/[,;:.\s]+$/, ''))
-    .filter((n) => n && n.length > 2 && n.length < 80 && !noiseAttraction(n))
-    .filter((n) => !nameBelongsToOtherPark(n, name, dest))
-    .filter((n, i, arr) => arr.findIndex((x) => x.toLowerCase() === n.toLowerCase()) === i);
+  const attractionEntries = [];
+  const pushAttr = (nameOrObj, extra = {}) => {
+    const n = typeof nameOrObj === 'string' ? nameOrObj : nameOrObj?.name;
+    if (!n) return;
+    const clean = stripWikiMarkup(n).replace(/[,;:.\s]+$/, '');
+    if (!clean || noiseAttraction(clean)) return;
+    if (!isVisitablePoi(clean, { osmTags: extra.osmTags || nameOrObj?.osmTags })) return;
+    if (nameBelongsToOtherPark(clean, name, dest)) return;
+    const ferry = needsInterIslandTransfer(name, clean);
+    attractionEntries.push({
+      name: clean,
+      lat: extra.lat ?? nameOrObj?.lat ?? null,
+      lon: extra.lon ?? nameOrObj?.lon ?? null,
+      kind: extra.kind || nameOrObj?.kind || 'attraction',
+      interIsland: ferry.needed ? ferry.tip : null,
+      source: extra.source || nameOrObj?.source || 'mixed',
+    });
+  };
 
-  const transport = classicTransportBlurb(name, dest) || voyage.transport;
+  for (const a of osmTourism.attractions || []) pushAttr(a, { osmTags: a.osmTags, source: 'osm' });
+  for (const a of wdAttractions) pushAttr(a, { source: 'wikidata' });
+  for (const n of voyage.see || []) pushAttr(n, { source: 'wikivoyage' });
+  for (const x of wikiMentions.filter((m) => m.kind === 'attraction')) {
+    pushAttr(x.name, { source: 'wikipedia' });
+  }
+
+  const preferMainIsland = /\bantigua and barbuda\b|\bantigua\b/i.test(name);
+  const deduped = [];
+  const seenAttr = new Set();
+  const foldAttr = (n) =>
+    String(n)
+      .toLowerCase()
+      .replace(/\s*\([^)]*\)\s*/g, ' ')
+      .replace(/\b(lookout|antigua and barbuda|antigua|barbuda)\b/g, ' ')
+      .replace(/[^a-z0-9]+/g, '');
+  for (const a of attractionEntries) {
+    const key = a.name.toLowerCase();
+    const folded = foldAttr(a.name);
+    if (seenAttr.has(key) || (folded && seenAttr.has(`~${folded}`))) continue;
+    if (preferMainIsland && /^barbuda$/i.test(a.name)) continue;
+    // Prefer cleaner titles over "X, Antigua and Barbuda" / long UNESCO names when a short form exists later
+    if (/,\s*antigua and barbuda$/i.test(a.name) && attractionEntries.some((o) => foldAttr(o.name) === folded && o.name.length < a.name.length)) {
+      continue;
+    }
+    seenAttr.add(key);
+    if (folded) seenAttr.add(`~${folded}`);
+    // Strip trailing country disambiguator for day items
+    const cleaned = {
+      ...a,
+      name: a.name.replace(/\s*\(Antigua and Barbuda\)\s*$/i, '').replace(/,\s*Antigua and Barbuda\s*$/i, '').trim(),
+    };
+    deduped.push(cleaned);
+  }
+
+  const coastal = isCoastalPlace(name);
+  deduped.sort((a, b) => {
+    const score = (x) =>
+      (/beach|bay|dockyard|lookout|heights|reef|harbour|harbor|bridge|drive|fort|stingray|plantation|windmill/i.test(
+        x.name,
+      )
+        ? 10
+        : 0) +
+      (x.kind === 'beach' ? 8 : 0) +
+      (x.kind === 'viewpoint' || x.kind === 'attraction' ? 3 : 0) +
+      (x.source === 'wikivoyage' ? 4 : 0) +
+      (x.source === 'wikidata' ? 3 : 0) +
+      (x.lat != null ? 2 : 0) +
+      (x.source === 'osm' ? 1 : 0) -
+      (/restaurant|cafe|café|beach club|by the sea|abracadabra|pillars$|sun ra/i.test(x.name) ? 6 : 0) -
+      (x.interIsland ? 5 : 0);
+    return score(b) - score(a);
+  });
+
+  const attractions = deduped.slice(0, coastal ? 20 : 16).map((a) => a.name);
+  const attractionMeta = Object.fromEntries(deduped.slice(0, 24).map((a) => [a.name, a]));
+
+  const transport =
+    classicTransportBlurb(name, dest) ||
+    voyage.transport ||
+    buildArrivalTransportTip(dest, arrivalAirport);
+
+  const points = {
+    ...(osmTourism.points || {}),
+    ...Object.fromEntries(
+      [...trails, ...(osm.trailheads || []), ...(osm.camps || []), ...deduped]
+        .filter((f) => f.name && f.lat != null && f.lon != null)
+        .map((f) => [f.name, { lat: f.lat, lon: f.lon }]),
+    ),
+  };
 
   return {
     trails: trails.slice(0, 12),
     trailheads: (osm.trailheads || []).filter((t) => nearDestination(t, dest, 25)),
     camps: (osm.camps || []).filter((c) => nearDestination(c, dest, 25)),
-    attractions: attractions.slice(0, 16),
+    attractions,
+    attractionMeta,
     transport,
-    osmError: osm.error || null,
+    arrivalAirport,
+    osmError: osm.error || osmTourism.error || null,
     voyageTitle: voyage.title,
     themes: cityDayThemes(name),
-    points: Object.fromEntries(
-      [...trails, ...(osm.trailheads || []), ...(osm.camps || [])]
-        .filter((f) => f.name && f.lat != null && f.lon != null)
-        .map((f) => [f.name, { lat: f.lat, lon: f.lon }]),
-    ),
+    points,
   };
 }
 
@@ -596,6 +820,7 @@ export function buildGroundedRoutes(dest, features, nights) {
   const trailhead = pickTrailhead(features, dest.name, dest);
   const transportIn =
     features.transport ||
+    buildArrivalTransportTip(dest, features.arrivalAirport) ||
     `Travel to the gateway for ${dest.name}, then shuttle or vehicle to ${trailhead}.`;
   const routes = [];
 
@@ -711,31 +936,49 @@ function slug(s) {
  */
 export function buildGroundedIdeas(dest, features, routes) {
   const trails = (features.trails || []).map((t) => t.name);
-  const attractions = (features.attractions || []).filter(Boolean);
+  const attractions = filterVisitableNames(features.attractions || []);
   const dayHikes = (routes || []).filter((r) => r.activity === 'hiking').map((r) => r.name);
   const themes = features.themes || cityDayThemes(dest.name);
+  const meta = features.attractionMeta || {};
 
-  const hikeList = [...new Set([...dayHikes, ...trails])].slice(0, 8);
+  const hikeList = filterVisitableNames([...new Set([...dayHikes, ...trails])], { kind: 'trail' }).slice(0, 8);
   // Flatten themed items first so we have more unique attractions
   const themedItems = themes ? themes.flatMap((t) => t.items) : [];
-  const sightList = [...new Set([...themedItems, ...attractions])].slice(0, 24);
+  const sightList = filterVisitableNames([...new Set([...themedItems, ...attractions])]).slice(0, 24);
   const guide = cityOutdoorGuide(dest.name);
   const pick = (re, fallback) => {
     const hits = sightList.filter((s) => re.test(s));
     return hits.length >= 2 ? hits : fallback;
   };
-  const cityList = guide?.city || pick(/museum|market|gallery|district|quarter|old town|street|neighbo|plaza|square|night|food|caf|village/i, sightList);
-  const outdoorList = guide?.outdoors || pick(/lake|park|garden|river|falls|meadow|beach|grove|forest|island|cove|canyon|view/i, sightList.slice(0, 6));
+  const cityList = guide?.city || pick(/museum|market|gallery|district|quarter|old town|street|neighbo|plaza|square|night|food|caf|village|harbour|harbor|dockyard/i, sightList);
+  const outdoorList = guide?.outdoors || pick(/lake|park|garden|river|falls|meadow|beach|grove|forest|island|cove|canyon|view|lookout|heights|drive/i, sightList.slice(0, 8));
+  const beachList = pick(
+    /beach|bay|reef|snorkel|cove|harbour|harbor|marina|catamaran|stingray|dockyard/i,
+    outdoorList.filter((s) => /beach|bay|reef|harbour|harbor|marina|heights|lookout/i.test(s)),
+  );
+  // Enrich beach list with OSM beaches tagged as such
+  for (const [n, m] of Object.entries(meta)) {
+    if ((m.kind === 'beach' || /beach|bay/i.test(n)) && !beachList.includes(n) && isVisitablePoi(n)) {
+      beachList.push(n);
+    }
+  }
+
+  // Attach ferry tips for any inter-island attractions that remain
+  const ferryTips = sightList
+    .map((n) => meta[n]?.interIsland || needsInterIslandTransfer(dest.name, n).tip)
+    .filter(Boolean);
 
   return {
-    highlights: [...sightList.slice(0, 2), ...hikeList.slice(0, 2)].slice(0, 3),
+    highlights: [...beachList.slice(0, 2), ...sightList.slice(0, 2), ...hikeList.slice(0, 1)].filter(Boolean).slice(0, 3),
     dayThemes: themes,
+    ferryTips: [...new Set(ferryTips)].slice(0, 3),
     itineraryIdeas: {
       sightseeing: sightList,
-      hiking: hikeList.length ? hikeList : [`Day hike near ${dest.name}`],
-      outdoors: outdoorList,
+      hiking: hikeList.length ? hikeList : isCoastalPlace(dest.name) ? beachList.slice(0, 2) : [`Day hike near ${dest.name}`],
+      outdoors: outdoorList.length ? outdoorList : beachList,
       city: cityList,
       backpacking: hikeList.slice(0, 2),
+      beach: beachList.length ? beachList : outdoorList.filter((s) => /beach|bay|reef|harbour|lookout|heights/i.test(s)),
     },
     noVerifiedRouteNote: null,
   };

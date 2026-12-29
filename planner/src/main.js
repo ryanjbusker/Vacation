@@ -12,6 +12,7 @@ import {
   HOME_AIRPORTS,
   estimateTripCost,
   normalizeAirportCode,
+  TRIP_OCCASIONS,
 } from './lib/scoring.js';
 import { assetUrl } from './lib/assets.js';
 import { discoverDestinations, fetchAiItinerary, lookupPlace } from './lib/api.js';
@@ -34,12 +35,14 @@ const state = {
     region: 'ANY',
     nights: 4,
     homeAirport: 'IAH',
+    occasion: null,
     weights: {
-      sightseeing: 20,
-      hiking: 25,
-      outdoors: 30,
+      sightseeing: 15,
+      hiking: 20,
+      outdoors: 25,
       city: 15,
       backpacking: 10,
+      beach: 15,
     },
   },
   results: [],
@@ -176,6 +179,19 @@ function renderModeToggle() {
         data-action="mode-place" aria-selected="${mode === 'place'}">I know where I'm going</button>
     </div>
   `;
+}
+
+function renderOccasionSelect(id = 'trip-occasion') {
+  const current = state.prefs.occasion || '';
+  const opts = TRIP_OCCASIONS.map(
+    (o) => `<option value="${o.id}" ${o.id === current ? 'selected' : ''}>${o.label}</option>`,
+  ).join('');
+  return `
+    <div class="field">
+      <label for="${id}">Trip occasion <span class="optional">(optional)</span></label>
+      <select id="${id}" name="occasion">${opts}</select>
+      <p class="hint">Steers pacing — honeymoon favors beach time, sunsets, and romantic dinners.</p>
+    </div>`;
 }
 
 function renderAirportSelect(id = 'home-airport') {
@@ -440,6 +456,7 @@ function renderPrefs() {
         </div>
 
         ${renderAirportSelect('home-airport')}
+        ${renderOccasionSelect('trip-occasion')}
 
         <div class="field" style="margin-top:1.15rem">
           <label>Location</label>
@@ -513,7 +530,7 @@ function renderLookup() {
           ${renderModeToggle()}
           <div class="suggest-box place-tune">
             <h3>Shape this trip</h3>
-            <p class="suggest-blurb">Sliders start from this place’s suggested profile — change them freely. Heavy hiking → trail days; heavy city/sightseeing → museums & neighborhoods.</p>
+            <p class="suggest-blurb">Sliders start from this place’s suggested profile — change them freely. Heavy beach → beaches & sunsets; heavy hiking → trail days; heavy city/sightseeing → museums & neighborhoods.</p>
             <p class="suggest-match">Profile hint: ${escapeHtml(suggested.blurb || '')}</p>
 
             <div class="form-grid two">
@@ -528,6 +545,7 @@ function renderLookup() {
               </div>
             </div>
             ${renderAirportSelect('place-home-airport')}
+            ${renderOccasionSelect('place-occasion')}
             ${renderWeightSliders(weights)}
             <button class="btn btn-secondary reset-weights" type="button" data-action="reset-place-weights">Reset to place profile</button>
             <p class="cost-line" data-live-cost>${liveCostHtml(liveCost, cmp)}</p>
@@ -828,11 +846,13 @@ function readPrefsFromDom() {
   const nights = Math.max(1, Math.min(14, Math.round(Number(val('#nights') ?? val('#place-nights') ?? state.prefs.nights) || 1)));
   const region = val('input[name="region"]:checked') || state.prefs.region;
   const homeAirport = normalizeAirportCode(val('#home-airport') ?? val('#place-home-airport') ?? state.prefs.homeAirport);
+  const occasionRaw = String(val('#trip-occasion') ?? val('#place-occasion') ?? state.prefs.occasion ?? '').toLowerCase();
+  const occasion = ['honeymoon', 'family', 'adventure', 'friends'].includes(occasionRaw) ? occasionRaw : null;
   const weights = { ...state.prefs.weights };
   document.querySelectorAll('[data-weight]').forEach((el) => {
     weights[el.dataset.weight] = Number(el.value);
   });
-  state.prefs = { budget, nights, region, homeAirport, weights };
+  state.prefs = { budget, nights, region, homeAirport, occasion, weights };
 }
 
 let toastTimer = null;
@@ -1213,7 +1233,8 @@ const actions = {
       region: 'US',
       nights: 4,
       homeAirport: state.prefs.homeAirport || 'IAH',
-      weights: { sightseeing: 10, hiking: 25, outdoors: 35, city: 10, backpacking: 20 },
+      occasion: null,
+      weights: { sightseeing: 10, hiking: 25, outdoors: 35, city: 10, backpacking: 20, beach: 0 },
     };
     setStep('prefs');
   },
