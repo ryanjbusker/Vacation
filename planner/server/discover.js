@@ -120,7 +120,16 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
     }
   }
 
-  const attractionMeta = await enrichAttractionMedia(features.attractionMeta || {}, {
+  // Build meta from attraction list if attractionMeta is sparse
+  let rawMeta = { ...(features.attractionMeta || {}) };
+  for (const a of features.attractions || []) {
+    const name = typeof a === 'string' ? a : a?.name;
+    if (!name) continue;
+    if (!rawMeta[name]) {
+      rawMeta[name] = typeof a === 'string' ? { name } : { ...a };
+    }
+  }
+  const attractionMeta = await enrichAttractionMedia(rawMeta, {
     placeName: dest.name,
     points: features.points || {},
   });

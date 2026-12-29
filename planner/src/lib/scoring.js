@@ -483,7 +483,12 @@ export function scoreDestination(dest, prefs) {
     const maxH = Number(prefs.maxDriveHours) || 12;
     driveFit = driveFitScore(dest, home, maxH);
     const est = estimateDriveFallback(home, dest);
-    if (travelMode === 'drive' && (driveFit <= 0 || (est && est.durationHours > maxH * 1.05))) {
+    // Hard-filter only during discovery ranking — place-first / explicit picks stay selectable.
+    if (
+      prefs.enforceMaxDrive &&
+      travelMode === 'drive' &&
+      (driveFit <= 0 || (est && est.durationHours > maxH * 1.05))
+    ) {
       return null;
     }
     if (driveFit <= 10) {

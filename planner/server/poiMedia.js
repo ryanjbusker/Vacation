@@ -32,6 +32,26 @@ async function fetchJson(url, { timeoutMs = 8000 } = {}) {
   }
 }
 
+async function commonsThumb(query) {
+  try {
+    const searchUrl =
+      `https://commons.wikimedia.org/w/api.php?action=query&generator=search` +
+      `&gsrsearch=${encodeURIComponent(query)}&gsrnamespace=6&gsrlimit=4` +
+      `&prop=imageinfo&iiprop=url|mime&iiurlwidth=800&format=json`;
+    const data = await fetchJson(searchUrl, { timeoutMs: 8000 });
+    for (const p of Object.values(data.query?.pages || {})) {
+      const ii = (p.imageinfo || [])[0];
+      if (!ii || !String(ii.mime || '').startsWith('image/')) continue;
+      if (/svg|djvu|pdf/i.test(ii.mime || '')) continue;
+      const url = cleanImageUrl(ii.thumburl || ii.url);
+      if (url) return url;
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
 /**
  * Batch Wikipedia pageimages + extracts for titles.
  */
@@ -93,18 +113,21 @@ export async function enrichAttractionMedia(attractionMeta = {}, { placeName = '
   const mediaByTitle = await fetchWikipediaMedia([...titles, ...titled].slice(0, 24));
 
   const out = {};
+  let geocodeBudget = 8;
+  let commonsBudget = 10;
   for (const [name, info] of entries) {
+    const placeShort = placeName.split(/&|,/)[0].trim();
     const media =
       mediaByTitle[name] ||
-      mediaByTitle[`${name}, ${placeName.split(/&|,/)[0].trim()}`] ||
+      mediaByTitle[`${name}, ${placeShort}`] ||
       {};
     let lat = info.lat ?? points[name]?.lat ?? null;
     let lon = info.lon ?? points[name]?.lon ?? null;
 
-    // Geocode missing coordinates (best-effort, capped)
-    if ((lat == null || lon == null) && Object.keys(out).length < 12) {
+    if ((lat == null || lon == null) && geocodeBudget > 0) {
+      geocodeBudget -= 1;
       try {
-        const geo = await geocodePlace(`${name}, ${placeName}`);
+        const geo = await geocodePlace(`${name}, ${placeShort || placeName}`);
         if (geo?.source === 'nominatim' && geo.lat != null) {
           lat = geo.lat;
           lon = geo.lon;
@@ -114,18 +137,25 @@ export async function enrichAttractionMedia(attractionMeta = {}, { placeName = '
       }
     }
 
+    let image = info.image || media.image || null;
+    if (!image && commonsBudget > 0) {
+      commonsBudget -= 1;
+      image = await commonsThumb(`${name} ${placeShort}`.trim());
+    }
+
+    const kind = mapKindToExplore(info.kind || info.category, name);
     out[name] = {
       ...info,
       lat,
       lon,
-      image: info.image || media.image || null,
-      thumbnail: info.thumbnail || media.image || null,
+      image,
+      thumbnail: info.thumbnail || image || null,
       description:
         info.description ||
         media.description ||
-        `${name} — a place to visit in ${placeName || 'this destination'}.`,
-      kind: mapKindToExplore(info.kind || info.category, name),
-      category: mapKindToExplore(info.kind || info.category, name),
+        `${name} in ${placeShort || placeName || 'this destination'}.`,
+      kind,
+      category: kind,
       source: info.source || 'poi',
     };
   }

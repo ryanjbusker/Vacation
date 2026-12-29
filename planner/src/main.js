@@ -1224,10 +1224,17 @@ async function runSearch() {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 
   try {
-    const payload = await discoverDestinations(state.prefs);
+    const discoverPrefs = {
+      ...state.prefs,
+      enforceMaxDrive: state.prefs.travelMode === 'drive',
+    };
+    const payload = await discoverDestinations(discoverPrefs);
     const pool = payload.destinations?.length ? payload.destinations : [];
     state.discoverMeta = payload.meta || null;
-    state.results = rankDestinations(pool.length ? pool : DESTINATIONS, state.prefs);
+    state.results = rankDestinations(pool.length ? pool : DESTINATIONS, {
+      ...state.prefs,
+      enforceMaxDrive: state.prefs.travelMode === 'drive',
+    });
     if (!state.results.length) {
       if (state.prefs.travelMode === 'drive') {
         state.results = rankDestinations(DESTINATIONS, state.prefs);

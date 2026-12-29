@@ -219,4 +219,15 @@ const antiguaGuatemala = {
   console.log('ok: curated match rejects Antigua Guatemala prefix collision');
 }
 
+{
+  const { seedPlacesWithinDrive } = await import('./nearby.js');
+  const within6 = seedPlacesWithinDrive(DEFAULT_HOME, 6);
+  assert.ok(within6.length >= 3, `expected nearby TX seeds within 6h, got ${within6.map((d) => d.name)}`);
+  assert.ok(within6.every((d) => withinMaxDriveHours(d, DEFAULT_HOME, 6)));
+  assert.ok(!within6.some((d) => /big bend/i.test(d.name)), 'Big Bend must not appear at 6h from Katy');
+  const within14 = seedPlacesWithinDrive(DEFAULT_HOME, 14);
+  assert.ok(within14.some((d) => /big bend/i.test(d.name)));
+  console.log('ok: drive seed discovery within max hours', within6.map((d) => d.name).slice(0, 6));
+}
+
 console.log('all drive-explore tests passed');

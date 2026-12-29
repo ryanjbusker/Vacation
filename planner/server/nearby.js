@@ -77,6 +77,71 @@ export function curatedWithinDrive(home, maxHours = 12) {
 }
 
 /**
+ * Static US road-trip seeds so Drive discovery still works when Wikidata around is empty/slow.
+ * Coords are approximate city/park centers.
+ */
+export const DRIVE_SEED_PLACES = [
+  { name: 'Galveston', region: 'Texas, USA', lat: 29.3013, lon: -94.7977, kind: 'city', tags: ['beach', 'city'] },
+  { name: 'Houston', region: 'Texas, USA', lat: 29.7604, lon: -95.3698, kind: 'city', tags: ['city', 'sightseeing'] },
+  { name: 'Austin', region: 'Texas, USA', lat: 30.2672, lon: -97.7431, kind: 'city', tags: ['city', 'outdoors'] },
+  { name: 'San Antonio', region: 'Texas, USA', lat: 29.4241, lon: -98.4936, kind: 'city', tags: ['sightseeing', 'city'] },
+  { name: 'New Braunfels', region: 'Texas, USA', lat: 29.703, lon: -98.1245, kind: 'city', tags: ['outdoors', 'water'] },
+  { name: 'College Station', region: 'Texas, USA', lat: 30.628, lon: -96.3344, kind: 'city', tags: ['city'] },
+  { name: 'Brazos Bend State Park', region: 'Texas, USA', lat: 29.3707, lon: -95.595, kind: 'park', tags: ['outdoors', 'hiking'] },
+  { name: 'Sam Houston National Forest', region: 'Texas, USA', lat: 30.5, lon: -95.15, kind: 'park', tags: ['outdoors', 'hiking'] },
+  { name: 'Fredericksburg', region: 'Texas, USA', lat: 30.2752, lon: -98.872, kind: 'city', tags: ['sightseeing', 'food'] },
+  { name: 'Waco', region: 'Texas, USA', lat: 31.5493, lon: -97.1467, kind: 'city', tags: ['city'] },
+  { name: 'Dallas', region: 'Texas, USA', lat: 32.7767, lon: -96.797, kind: 'city', tags: ['city'] },
+  { name: 'Fort Worth', region: 'Texas, USA', lat: 32.7555, lon: -97.3308, kind: 'city', tags: ['city'] },
+  { name: 'Corpus Christi', region: 'Texas, USA', lat: 27.8006, lon: -97.3964, kind: 'city', tags: ['beach'] },
+  { name: 'New Orleans', region: 'Louisiana, USA', lat: 29.9511, lon: -90.0715, kind: 'city', tags: ['city', 'food'] },
+  { name: 'Hot Springs National Park', region: 'Arkansas, USA', lat: 34.5217, lon: -93.0422, kind: 'park', tags: ['outdoors'] },
+  { name: 'Oklahoma City', region: 'Oklahoma, USA', lat: 35.4676, lon: -97.5164, kind: 'city', tags: ['city'] },
+  { name: 'Santa Fe', region: 'New Mexico, USA', lat: 35.687, lon: -105.9378, kind: 'city', tags: ['sightseeing'] },
+  { name: 'Palo Duro Canyon State Park', region: 'Texas, USA', lat: 34.948, lon: -101.667, kind: 'park', tags: ['hiking', 'outdoors'] },
+  { name: 'Big Bend National Park', region: 'Texas, USA', lat: 29.1275, lon: -103.2425, kind: 'park', tags: ['hiking', 'outdoors'] },
+  { name: 'Guadalupe Mountains National Park', region: 'Texas, USA', lat: 31.923, lon: -104.86, kind: 'park', tags: ['hiking'] },
+  { name: 'Colorado Springs', region: 'Colorado, USA', lat: 38.8339, lon: -104.8214, kind: 'city', tags: ['outdoors'] },
+  { name: 'Rocky Mountain National Park', region: 'Colorado, USA', lat: 40.3428, lon: -105.6836, kind: 'park', tags: ['hiking', 'outdoors'] },
+];
+
+export function seedPlacesWithinDrive(home, maxHours = 12) {
+  return DRIVE_SEED_PLACES.filter((p) => withinMaxDriveHours(p, home, maxHours)).map((p) => {
+    const est = estimateDriveFallback(home, p);
+    const scores =
+      p.kind === 'park'
+        ? { sightseeing: 70, hiking: 90, outdoors: 95, city: 15, backpacking: 50, beach: 5 }
+        : { sightseeing: 75, hiking: 30, outdoors: 50, city: 90, backpacking: 5, beach: p.tags?.includes('beach') ? 85 : 10 };
+    return {
+      id: `seed-${p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+      name: p.name,
+      region: p.region,
+      country: 'US',
+      lat: p.lat,
+      lon: p.lon,
+      short: `About ${est?.durationText || '?'} from ${home.label || 'home'}.`,
+      tags: p.tags || [p.kind],
+      scores,
+      nightlyLodging: p.kind === 'park' ? 140 : 170,
+      dailyFood: 55,
+      dailyActivities: 40,
+      transportIn: 40,
+      live: false,
+      source: 'drive-seed',
+      kind: p.kind,
+      routes: [],
+      itineraryIdeas: {},
+      placePoints: {},
+      distanceMi: est?.distanceMi || null,
+      imageFallback:
+        p.tags?.includes('beach')
+          ? 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=1200&q=80'
+          : 'https://images.unsplash.com/photo-1469854523086-cc02fe5d8800?w=1200&q=80',
+    };
+  });
+}
+
+/**
  * Map a nearby Wikidata hit into a discover-shaped destination (light enrich).
  */
 export async function mapNearbyToDestination(candidate, home) {
@@ -134,10 +199,11 @@ export async function discoverDriveCandidates(home, { maxDriveHours = 12, region
   const curated = curatedWithinDrive(home, maxDriveHours).filter(
     (d) => region === 'ANY' || region === 'US' || d.country === region,
   );
+  const seeds = seedPlacesWithinDrive(home, maxDriveHours);
 
   const wdHits = await discoverNearbyWikidata(home, { radiusMi, limit: 14 });
   const mapped = [];
-  for (const hit of wdHits.slice(0, 10)) {
+  for (const hit of wdHits.slice(0, 8)) {
     try {
       const dest = await mapNearbyToDestination(hit, home);
       if (!dest) continue;
@@ -150,7 +216,7 @@ export async function discoverDriveCandidates(home, { maxDriveHours = 12, region
 
   const seen = new Set();
   const merged = [];
-  for (const d of [...curated, ...mapped]) {
+  for (const d of [...seeds, ...curated, ...mapped]) {
     const key = String(d.name || '')
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '');
@@ -164,6 +230,7 @@ export async function discoverDriveCandidates(home, { maxDriveHours = 12, region
       radiusMi,
       maxDriveHours,
       curatedCount: curated.length,
+      seedCount: seeds.length,
       nearbyCount: mapped.length,
       userAgent: USER_AGENT,
     },

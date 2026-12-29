@@ -142,6 +142,14 @@ export function filterCardsByWeights(cards, weights = {}) {
 
 export function filterCardsByCategory(cards, category = 'all') {
   if (!category || category === 'all') return cards;
+  if (category === 'water') {
+    return (cards || []).filter((c) => c.category === 'water' || c.category === 'beach');
+  }
+  if (category === 'tour') {
+    return (cards || []).filter(
+      (c) => c.category === 'tour' || /\b(tour|cruise|catamaran|boat|zip\s*line|excursion)\b/i.test(c.name),
+    );
+  }
   return (cards || []).filter((c) => c.category === category);
 }
 
