@@ -372,11 +372,12 @@ function httpErr(status, message) {
   const started = Date.now();
   const result = await withMockFetch(async (url, opts) => {
     if (String(url).includes('/models')) {
-      return modelsList(['openai/gpt-oss-120b', 'openai/gpt-oss-20b']);
+      // Fast primary is preferred; include it so we exercise 429 → next model.
+      return modelsList(['llama-3.1-8b-instant', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b']);
     }
     const body = JSON.parse(opts.body);
     chatModels.push(body.model);
-    if (body.model === 'openai/gpt-oss-120b') {
+    if (body.model === 'llama-3.1-8b-instant') {
       return httpErr(429, 'Rate limit reached for model');
     }
     return chatOk(
@@ -393,7 +394,7 @@ function httpErr(status, message) {
 
   assert.ok(result.itinerary, result.error);
   assert.equal(result.model, 'openai/gpt-oss-20b');
-  assert.ok(chatModels.includes('openai/gpt-oss-120b'));
+  assert.ok(chatModels.includes('llama-3.1-8b-instant'), `expected fast primary first, got ${chatModels.join(',')}`);
   assert.ok(chatModels.includes('openai/gpt-oss-20b'));
   assert.ok(Date.now() - started >= 500, 'expected brief backoff before next model');
   assert.match(result.error || 'rate_limit_backoff', /rate_limit/);
@@ -438,7 +439,7 @@ function httpErr(status, message) {
       assert.notEqual(d.focus, 'beach', `day ${d.day}: ${d.items.join('; ')}`);
     }
   }
-  assert.equal(slimFactsPayload({ destination: 'X', ideasByFocus: { beach: [1, 2, 3, 4, 5, 6, 7] } }).ideasByFocus.beach.length, 5);
+  assert.equal(slimFactsPayload({ destination: 'X', ideasByFocus: { beach: [1, 2, 3, 4, 5, 6, 7] } }).ideasByFocus.beach.length, 4);
   assert.match(simplifiedItinerarySystemPrompt(6), /valid JSON/);
   console.log('ok: place alias dedupe and stop-based day focus');
 }
@@ -483,7 +484,8 @@ function httpErr(status, message) {
 
   assert.equal(status.aiAvailable, true);
   assert.equal(status.provider, 'groq');
-  assert.equal(status.model, 'openai/gpt-oss-120b');
+  // Fast models preferred: 20b wins when 8b-instant is not in the available list.
+  assert.equal(status.model, 'openai/gpt-oss-20b');
   assert.deepEqual(status.models, ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']);
   assert.equal(JSON.stringify(status).includes('test-key'), false);
   console.log('ok: getAiStatus returns model + available ids, no key');
