@@ -971,7 +971,8 @@ function buildArrivalDay({ hotel, pack, dest, usedNames, usedAmenities, seedItem
   const blocks = { morning: [], afternoon, evening };
   return {
     title: `Arrival and settle at ${hotel.name}`,
-    focus: 'beach',
+    focus: 'travel',
+    pacing: 'travel',
     blocks,
     items: flattenBlocksToItems(blocks).map(formatBlockEntry),
     tips: [
@@ -1573,7 +1574,8 @@ function isDestHikeName(dest, name) {
 function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false }, dest = null } = {}) {
   const arrivalPartial = day.pacing === 'travel' && day.day === 1;
   const departurePartial = day.pacing === 'travel' && day.day > 1;
-  const isEveningish = (t) => /\b(dinner|evening|sunset|nightcap|stargaz)\b/i.test(String(t));
+  const isEveningish = (t) =>
+    /\b(dinner|evening|sunset|nightcap|stargaz|night-?sky)\b/i.test(String(t));
   const blocks = {
     morning: [],
     afternoon: [],
@@ -1687,6 +1689,25 @@ function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false }, 
         pool.find((n) => !isDestHikeName(dest, n)) ||
         (!morningIsHike ? prefer[0] || pool[0] : null);
       if (pick) afternoonItems = [pick];
+      // Same-area non-hike fallbacks when the explore pool is thin (keep short-hike days full).
+      if (!afternoonItems.length && morningIsHike) {
+        const fallbacks = [
+          ...((dest?.itineraryIdeas?.sightseeing || []).length
+            ? dest.itineraryIdeas.sightseeing
+            : []),
+          ...Object.keys(dest?.placePoints || {}),
+          ...Object.keys(dest?.attractionMeta || {}),
+        ].filter(
+          (n) =>
+            n &&
+            !isPlaceholderItem(n, { destName: dest?.name }) &&
+            !isScenicDriveName(n) &&
+            !isDestHikeName(dest, n) &&
+            !used.has(stripItemLabel(n).toLowerCase()) &&
+            placesNearAnchor(dest, n, hotel || day.route || primary, SAME_AREA_MAX_MI),
+        );
+        if (fallbacks[0]) afternoonItems = [fallbacks[0]];
+      }
     }
     blocks.afternoon = afternoonItems.slice(0, 2).map((t) => blockEntry(t, { durationHours: 2.5 }));
   }

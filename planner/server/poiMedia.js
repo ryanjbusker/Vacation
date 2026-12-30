@@ -129,8 +129,9 @@ export async function enrichAttractionMedia(attractionMeta = {}, { placeName = '
     return score(nameA, infoA) - score(nameB, infoB);
   });
   const mediaTitles = rankedEntries.map(([name]) => name);
+  // Cap media fan-out so cold Antigua stays near ~12s without shrinking the stop pool.
   const mediaByTitle = await fetchWikipediaMedia(
-    [...mediaTitles, ...mediaTitles.map((n) => (placeName ? `${n}, ${placeName.split(/&|,/)[0].trim()}` : n))].slice(0, 36),
+    [...mediaTitles, ...mediaTitles.map((n) => (placeName ? `${n}, ${placeName.split(/&|,/)[0].trim()}` : n))].slice(0, 20),
   );
   const placeShort = placeName.split(/&|,/)[0].trim();
 
@@ -144,7 +145,7 @@ export async function enrichAttractionMedia(attractionMeta = {}, { placeName = '
       const media = mediaByTitle[name] || mediaByTitle[`${name}, ${placeShort}`] || {};
       return !(info.image || media.image);
     })
-    .slice(0, 6);
+    .slice(0, 3);
 
   const geoResults = await Promise.all(
     needGeo.map(async ([name]) => {

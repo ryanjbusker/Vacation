@@ -152,7 +152,7 @@ export async function enrichDestinationLodging(dest, prefs = {}) {
     gasPrice: prefs.gasPrice,
   });
 
-  await enrichHotelImages(withStays.stayOptions || [], dest.name, { limit: 8 });
+  await enrichHotelImages(withStays.stayOptions || [], dest.name, { limit: 4 });
 
   return withStays;
 }
