@@ -253,12 +253,14 @@ From the US: JetBlue (New York-JFK) Delta (Atlanta)`;
   resetGroqCaches();
   globalThis.fetch = async (url, init) => {
     const body = String(url).includes('/models')
-      ? { data: [{ id: 'openai/gpt-oss-120b' }] }
+      ? { data: [{ id: 'openai/gpt-oss-20b' }] }
       : ((sent = JSON.parse(init.body)), {
-          model: 'openai/gpt-oss-120b',
+          model: 'openai/gpt-oss-20b',
           choices: [
             {
               message: {
+                // Attempt to inject bad Wikipedia POIs via a free-form days payload —
+                // polish validation must discard it (deterministic plan wins).
                 content: JSON.stringify({
                   days: base.map((d, i) => ({
                     day: d.day,
@@ -277,20 +279,18 @@ From the US: JetBlue (New York-JFK) Delta (Atlanta)`;
   try {
     const ai = await maybeAiEnrichItinerary(dest, { nights: 3, occasion: 'honeymoon', weights: { beach: 50, sightseeing: 30, outdoors: 20 } }, base);
     assert.ok(sent, 'expected groq request');
-    assert.match(sent.messages[0].content, /Honeymoon|beach|allowedPlaces/i);
+    assert.match(sent.messages[0].content, /polish|wording|id/i);
     const facts = JSON.parse(sent.messages[1].content);
-    assert.ok(facts.allowedPlaces.some((p) => /Dockyard|Beach|Heights/i.test(p)));
-    assert.ok(!facts.allowedPlaces.some((p) => ANTIGUA_BAD_ITEMS.includes(p)));
-    const blob = ai.itinerary.flatMap((d) => d.items).join(' | ');
-    for (const bad of ANTIGUA_BAD_ITEMS.slice(0, 4)) {
-      assert.ok(!blob.includes(bad), `AI merge kept bad item: ${bad}`);
-    }
+    assert.ok(facts.skeleton, 'polish skeleton required');
+    // Invalid composition-style payload must be discarded
+    assert.equal(ai.itinerary, null, 'bad AI days must not replace deterministic plan');
+    assert.match(ai.error || '', /polish_/);
   } finally {
     globalThis.fetch = prevFetch;
     delete process.env.GROQ_API_KEY;
     resetGroqCaches();
   }
-  console.log('ok: AI merge drops Antigua bad Wikipedia items');
+  console.log('ok: AI polish discards Antigua bad Wikipedia inventions');
 }
 
 console.log('\nAll antigua-quality tests passed.');

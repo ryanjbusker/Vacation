@@ -26,22 +26,25 @@ import {
   suggestPrefsForDestination,
   defaultPrefs,
   attachMapStops,
-  isHardHike,
-  placesNearEachOther,
+  applyBudgetTargetStays,
 } from '../src/lib/scoring.js';
 import { knownPlacePoints } from './classicRoutes.js';
 import {
   groqChatJson,
   getAiStatus,
-  resolveGroqModelCandidates,
-  pickBestGroqModel,
+  resolvePolishModel,
   slimFactsPayload,
   factsPayloadChars,
-  simplifiedItinerarySystemPrompt,
+  GROQ_POLISH_TIMEOUT_MS,
 } from './groq.js';
-import { isVisitablePoi, inferFocusFromItems, filterVisitableNames } from './poiFilter.js';
-import { needsInterIslandTransfer } from './airports.js';
-import { placeCanonicalKey, placesAreSame } from '../src/lib/placeNames.js';
+import {
+  buildPolishSkeleton,
+  polishSystemPrompt,
+  validateAiPolish,
+  applyAiPolish,
+  attachPolishIds,
+} from './aiPolish.js';
+import { filterVisitableNames } from './poiFilter.js';
 import { discoverDriveCandidates } from './nearby.js';
 import { DEFAULT_HOME, withinMaxDriveHours } from '../src/lib/drive.js';
 import { dedupeByProximity } from '../src/lib/explore.js';
@@ -49,7 +52,6 @@ import { enrichAttractionMedia } from './poiMedia.js';
 import { resolveArrivalAirport } from './airports.js';
 import { enrichDestinationLodging } from './lodging.js';
 import { applyLodgingRates } from '../src/lib/lodging.js';
-import { applyBudgetTargetStays } from '../src/lib/scoring.js';
 import { resolveStayAmenities } from '../src/lib/stayAmenities.js';
 
 export { getAiStatus, slimFactsPayload, factsPayloadChars };
@@ -310,292 +312,145 @@ export function buildAiFacts(dest, prefs, baseItinerary, features) {
   };
 }
 
-function itinerarySystemPrompt(dayCount, occasion = null) {
-  // Keep occasion guidance short and ASCII-only — long romantic prose often breaks
-  // Groq json_object validation ("Failed to validate JSON" / failed_generation).
-  const occasionLine =
-    occasion === 'honeymoon'
-      ? '- Occasion: honeymoon. Soft evenings; keep tips short.'
-      : occasion === 'family'
-        ? '- Occasion: family. Easy shared stops; keep tips short.'
-        : occasion === 'adventure'
-          ? '- Occasion: adventure. Prefer active stops from the lists.'
-          : occasion === 'friends'
-            ? '- Occasion: friends. Mix social evenings with beaches or viewpoints.'
-            : '';
-  return `Compose a ${dayCount}-day itinerary from the user JSON only. Valid JSON only (no markdown).
-PRIORITY: follow userWeights / orderedFocus. High hiking -> real dayHikes in the morning; high beach -> beaches/resort; high city/sightseeing -> towns/forts/museums. Different weights MUST produce different days — do not emit a fixed island template.
-Rules:
-- Morning/Afternoon/Evening blocks (1-2 stops each) with durationHours + optional travelNote.
-- Arrival: empty morning; afternoon check-in; evening dinner. Departure: morning light; afternoon transfer.
-- Keep draft resortDay days on property. Keep draft hiking items/routes when hiking weight is high.
-- Anchors (e.g. Nelson's Dockyard) only if sightseeing weight is meaningful; else skip or half-day.
-- Use ONLY names from allowedPlaces / dayHikes / ideasByFocus / draft / selectedStay. One place once (aliases count).
-- Never invent landmarks or borrow trails from another park. ASCII strings only.
-${occasionLine}
-Schema: {"days":[{"day":1,"title":"","focus":"","blocks":{"morning":[{"text":"","durationHours":2,"travelNote":""}],"afternoon":[{"text":"","durationHours":2}],"evening":[{"text":"","durationHours":2}]},"items":[""],"tips":[""]}]}
-Include blocks + flat items. Exactly ${dayCount} days.`;
-}
-
-function buildAllowedPlaceKeys(dest = {}) {
-  const names = [
-    ...(dest.routes || []).map((r) => r.name),
-    ...Object.values(dest.itineraryIdeas || {}).flat(),
-    ...(dest.highlights || []),
-  ];
-  return new Set(
-    filterVisitableNames(names)
-      .map((n) =>
-        String(n)
-          .toLowerCase()
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '')
-          .replace(/[^\p{L}\p{N}]+/gu, ''),
-      )
-      .filter(Boolean),
-  );
-}
-
-function itemLooksAllowed(item, allowedKeys) {
-  const raw = String(item || '').trim();
-  if (!raw) return false;
-  // Logistics / tips lines are fine
-  if (/^(getting|trailhead|fly into|take a|ferry|sleep:|shower|repack|settle|reserve|confirm|build buffer)/i.test(raw)) {
-    return true;
+/**
+ * Fast deterministic itinerary for handler fallbacks (no AI, minimal enrich).
+ */
+export async function buildDeterministicFallback(destination, prefs = {}) {
+  const safePrefs = defaultPrefs(destination, prefs);
+  const nights = safePrefs.nights;
+  let dest = { ...destination };
+  try {
+    dest = applyBudgetTargetStays(dest, { ...safePrefs, nights });
+  } catch {
+    try {
+      dest = applyLodgingRates(dest, { budget: safePrefs.budget, nights });
+    } catch {
+      /* keep dest */
+    }
   }
-  if (!isVisitablePoi(raw) && !/\bmi\b|ft gain|sleep:|→/i.test(raw)) {
-    // Whole item is a non-visitable Wikipedia title
-    if (/^[A-Z][^.]{2,80}$/.test(raw) && !/\d+\s*mi/.test(raw)) return false;
+  if (!dest.placePoints) {
+    const points = knownPlacePoints(dest.name, dest);
+    if (Object.keys(points).length) dest = { ...dest, placePoints: points };
   }
-  const key = raw
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^\p{L}\p{N}]+/gu, '');
-  if (!allowedKeys.size) return isVisitablePoi(raw) || /\bmi\b|→|sleep:/i.test(raw);
-  if ([...allowedKeys].some((a) => a.length >= 4 && (key.includes(a) || a.includes(key)))) return true;
-  // Allow descriptive lines that mention an allowed place
-  return false;
-}
-
-function mergeAiDays(parsed, baseItinerary, dest = {}) {
-  const hikes = (dest.routes || []).filter((r) => r.activity === 'hiking' && r.name);
-  const hikesIn = (items) => {
-    const text = (items || []).join(' ').toLowerCase();
-    return hikes.filter((h) => text.includes(String(h.name).toLowerCase()));
+  const itinerary = attachPolishIds(buildItinerary(dest, safePrefs));
+  return {
+    destination: dest,
+    itinerary: attachMapStops(dest, itinerary),
+    aiUsed: false,
+    aiAvailable: Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY),
+    aiError: null,
+    aiModel: process.env.GROQ_API_KEY ? resolvePolishModel() : null,
+    noVerifiedRouteNote: null,
   };
-  const allowedKeys = buildAllowedPlaceKeys(dest);
-  if (!Array.isArray(parsed?.days) || !parsed.days.length) {
-    return { itinerary: null, error: 'groq_missing_days_array' };
-  }
+}
 
-  const daysIn = parsed.days.slice(0, baseItinerary.length);
-  while (daysIn.length < baseItinerary.length) {
-    const i = daysIn.length;
-    daysIn.push({
-      day: i + 1,
-      title: baseItinerary[i]?.title,
-      focus: baseItinerary[i]?.focus,
-      items: baseItinerary[i]?.items,
-      tips: baseItinerary[i]?.tips,
-    });
-  }
-
-  const usedPlaces = new Set();
-  const usedNames = new Set();
-  const itinerary = daysIn.map((d, i) => {
-    const base = baseItinerary[i];
-    let items = Array.isArray(d.items) && d.items.length ? d.items : base?.items;
-    let title = d.title || base?.title;
-    // Drop non-visitable / off-list AI inventions (people, pandemics, "Tourism in X", …)
-    if (!base?.segment && Array.isArray(items)) {
-      const filtered = items.filter((it) => itemLooksAllowed(it, allowedKeys));
-      const rejected = items.length - filtered.length;
-      if (rejected > 0 && filtered.length < Math.max(1, Math.ceil(items.length / 2))) {
-        items = base.items;
-        title = base.title;
-      } else if (rejected > 0) {
-        items = filtered.length ? filtered : base.items;
-      }
-    }
-    // Enforce pacing: the AI may reword, but may not add hikes the plan ruled out.
-    if (!base?.segment) {
-      const allowed = new Set(hikesIn(base?.items).map((h) => h.name));
-      if (base?.route) allowed.add(base.route.name);
-      const extra = hikesIn(items).filter((h) => !allowed.has(h.name));
-      const restricted = ['rest', 'travel', 'light'].includes(base?.pacing);
-      const offFocus = base?.focus === 'city' || base?.focus === 'sightseeing' || base?.focus === 'beach';
-      if (extra.length && (restricted || offFocus || extra.some((h) => isHardHike(h)) || hikesIn(items).length > 1)) {
-        items = base.items;
-        title = base.title;
-      }
-    }
-    // Dedupe places already used on earlier days (aliases + ~300 m proximity).
-    if (!base?.segment && Array.isArray(items)) {
-      items = items.filter((it) => {
-        if (/^(getting|trailhead|fly into|take a|ferry|sleep:|shower|repack|settle)/i.test(it)) return true;
-        const key = placeCanonicalKey(it);
-        if (!key || key.length < 4) return true;
-        if ([...usedPlaces].some((u) => placesAreSame(u, it) || u === key)) return false;
-        if (
-          [...usedNames].some((u) => placesNearEachOther(dest, u, it, 300))
-        ) {
-          return false;
-        }
-        usedPlaces.add(key);
-        usedNames.add(String(it));
-        return true;
-      });
-      if (!items.length) {
-        items = (base?.items || []).filter((it) => {
-          const key = placeCanonicalKey(it);
-          if (!key || [...usedPlaces].some((u) => placesAreSame(u, it) || u === key)) return false;
-          if ([...usedNames].some((u) => placesNearEachOther(dest, u, it, 300))) return false;
-          usedPlaces.add(key);
-          usedNames.add(String(it));
-          return true;
-        });
-      }
-    } else if (base?.segment) {
-      for (const part of [base.segment.start, base.segment.end]) {
-        const key = placeCanonicalKey(part);
-        if (key) usedPlaces.add(key);
-      }
-    }
-    // Island logistics: if a remaining item is on another island, attach ferry tip
-    let tips = Array.isArray(d.tips) ? [...d.tips] : [...(base?.tips || [])];
-    for (const it of items || []) {
-      const ferry = needsInterIslandTransfer(dest.name, it);
-      if (ferry.needed && ferry.tip && !tips.some((t) => /ferry|separate island/i.test(t))) {
-        tips = [ferry.tip, ...tips].slice(0, 4);
-      }
-    }
-    // Always label the day from its actual stops; keep backpacking when the base day is a trek.
-    const focus = inferFocusFromItems(items, base?.focus || d.focus || 'sightseeing');
-    // Don't attach hike/trail tips to beach or relax days.
-    if (focus === 'beach' || focus === 'relax') {
-      tips = tips.filter((t) => !/\b(trail|hike|trek|backpack|permit|elevation|bail-out)\b/i.test(t));
-      if (!tips.length) {
-        tips = ['Pack reef-safe sunscreen and water shoes.', 'Save late afternoon for a quiet beach or sunset lookout.'];
-      }
-    }
-    const { stops, ...rest } = base || {};
-    let blocks = null;
-    if (d.blocks && typeof d.blocks === 'object') {
-      const norm = (slot) =>
-        (Array.isArray(d.blocks[slot]) ? d.blocks[slot] : [])
-          .map((e) => {
-            if (typeof e === 'string') return { text: e };
-            if (e && e.text) {
-              return {
-                text: String(e.text),
-                durationHours: e.durationHours != null ? Number(e.durationHours) : undefined,
-                travelNote: e.travelNote ? String(e.travelNote) : undefined,
-              };
-            }
-            return null;
-          })
-          .filter(Boolean)
-          .slice(0, 2);
-      blocks = {
-        morning: norm('morning'),
-        afternoon: norm('afternoon'),
-        evening: norm('evening'),
-      };
-      const fromBlocks = ['morning', 'afternoon', 'evening'].flatMap((s) =>
-        blocks[s].map((e) => e.text),
-      );
-      if (fromBlocks.length) items = fromBlocks;
-    } else if (base?.blocks) {
-      blocks = base.blocks;
-    }
-    return {
-      ...rest,
-      title,
-      items,
-      blocks: blocks || undefined,
-      tips: tips.slice(0, 4),
-      day: i + 1,
-      segment: base?.segment || null,
-      route: base?.route || null,
-      routeMeta: base?.routeMeta || null,
-      focus,
-      resortDay: Boolean(base?.resortDay || focus === 'resort' || d.focus === 'resort'),
-    };
-  });
-
-  const notes = [];
-  if (parsed.days.length !== baseItinerary.length) {
-    notes.push(`day_count_adjusted (${parsed.days.length}→${baseItinerary.length})`);
-  }
-  return { itinerary, error: notes.length ? notes.join('; ') : null };
+/** Strip anything that looks like a secret from diagnostic strings. */
+function safeDiagReason(err) {
+  if (err == null) return null;
+  let s = String(err).slice(0, 200);
+  s = s.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
+  s = s.replace(/gsk_[A-Za-z0-9]+/g, '[redacted]');
+  s = s.replace(/sk-[A-Za-z0-9_-]+/g, '[redacted]');
+  if (process.env.GROQ_API_KEY) s = s.split(process.env.GROQ_API_KEY).join('[redacted]');
+  if (process.env.OPENAI_API_KEY) s = s.split(process.env.OPENAI_API_KEY).join('[redacted]');
+  return s;
 }
 
 /**
- * When GROQ_API_KEY or OPENAI_API_KEY is set, AI does final itinerary composition
- * from the retrieved, cleaned facts (routes, segments, attractions, transport).
+ * When GROQ_API_KEY (or OPENAI_API_KEY) is set, AI polishes wording only.
+ * Deterministic plan is source of truth — invalid / timed-out / rate-limited
+ * output is discarded (itinerary: null) so the caller keeps the base plan.
  *
- * Returns { itinerary, error, model }. error is a safe public reason (never includes secrets).
+ * Returns { itinerary, error, model, aiMs, polishKept, discardReason }.
+ * error / discardReason are safe (never secrets); callers should not surface
+ * them to end users when falling back unless debug is explicitly requested.
  */
 export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, features = null) {
   const key = process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY;
-  if (!key) return { itinerary: null, error: null, model: null };
+  if (!key) {
+    return {
+      itinerary: null,
+      error: null,
+      model: null,
+      aiMs: 0,
+      polishKept: false,
+      discardReason: 'no_api_key',
+      aiAttempted: false,
+    };
+  }
 
   const useGroq = Boolean(process.env.GROQ_API_KEY);
-  // Stay under Netlify function budgets; fast model first + compact prompt target <16s.
-  const aiTimeoutMs = Number(process.env.AI_TIMEOUT_MS) || 14000;
-  const facts = buildAiFacts(dest, prefs, baseItinerary, features);
-  // Primary call already uses the compact payload (was retry-only before).
+  const envTimeout = Number(process.env.AI_TIMEOUT_MS);
+  const aiTimeoutMs = Math.min(
+    GROQ_POLISH_TIMEOUT_MS,
+    Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : GROQ_POLISH_TIMEOUT_MS,
+  );
+
+  const skeleton = buildPolishSkeleton(baseItinerary);
+  const facts = {
+    ...buildAiFacts(dest, prefs, baseItinerary, features),
+    skeleton,
+  };
   const compact = slimFactsPayload(facts);
   const messages = [
-    { role: 'system', content: itinerarySystemPrompt(baseItinerary.length, prefs.occasion) },
-    { role: 'user', content: JSON.stringify(compact) },
-  ];
-  const simplifiedMessages = [
-    { role: 'system', content: simplifiedItinerarySystemPrompt(baseItinerary.length) },
+    { role: 'system', content: polishSystemPrompt(baseItinerary.length) },
     {
       role: 'user',
       content: JSON.stringify({
-        ...compact,
-        allowedPlaces: (compact.allowedPlaces || []).slice(0, 10),
-        draft: (compact.draft || []).map((d) => ({
-          day: d.day,
-          focus: d.focus,
-          items: (d.items || []).slice(0, 2),
-          resortDay: d.resortDay,
-        })),
+        destination: compact.destination,
+        occasion: compact.occasion,
+        userWeights: compact.userWeights,
+        selectedStay: compact.selectedStay,
+        skeleton: compact.skeleton || skeleton,
       }),
     },
   ];
 
+  const aiStarted = Date.now();
+  const finish = (payload) => ({
+    ...payload,
+    aiMs: Date.now() - aiStarted,
+    polishKept: Boolean(payload.itinerary),
+    discardReason: payload.itinerary ? null : safeDiagReason(payload.error),
+    aiAttempted: true,
+  });
+
+  const applyParsed = (parsed, model, note = null) => {
+    const check = validateAiPolish(parsed, skeleton);
+    if (!check.ok) {
+      return finish({
+        itinerary: null,
+        error: check.error,
+        model,
+        promptChars: factsPayloadChars(compact),
+      });
+    }
+    return finish({
+      itinerary: applyAiPolish(baseItinerary, parsed),
+      error: note || null,
+      model,
+      promptChars: factsPayloadChars(compact),
+    });
+  };
+
   if (useGroq) {
     const result = await groqChatJson({
       messages,
-      simplifiedMessages,
       timeoutMs: aiTimeoutMs,
-      maxTokens: Number(process.env.AI_MAX_TOKENS) || 1600,
+      maxTokens: Number(process.env.AI_MAX_TOKENS) || 1200,
     });
     if (!result.ok) {
-      return {
+      return finish({
         itinerary: null,
         error: result.error,
         model: result.model,
         promptChars: factsPayloadChars(compact),
-        fullPromptChars: factsPayloadChars(facts),
-      };
+      });
     }
-    const merged = mergeAiDays(result.parsed, baseItinerary, dest);
-    const notes = [result.note, merged.error].filter(Boolean);
-    return {
-      itinerary: merged.itinerary,
-      error: notes.length ? notes.join('; ') : null,
-      model: result.model,
-      promptChars: factsPayloadChars(compact),
-      fullPromptChars: factsPayloadChars(facts),
-    };
+    return applyParsed(result.parsed, result.model, result.note);
   }
 
-  // OpenAI path (optional)
+  // OpenAI path (optional) — same polish contract
   const model = process.env.OPENAI_MODEL || 'gpt-4o-mini';
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), aiTimeoutMs);
@@ -609,8 +464,8 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       },
       body: JSON.stringify({
         model,
-        temperature: 0.25,
-        max_tokens: Number(process.env.AI_MAX_TOKENS) || 2200,
+        temperature: 0.2,
+        max_tokens: Number(process.env.AI_MAX_TOKENS) || 1200,
         response_format: { type: 'json_object' },
         messages,
       }),
@@ -626,30 +481,33 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       } catch {
         if (rawText) detail = `HTTP ${res.status}: ${rawText.slice(0, 120)}`;
       }
-      return { itinerary: null, error: `openai_request_failed (${model}): ${detail}`, model };
+      return finish({
+        itinerary: null,
+        error: `openai_request_failed (${model}): ${detail}`,
+        model,
+      });
     }
     let data;
     try {
       data = JSON.parse(rawText);
     } catch {
-      return { itinerary: null, error: 'openai_response_not_json', model };
+      return finish({ itinerary: null, error: 'openai_response_not_json', model });
     }
     const text = data.choices?.[0]?.message?.content || '';
-    if (!text) return { itinerary: null, error: 'openai_empty_content', model };
+    if (!text) return finish({ itinerary: null, error: 'openai_empty_content', model });
     let parsed;
     try {
       parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim());
     } catch {
-      return { itinerary: null, error: 'openai_content_json_parse_failed', model };
+      return finish({ itinerary: null, error: 'openai_content_json_parse_failed', model });
     }
-    const merged = mergeAiDays(parsed, baseItinerary, dest);
-    return { itinerary: merged.itinerary, error: merged.error, model };
+    return applyParsed(parsed, model);
   } catch (err) {
     const reason =
       err?.name === 'AbortError'
         ? `openai_timeout (${aiTimeoutMs}ms)`
         : `openai_exception: ${String(err.message || err).slice(0, 160)}`;
-    return { itinerary: null, error: reason, model };
+    return finish({ itinerary: null, error: reason, model });
   } finally {
     clearTimeout(timer);
   }
@@ -665,11 +523,10 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
   // Airport resolve is curated/fast — always race it so Explore/flight tips survive slow OSM.
   const airportPromise = resolveArrivalAirport(dest, { timeoutMs: 5000 }).catch(() => null);
 
-  // Cap enrichment so Groq still has budget inside Netlify's ~26–30s limit.
+  // Cap enrichment so polish AI fits inside a ~15s total function budget.
   // Without AI keys, spend more of the budget on OSM/Wikipedia so Explore cards populate.
-  // Curated seeds also run enrichment (classic corridors + OSM) for trails/beaches/stays.
   const hasAi = Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY);
-  const enrichBudgetMs = hasAi ? 12000 : 22000;
+  const enrichBudgetMs = hasAi ? 5000 : 22000;
   const enrich = enrichDestinationWithTrails(dest, nights, safePrefs);
   let timer;
   const timed = await Promise.race([
@@ -748,46 +605,90 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
     };
   }
 
-  const remainingMs = Math.max(4000, 26000 - (Date.now() - started));
-  const prevTimeout = process.env.AI_TIMEOUT_MS;
-  if (!prevTimeout) process.env.AI_TIMEOUT_MS = String(Math.min(14000, remainingMs));
-
   const wantsTrek = (safePrefs.weights.backpacking || 0) >= 15;
   const routeNote = wantsTrek ? dest.noVerifiedRouteNote || null : null;
   if (!wantsTrek && dest.noVerifiedRouteNote && itinerary[0]) {
     itinerary[0] = { ...itinerary[0], tips: (itinerary[0].tips || []).filter((x) => x !== dest.noVerifiedRouteNote) };
   }
 
-  const aiResult = await maybeAiEnrichItinerary(dest, safePrefs, itinerary, features);
-  if (!prevTimeout) delete process.env.AI_TIMEOUT_MS;
+  // Total function target ~15s: skip polish if enrichment already ate the budget.
+  const TOTAL_BUDGET_MS = 15000;
+  const remainingMs = TOTAL_BUDGET_MS - (Date.now() - started);
+  let aiResult = {
+    itinerary: null,
+    error: null,
+    model: null,
+    aiMs: 0,
+    polishKept: false,
+    discardReason: hasAi ? 'skipped_low_budget' : 'no_api_key',
+    aiAttempted: false,
+  };
+  if (remainingMs >= 2500 && hasAi) {
+    const prevTimeout = process.env.AI_TIMEOUT_MS;
+    const polishBudget = Math.min(GROQ_POLISH_TIMEOUT_MS, Math.max(2000, remainingMs - 500));
+    if (!prevTimeout) process.env.AI_TIMEOUT_MS = String(polishBudget);
+    try {
+      aiResult = await maybeAiEnrichItinerary(dest, safePrefs, itinerary, features);
+    } catch (err) {
+      aiResult = {
+        itinerary: null,
+        error: `ai_exception: ${String(err?.message || err).slice(0, 120)}`,
+        model: null,
+        aiMs: 0,
+        polishKept: false,
+        discardReason: safeDiagReason(err?.message || err),
+        aiAttempted: true,
+      };
+    }
+    if (!prevTimeout) delete process.env.AI_TIMEOUT_MS;
+  } else if (hasAi && remainingMs < 2500) {
+    aiResult.discardReason = 'skipped_low_budget';
+  }
 
   const aiDays = aiResult?.itinerary || null;
   const aiUsed = Boolean(aiDays);
-  // Surface failure reasons only when AI did not compose; never include secrets.
-  const aiError = aiUsed ? null : aiResult?.error || null;
+  // Never surface AI failures to the client — deterministic plan is always fine.
+  const aiError = null;
+  const aiModel = aiUsed
+    ? aiResult?.model || (process.env.GROQ_API_KEY ? resolvePolishModel() : process.env.OPENAI_MODEL || 'gpt-4o-mini')
+    : process.env.GROQ_API_KEY
+      ? resolvePolishModel()
+      : process.env.OPENAI_API_KEY
+        ? process.env.OPENAI_MODEL || 'gpt-4o-mini'
+        : null;
 
-  let aiModel = aiResult?.model || null;
-  if (!aiModel && process.env.GROQ_API_KEY) {
-    try {
-      const { candidates, available } = await resolveGroqModelCandidates();
-      aiModel = pickBestGroqModel(candidates, available);
-    } catch {
-      aiModel = process.env.GROQ_MODEL || null;
-    }
-  } else if (!aiModel && process.env.OPENAI_API_KEY) {
-    aiModel = process.env.OPENAI_MODEL || 'gpt-4o-mini';
-  }
+  const finalDays = attachPolishIds(aiDays || itinerary);
+  const totalMs = Date.now() - started;
+  const wantDebug =
+    prefs.debug === true ||
+    prefs.debug === 1 ||
+    prefs.debug === '1' ||
+    safePrefs.debug === true ||
+    safePrefs.debug === 1 ||
+    safePrefs.debug === '1';
 
-  return {
+  const payload = {
     destination: dest,
-    itinerary: aiDays ? attachMapStops(dest, aiDays) : itinerary,
+    itinerary: attachMapStops(dest, finalDays),
     aiUsed,
     aiAvailable: Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY),
     aiError,
     aiModel,
     noVerifiedRouteNote: routeNote,
-    elapsedMs: Date.now() - started,
+    elapsedMs: totalMs,
   };
+
+  if (wantDebug) {
+    payload.aiDiagnostics = {
+      aiAttempted: Boolean(aiResult?.aiAttempted),
+      aiMs: Number(aiResult?.aiMs) || 0,
+      polishKept: Boolean(aiResult?.polishKept || aiUsed),
+      discardReason: aiUsed ? null : safeDiagReason(aiResult?.discardReason || aiResult?.error),
+      totalMs,
+    };
+  }
+
+  return payload;
 }
 
 export async function discoverDestinations(prefs = {}) {

@@ -1,5 +1,5 @@
 /**
- * Local regression checks for Groq itinerary composition (mocked fetch).
+ * AI polish regression tests (mocked Groq fetch).
  * Run: node planner/server/ai.test.mjs
  */
 import assert from 'node:assert/strict';
@@ -7,87 +7,95 @@ import { maybeAiEnrichItinerary, buildGroundedItinerary, getAiStatus } from './d
 import {
   extractFirstJsonObject,
   resetGroqCaches,
-  GROQ_MODEL_PREFERENCE,
+  GROQ_POLISH_MODEL,
   GROQ_FAST_MODELS,
   isSlowGroqModel,
-  resolveGroqModelCandidates,
+  resolvePolishModel,
   isJsonValidationError,
   isRateLimitError,
   slimFactsPayload,
   simplifiedItinerarySystemPrompt,
 } from './groq.js';
+import {
+  buildPolishSkeleton,
+  validateAiPolish,
+  applyAiPolish,
+  attachPolishIds,
+} from './aiPolish.js';
+import { tripDayCount, buildItinerary } from '../src/lib/scoring.js';
 import { placesAreSame, placeCanonicalKey } from '../src/lib/placeNames.js';
-import { buildItinerary, inferDayFocus } from '../src/lib/scoring.js';
 
-const draft = [
+const draft = attachPolishIds([
   {
     day: 1,
-    title: 'Happy Isles → Little Yosemite Valley',
-    focus: 'backpacking',
-    items: ['Happy Isles Trailhead → Little Yosemite Valley', 'Sleep: Little Yosemite Valley'],
-    tips: ['Confirm permits'],
-    segment: {
-      start: 'Happy Isles Trailhead',
-      end: 'Little Yosemite Valley',
-      distanceMi: 4.8,
-      elevationFt: 2100,
-      sleep: 'Little Yosemite Valley',
+    title: 'Arrival',
+    focus: 'beach',
+    items: ['Check in', 'Beach time'],
+    tips: ['Soft landing'],
+    blocks: {
+      morning: [],
+      afternoon: [{ text: 'Check in at Resort' }, { text: 'Beach time' }],
+      evening: [{ text: 'Dinner at Sea Grape' }],
     },
-    routeMeta: { name: 'John Muir Trail', kind: 'trail' },
   },
   {
     day: 2,
-    title: 'Little Yosemite Valley → Sunrise',
-    focus: 'backpacking',
-    items: ['Continue on JMT'],
-    tips: [],
-    segment: {
-      start: 'Little Yosemite Valley',
-      end: 'Sunrise High Sierra Camp',
-      distanceMi: 10,
-      elevationFt: 2200,
-      sleep: 'Sunrise High Sierra Camp',
+    title: 'Shirley Trail + Dockyard',
+    focus: 'sightseeing',
+    items: ['Shirley Heights Lookout Trail', "Nelson's Dockyard"],
+    tips: ['Carry water'],
+    blocks: {
+      morning: [{ text: 'Shirley Heights Lookout Trail — 1.5 mi — Easy', durationHours: 1.5 }],
+      afternoon: [{ text: "Nelson's Dockyard", durationHours: 2.5, travelNote: '11 mi from stay' }],
+      evening: [{ text: 'Sunset at Shirley Heights Lookout' }, { text: 'Nightcap back at Resort' }],
     },
   },
   {
     day: 3,
-    title: 'Sunrise → Tuolumne',
-    focus: 'backpacking',
-    items: ['Hike out'],
+    title: 'Resort day',
+    focus: 'resort',
+    resortDay: true,
+    items: ['Kayak', 'Spa'],
     tips: [],
-    segment: {
-      start: 'Sunrise High Sierra Camp',
-      end: 'Tuolumne Meadows',
-      distanceMi: 12,
-      elevationFt: 1800,
-      sleep: 'Gateway lodging',
+    blocks: {
+      morning: [{ text: 'Kayak from shore' }],
+      afternoon: [{ text: 'Spa treatment' }],
+      evening: [{ text: 'Dinner at Beach Bar' }],
     },
   },
   {
     day: 4,
-    title: 'Recovery',
-    focus: 'outdoors',
-    items: ['Mist Trail to Vernal Fall'],
+    title: "Devil's Bridge + Betty's Hope",
+    focus: 'sightseeing',
+    items: ["Devil's Bridge", "Betty's Hope"],
     tips: [],
+    blocks: {
+      morning: [{ text: "Devil's Bridge" }],
+      afternoon: [{ text: "Betty's Hope" }],
+      evening: [{ text: "St. John's evening" }],
+    },
   },
-];
+]);
 
 const dest = {
-  id: 'live-yosemite-national-park',
-  name: 'Yosemite National Park',
+  id: 'live-antigua',
+  name: 'Antigua',
+  region: 'Antigua and Barbuda',
+  country: 'INTL',
+  kind: 'city',
   live: true,
-  kind: 'park',
-  region: 'California',
-  transportBlurb: 'Fly into FAT. Drive to Happy Isles.',
+  transportBlurb: 'Fly into ANU.',
   routes: [
-    {
-      activity: 'backpacking',
-      name: 'John Muir Trail — Happy Isles to Tuolumne',
-      segments: draft.filter((d) => d.segment).map((d) => d.segment),
-    },
-    { activity: 'hiking', name: 'Mist Trail to Vernal Fall', distanceMi: 5.4, elevationFt: 1000 },
+    { activity: 'hiking', name: 'Shirley Heights Lookout Trail', distanceMi: 1.5, difficulty: 'Easy' },
+    { activity: 'hiking', name: 'South Loop Trail', distanceMi: 5, difficulty: 'Moderate' },
   ],
-  itineraryIdeas: { sightseeing: ['Half Dome'], hiking: [], outdoors: [], city: [], backpacking: [] },
+  itineraryIdeas: {
+    sightseeing: ["Nelson's Dockyard", "Betty's Hope", "Devil's Bridge"],
+    hiking: ['Shirley Heights Lookout Trail', 'South Loop Trail'],
+    beach: ['Hawksbill Beach'],
+    city: ["St. John's"],
+    outdoors: ["Devil's Bridge"],
+  },
 };
 
 async function withMockFetch(handler, fn) {
@@ -102,20 +110,14 @@ async function withMockFetch(handler, fn) {
   }
 }
 
-function chatOk(days, modelUsed) {
+function chatOk(payload, modelUsed = GROQ_POLISH_MODEL) {
   return {
     ok: true,
     status: 200,
     async text() {
       return JSON.stringify({
         model: modelUsed,
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({ days }),
-            },
-          },
-        ],
+        choices: [{ message: { content: JSON.stringify(payload) } }],
       });
     },
   };
@@ -141,331 +143,172 @@ function httpErr(status, message) {
   };
 }
 
+function validPolishFromDraft(titlePrefix = 'Polished') {
+  const skeleton = buildPolishSkeleton(draft);
+  return {
+    days: skeleton.map((d) => ({
+      id: d.id,
+      title: `${titlePrefix}: ${d.title}`,
+      tips: [`Tip for ${d.id}`],
+      blocks: Object.fromEntries(
+        Object.entries(d.blocks).map(([slot, list]) => [
+          slot,
+          list.map((e) => ({
+            id: e.id,
+            travelNote: e.travelNote ? `near ${d.id}` : 'from stay',
+          })),
+        ]),
+      ),
+    })),
+  };
+}
+
 // --- extractFirstJsonObject ---
 {
   assert.deepEqual(extractFirstJsonObject('{"a":1}'), { a: 1 });
   assert.deepEqual(
-    extractFirstJsonObject('Sure:\n```json\n{"days":[{"day":1}]}\n```'),
-    { days: [{ day: 1 }] },
+    extractFirstJsonObject('Sure:\n```json\n{"days":[{"id":"day-1"}]}\n```'),
+    { days: [{ id: 'day-1' }] },
   );
-  assert.deepEqual(extractFirstJsonObject('prefix {"x":true} trailing'), { x: true });
   assert.equal(extractFirstJsonObject('no json here'), null);
   console.log('ok: extractFirstJsonObject');
 }
 
-// 1) Day-count mismatch pads
+// --- N nights → N+1 days ---
 {
-  process.env.GROQ_API_KEY = 'test-key-not-real';
-  delete process.env.GROQ_MODEL;
-  const result = await withMockFetch(async (url) => {
-    if (String(url).includes('/models')) {
-      return modelsList(['openai/gpt-oss-20b', 'whisper-large-v3']);
-    }
-    return chatOk(
-      [
-        { day: 1, title: 'AI Day 1', focus: 'backpacking', items: ['A'], tips: ['t'] },
-        { day: 2, title: 'AI Day 2', focus: 'backpacking', items: ['B'], tips: [] },
-      ],
-      'openai/gpt-oss-20b',
-    );
-  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
-
-  assert.ok(result.itinerary, 'should compose despite shorter days array');
-  assert.equal(result.itinerary.length, 4);
-  assert.equal(result.model, 'openai/gpt-oss-20b');
-  assert.match(result.error || '', /day_count_adjusted/);
-  console.log('ok: day-count mismatch pads; auto-picked gpt-oss-20b');
-}
-
-// 2) GROQ_MODEL env wins when set
-{
-  process.env.GROQ_API_KEY = 'test-key-not-real';
-  process.env.GROQ_MODEL = 'llama-3.1-8b-instant';
-  const seen = [];
-  const result = await withMockFetch(async (url, opts) => {
-    if (String(url).includes('/models')) {
-      return modelsList(['openai/gpt-oss-120b', 'llama-3.1-8b-instant']);
-    }
-    const body = JSON.parse(opts.body);
-    seen.push(body.model);
-    return chatOk(
-      draft.map((d, i) => ({
-        day: i + 1,
-        title: `M ${d.title}`,
-        focus: d.focus,
-        items: d.items,
-        tips: [],
-      })),
-      body.model,
-    );
-  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
-
-  assert.equal(seen[0], 'llama-3.1-8b-instant');
-  assert.equal(result.model, 'llama-3.1-8b-instant');
-  assert.ok(result.itinerary);
-  delete process.env.GROQ_MODEL;
-  console.log('ok: GROQ_MODEL env preferred');
-}
-
-// 3) 404 on first model → retry next
-{
-  process.env.GROQ_API_KEY = 'test-key-not-real';
-  delete process.env.GROQ_MODEL;
-  const chatCalls = [];
-  const result = await withMockFetch(async (url, opts) => {
-    if (String(url).includes('/models')) {
-      return modelsList(['llama-3.3-70b-versatile', 'openai/gpt-oss-20b', 'whisper-large-v3']);
-    }
-    const body = JSON.parse(opts.body);
-    chatCalls.push(body.model);
-    if (body.model === 'llama-3.3-70b-versatile') {
-      return httpErr(404, 'The model `llama-3.3-70b-versatile` does not exist or you do not have access to it.');
-    }
-    return chatOk(
-      draft.map((d, i) => ({
-        day: i + 1,
-        title: `Ok ${i + 1}`,
-        focus: d.focus,
-        items: d.items,
-        tips: [],
-      })),
-      body.model,
-    );
-  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
-
-  assert.equal(chatCalls[0], 'openai/gpt-oss-20b');
-  assert.equal(result.model, 'openai/gpt-oss-20b');
-  assert.ok(result.itinerary);
-  console.log('ok: available-model auto-pick prefers gpt-oss-20b');
-}
-
-// 3b) Slow GROQ_MODEL (120b / 70b) must NOT lead — fast model first
-{
-  process.env.GROQ_API_KEY = 'test-key-not-real';
-  process.env.GROQ_MODEL = 'openai/gpt-oss-120b';
-  assert.equal(isSlowGroqModel('openai/gpt-oss-120b'), true);
-  assert.equal(isSlowGroqModel('llama-3.1-8b-instant'), false);
-
-  const chatCalls = [];
-  const result = await withMockFetch(async (url, opts) => {
-    if (String(url).includes('/models')) {
-      return modelsList(['openai/gpt-oss-120b', 'llama-3.1-8b-instant', 'openai/gpt-oss-20b']);
-    }
-    const body = JSON.parse(opts.body);
-    chatCalls.push(body.model);
-    return chatOk(
-      draft.map((d, i) => ({
-        day: i + 1,
-        title: `Fast ${i + 1}`,
-        focus: d.focus,
-        items: d.items,
-        tips: [],
-      })),
-      body.model,
-    );
-  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
-
-  assert.ok(
-    GROQ_FAST_MODELS.includes(chatCalls[0]),
-    `fast model should lead despite GROQ_MODEL=120b, got ${chatCalls[0]}`,
-  );
-  assert.notEqual(chatCalls[0], 'openai/gpt-oss-120b');
-  assert.equal(result.model, chatCalls[0]);
-  assert.ok(result.itinerary);
-
-  resetGroqCaches();
-  const { candidates } = await resolveGroqModelCandidates();
-  assert.ok(GROQ_FAST_MODELS.includes(candidates[0]), `candidates[0]=${candidates[0]}`);
-  assert.ok(candidates.includes('openai/gpt-oss-120b'), 'slow preferred still in list');
-  assert.ok(
-    candidates.indexOf('openai/gpt-oss-120b') > candidates.indexOf(candidates[0]),
-    '120b after fast tier',
-  );
-
-  delete process.env.GROQ_MODEL;
-  console.log('ok: slow GROQ_MODEL does not lead; fast model first');
-}
-
-// 4) JSON mode unsupported → prompt-only + parse first object
-{
-  process.env.GROQ_API_KEY = 'test-key-not-real';
-  delete process.env.GROQ_MODEL;
-  let sawJsonMode = false;
-  let sawPlain = false;
-  const result = await withMockFetch(async (url, opts) => {
-    if (String(url).includes('/models')) {
-      return modelsList(['openai/gpt-oss-20b']);
-    }
-    const body = JSON.parse(opts.body);
-    if (body.response_format) {
-      sawJsonMode = true;
-      return httpErr(400, 'response_format json_object is not supported for this model');
-    }
-    sawPlain = true;
-    return {
-      ok: true,
-      status: 200,
-      async text() {
-        return JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: 'Here you go:\n```json\n{"days":[{"day":1,"title":"One","focus":"outdoors","items":["a"],"tips":[]},{"day":2,"title":"Two","focus":"outdoors","items":["b"],"tips":[]},{"day":3,"title":"Three","focus":"outdoors","items":["c"],"tips":[]},{"day":4,"title":"Four","focus":"outdoors","items":["d"],"tips":[]}]}\n```',
-              },
-            },
-          ],
-        });
-      },
-    };
-  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
-
-  assert.equal(sawJsonMode, true);
-  assert.equal(sawPlain, true);
-  assert.ok(result.itinerary);
-  assert.equal(result.itinerary[0].title, 'One');
-  assert.match(result.error || '', /json_mode_fallback/);
-  console.log('ok: JSON mode fallback parses fenced object');
-}
-
-// 5) Non-retryable HTTP error surfaces aiError (no key)
-{
-  process.env.GROQ_API_KEY = 'test-key-not-real';
-  const result = await withMockFetch(async (url) => {
-    if (String(url).includes('/models')) return modelsList(['openai/gpt-oss-20b']);
-    return httpErr(400, 'content_filter_blocked');
-  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
-
-  assert.equal(result.itinerary, null);
-  assert.match(result.error, /groq_request_failed/);
-  assert.equal(result.error.includes('test-key'), false);
-  console.log('ok: HTTP error → aiError without secret');
-}
-
-// 5b) JSON validation 400 (honeymoon-style) → retry without json_object, then succeed
-{
-  process.env.GROQ_API_KEY = 'test-key-not-real';
-  delete process.env.GROQ_MODEL;
-  assert.equal(isJsonValidationError(400, 'Failed to validate JSON. See failed_generation'), true);
-  const calls = [];
-  const result = await withMockFetch(async (url, opts) => {
-    if (String(url).includes('/models')) {
-      return modelsList(['openai/gpt-oss-120b', 'openai/gpt-oss-20b']);
-    }
-    const body = JSON.parse(opts.body);
-    calls.push({
-      model: body.model,
-      jsonMode: Boolean(body.response_format),
-      simplified: /Return ONLY valid JSON for a \d+-day/i.test(body.messages?.[0]?.content || ''),
-    });
-    if (body.response_format) {
-      return httpErr(400, 'Failed to validate JSON. Please adjust your prompt. See failed_generation');
-    }
-    return chatOk(
-      draft.map((d, i) => ({
-        day: i + 1,
-        title: `OK ${i + 1}`,
-        focus: d.focus,
-        items: d.items,
-        tips: ['ok'],
-      })),
-      body.model,
-    );
-  }, () => maybeAiEnrichItinerary(dest, { nights: 3, occasion: 'honeymoon' }, draft));
-
-  assert.ok(result.itinerary, result.error);
-  assert.equal(calls[0].jsonMode, true);
-  assert.equal(calls.some((c) => !c.jsonMode), true);
-  assert.match(result.error || 'json_validation_retry', /json_validation_retry|json_mode_fallback|simplified/);
-  console.log('ok: JSON validation 400 retries without strict json_object');
-}
-
-// 5c) 429 on first model → backoff and try next model
-{
-  process.env.GROQ_API_KEY = 'test-key-not-real';
-  delete process.env.GROQ_MODEL;
-  assert.equal(isRateLimitError(429, 'Rate limit reached'), true);
-  const chatModels = [];
-  const started = Date.now();
-  const result = await withMockFetch(async (url, opts) => {
-    if (String(url).includes('/models')) {
-      // Fast primary is preferred; include it so we exercise 429 → next model.
-      return modelsList(['llama-3.1-8b-instant', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b']);
-    }
-    const body = JSON.parse(opts.body);
-    chatModels.push(body.model);
-    if (body.model === 'llama-3.1-8b-instant') {
-      return httpErr(429, 'Rate limit reached for model');
-    }
-    return chatOk(
-      draft.map((d, i) => ({
-        day: i + 1,
-        title: `Alt ${i + 1}`,
-        focus: d.focus,
-        items: d.items,
-        tips: [],
-      })),
-      body.model,
-    );
-  }, () => maybeAiEnrichItinerary(dest, { nights: 3, occasion: 'honeymoon' }, draft));
-
-  assert.ok(result.itinerary, result.error);
-  assert.equal(result.model, 'openai/gpt-oss-20b');
-  assert.ok(chatModels.includes('llama-3.1-8b-instant'), `expected fast primary first, got ${chatModels.join(',')}`);
-  assert.ok(chatModels.includes('openai/gpt-oss-20b'));
-  assert.ok(Date.now() - started >= 500, 'expected brief backoff before next model');
-  assert.match(result.error || 'rate_limit_backoff', /rate_limit/);
-  console.log('ok: 429 backs off and tries next model');
-}
-
-// 5d) Place alias dedupe + day focus from stops
-{
-  assert.equal(placesAreSame("Nelson's Dockyard", 'Antigua Naval Dockyard and Related Archaeological Sites'), true);
-  assert.equal(placeCanonicalKey("Nelson's Dockyard"), placeCanonicalKey('Antigua Naval Dockyard'));
-  assert.equal(inferDayFocus(["Nelson's Dockyard", 'English Harbour']), 'sightseeing');
-  assert.equal(inferDayFocus(['Darkwood Beach', 'Stingray City']), 'beach');
-
+  for (const n of [1, 2, 3, 4, 5, 7, 10]) {
+    assert.equal(tripDayCount(n), n + 1, `tripDayCount(${n})`);
+  }
   const antigua = {
-    name: 'Antigua and Barbuda',
+    name: 'Antigua',
+    region: 'Antigua and Barbuda',
     country: 'INTL',
-    scores: { beach: 80, sightseeing: 60, outdoors: 50, city: 30, hiking: 10, backpacking: 0 },
+    kind: 'city',
     nightlyLodging: 200,
     dailyFood: 60,
     dailyActivities: 40,
-    transportIn: 40,
+    transportIn: 80,
     routes: [],
     itineraryIdeas: {
-      beach: ['Darkwood Beach', 'Stingray City', 'Galleon Beach', 'Half Moon Bay'],
-      sightseeing: ["Nelson's Dockyard", 'Antigua Naval Dockyard and Related Archaeological Sites', "Devil's Bridge", "Betty's Hope"],
-      outdoors: ['Shirley Heights Lookout', 'Fig Tree Drive'],
-      city: ['English Harbour'],
+      beach: ['Darkwood Beach'],
+      sightseeing: ["Nelson's Dockyard"],
+      outdoors: ["Devil's Bridge"],
+      city: ["St. John's"],
       hiking: [],
-      backpacking: [],
+    },
+    stayOptions: [
+      {
+        name: 'Galley Bay Resort & Spa',
+        area: 'Five Islands',
+        nightly: 400,
+        lat: 17.11,
+        lon: -61.89,
+        allInclusive: true,
+        tier: 'luxury',
+        bestFit: true,
+      },
+    ],
+    defaultHotel: {
+      name: 'Galley Bay Resort & Spa',
+      area: 'Five Islands',
+      nightly: 400,
+      lat: 17.11,
+      lon: -61.89,
+      allInclusive: true,
+      tier: 'luxury',
+      bestFit: true,
     },
   };
-  const days = buildItinerary(antigua, {
-    nights: 5,
-    weights: { beach: 40, sightseeing: 35, outdoors: 15, city: 10, hiking: 0, backpacking: 0 },
-  });
-  const placeItems = days.flatMap((d) => d.items).filter((it) => !/^(Beach morning|Neighborhood|Museum)/i.test(it));
-  const nelson = placeItems.filter((it) => /dockyard/i.test(it));
-  assert.ok(nelson.length <= 1, `dockyard should appear once, got ${nelson.join(' | ')}`);
-  // Day with only dockyard/fort content must not be labeled beach
-  for (const d of days) {
-    if (/dockyard|fort|betty|devil/i.test(d.items.join(' ')) && !/beach|stingray|snorkel/i.test(d.items.join(' '))) {
-      assert.notEqual(d.focus, 'beach', `day ${d.day}: ${d.items.join('; ')}`);
-    }
+  for (const n of [3, 5, 7]) {
+    const days = buildItinerary(antigua, {
+      nights: n,
+      budget: 8000,
+      occasion: 'honeymoon',
+      weights: { sightseeing: 29, hiking: 29, outdoors: 5, city: 14, backpacking: 0, beach: 24 },
+      selectedHotel: antigua.defaultHotel,
+      resortBalance: 'balanced',
+    });
+    assert.equal(days.length, n + 1, `buildItinerary nights=${n} → ${n + 1} days, got ${days.length}`);
+    assert.ok(days[0].arrivalPartial || /arrival|settle|check in/i.test(`${days[0].title} ${(days[0].items || []).join(' ')}`));
+    assert.ok(
+      days.at(-1).departurePartial || /depart|check out|transfer/i.test(`${days.at(-1).title} ${(days.at(-1).items || []).join(' ')}`),
+    );
   }
-  assert.equal(slimFactsPayload({ destination: 'X', ideasByFocus: { beach: [1, 2, 3, 4, 5, 6, 7] } }).ideasByFocus.beach.length, 3);
-  assert.match(simplifiedItinerarySystemPrompt(6), /valid JSON/);
-  console.log('ok: place alias dedupe and stop-based day focus');
+  console.log('ok: N nights → N+1 days (arrival + mid + departure)');
 }
 
-// 6) Timeout
+// --- validate rejects reorder / duplicate / stop change ---
+{
+  const skeleton = buildPolishSkeleton(draft);
+  assert.equal(validateAiPolish(validPolishFromDraft(), skeleton).ok, true);
+
+  const dupDay = validPolishFromDraft();
+  dupDay.days[1] = { ...dupDay.days[0] };
+  assert.match(validateAiPolish(dupDay, skeleton).error, /day_id|duplicate/);
+
+  const badCount = validPolishFromDraft();
+  badCount.days = badCount.days.slice(0, 2);
+  assert.match(validateAiPolish(badCount, skeleton).error, /day_count/);
+
+  const stopChange = validPolishFromDraft();
+  const am = stopChange.days[1].blocks.morning[0];
+  am.text = 'Completely Different Fake Trail';
+  assert.match(validateAiPolish(stopChange, skeleton).error, /stop_changed/);
+
+  const reorder = validPolishFromDraft();
+  const m = reorder.days[1].blocks.morning;
+  const a = reorder.days[1].blocks.afternoon;
+  reorder.days[1].blocks.morning = a;
+  reorder.days[1].blocks.afternoon = m;
+  assert.equal(validateAiPolish(reorder, skeleton).ok, false);
+
+  console.log('ok: validateAiPolish rejects bad shapes');
+}
+
+// 1) Valid polish applied — titles/tips change, stops locked
 {
   process.env.GROQ_API_KEY = 'test-key-not-real';
-  process.env.AI_TIMEOUT_MS = '50';
+  delete process.env.GROQ_MODEL;
+  const polish = validPolishFromDraft('Nice');
+  const result = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
+    return chatOk(polish);
+  }, () => maybeAiEnrichItinerary(dest, { nights: 5 }, draft));
+
+  assert.ok(result.itinerary, result.error);
+  assert.equal(result.itinerary.length, draft.length);
+  assert.equal(result.model, GROQ_POLISH_MODEL);
+  assert.match(result.itinerary[1].title, /^Nice:/);
+  assert.equal(
+    result.itinerary[1].blocks.afternoon[0].text,
+    draft[1].blocks.afternoon[0].text,
+  );
+  assert.equal(result.itinerary[2].resortDay, true);
+  console.log('ok: valid polish applied; stops locked');
+}
+
+// 2) Invalid reorder/duplicate → discard (itinerary null)
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  const bad = validPolishFromDraft();
+  // Swap two day ids → validation fail
+  bad.days[1].id = draft[2].polishId || 'day-3';
+  const result = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
+    return chatOk(bad);
+  }, () => maybeAiEnrichItinerary(dest, { nights: 5 }, draft));
+
+  assert.equal(result.itinerary, null);
+  assert.match(result.error || '', /polish_/);
+  console.log('ok: invalid polish discarded');
+}
+
+// 3) Timeout → fall back
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  process.env.AI_TIMEOUT_MS = '40';
   const result = await withMockFetch((url, opts = {}) => {
-    if (String(url).includes('/models')) return modelsList(['openai/gpt-oss-20b']);
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
     return new Promise((resolve, reject) => {
       const signal = opts.signal;
       if (signal?.aborted) {
@@ -480,11 +323,149 @@ function httpErr(status, message) {
         reject(err);
       });
     });
-  }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
+  }, () => maybeAiEnrichItinerary(dest, { nights: 5 }, draft));
+
   assert.equal(result.itinerary, null);
   assert.match(result.error, /groq_timeout/);
   delete process.env.AI_TIMEOUT_MS;
-  console.log('ok: abort timeout → aiError');
+  console.log('ok: timeout → discard (deterministic fallback)');
+}
+
+// 4) 429 → fall back (no cascade to another model)
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  delete process.env.GROQ_MODEL;
+  assert.equal(isRateLimitError(429, 'Rate limit reached'), true);
+  const chatModels = [];
+  const result = await withMockFetch(async (url, opts) => {
+    if (String(url).includes('/models')) {
+      return modelsList([GROQ_POLISH_MODEL, 'llama-3.1-8b-instant']);
+    }
+    const body = JSON.parse(opts.body);
+    chatModels.push(body.model);
+    return httpErr(429, 'Rate limit reached for model');
+  }, () => maybeAiEnrichItinerary(dest, { nights: 5 }, draft));
+
+  assert.equal(result.itinerary, null);
+  assert.match(result.error, /rate_limit|429/i);
+  assert.deepEqual([...new Set(chatModels)], [GROQ_POLISH_MODEL]);
+  console.log('ok: 429 → discard; no multi-model cascade');
+}
+
+// 5) Slow GROQ_MODEL ignored — polish uses reliable default
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  process.env.GROQ_MODEL = 'openai/gpt-oss-120b';
+  assert.equal(isSlowGroqModel('openai/gpt-oss-120b'), true);
+  assert.equal(resolvePolishModel(), GROQ_POLISH_MODEL);
+  assert.ok(GROQ_FAST_MODELS.includes(GROQ_POLISH_MODEL));
+
+  const chatModels = [];
+  const result = await withMockFetch(async (url, opts) => {
+    if (String(url).includes('/models')) {
+      return modelsList(['openai/gpt-oss-120b', GROQ_POLISH_MODEL]);
+    }
+    const body = JSON.parse(opts.body);
+    chatModels.push(body.model);
+    return chatOk(validPolishFromDraft());
+  }, () => maybeAiEnrichItinerary(dest, { nights: 5 }, draft));
+
+  assert.equal(chatModels[0], GROQ_POLISH_MODEL);
+  assert.ok(result.itinerary);
+  delete process.env.GROQ_MODEL;
+  console.log('ok: slow GROQ_MODEL ignored; polish model fixed');
+}
+
+// 6) buildGroundedItinerary silent fallback on AI failure
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  delete process.env.GROQ_MODEL;
+  process.env.AI_TIMEOUT_MS = '30';
+  const out = await withMockFetch((url, opts = {}) => {
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
+    // Overpass / wiki noise → empty ok
+    if (!String(url).includes('chat/completions')) {
+      return { ok: true, status: 200, async text() { return '[]'; }, async json() { return []; } };
+    }
+    return new Promise((_, reject) => {
+      const signal = opts.signal;
+      signal?.addEventListener('abort', () => {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      });
+    });
+  }, () =>
+    buildGroundedItinerary(
+      {
+        ...dest,
+        scores: { sightseeing: 30, hiking: 30, beach: 25, city: 15 },
+        nightlyLodging: 200,
+        dailyFood: 50,
+        dailyActivities: 40,
+        transportIn: 80,
+        short: 'Island',
+        tags: ['beach'],
+      },
+      {
+        nights: 5,
+        budget: 8000,
+        occasion: 'honeymoon',
+        weights: { sightseeing: 29, hiking: 29, outdoors: 5, city: 14, backpacking: 0, beach: 24 },
+      },
+    ),
+  );
+
+  assert.equal(out.aiUsed, false);
+  assert.equal(out.aiError, null);
+  assert.equal(out.itinerary.length, 6);
+  assert.equal(out.itinerary.length, tripDayCount(5));
+  assert.equal(out.aiDiagnostics, undefined, 'no diagnostics without debug');
+  delete process.env.AI_TIMEOUT_MS;
+  console.log('ok: buildGroundedItinerary returns deterministic plan; aiError null');
+}
+
+// 6b) debug=1 returns aiDiagnostics without leaking keys
+{
+  process.env.GROQ_API_KEY = 'gsk_supersecret_test_key_xyz';
+  process.env.AI_TIMEOUT_MS = '50';
+  const out = await withMockFetch(
+    async () => {
+      await new Promise((r) => setTimeout(r, 80));
+      throw new Error('AbortError');
+    },
+    () =>
+      buildGroundedItinerary(
+        {
+          ...dest,
+          scores: { sightseeing: 30, hiking: 30, beach: 25, city: 15 },
+          nightlyLodging: 200,
+          dailyFood: 50,
+          dailyActivities: 40,
+          transportIn: 80,
+          short: 'Island',
+          tags: ['beach'],
+        },
+        {
+          nights: 5,
+          budget: 8000,
+          occasion: 'honeymoon',
+          weights: { sightseeing: 29, hiking: 29, outdoors: 5, city: 14, backpacking: 0, beach: 24 },
+          debug: true,
+        },
+      ),
+  );
+  assert.ok(out.aiDiagnostics, 'debug should include aiDiagnostics');
+  assert.equal(typeof out.aiDiagnostics.aiAttempted, 'boolean');
+  assert.equal(typeof out.aiDiagnostics.aiMs, 'number');
+  assert.equal(typeof out.aiDiagnostics.polishKept, 'boolean');
+  assert.equal(typeof out.aiDiagnostics.totalMs, 'number');
+  assert.equal(out.aiDiagnostics.polishKept, false);
+  const blob = JSON.stringify(out);
+  assert.equal(blob.includes('gsk_supersecret'), false, 'must not leak API key');
+  assert.equal(blob.includes('supersecret_test_key'), false);
+  delete process.env.AI_TIMEOUT_MS;
+  console.log('ok: aiDiagnostics present with debug; no key leak', out.aiDiagnostics);
 }
 
 // 7) getAiStatus never returns key
@@ -493,66 +474,38 @@ function httpErr(status, message) {
   delete process.env.GROQ_MODEL;
   const status = await withMockFetch(async (url) => {
     if (String(url).includes('/models')) {
-      return modelsList(['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'whisper-large-v3']);
+      return modelsList(['openai/gpt-oss-120b', GROQ_POLISH_MODEL, 'whisper-large-v3']);
     }
     throw new Error('unexpected ' + url);
   }, () => getAiStatus());
 
   assert.equal(status.aiAvailable, true);
   assert.equal(status.provider, 'groq');
-  // Fast models preferred: 20b wins when 8b-instant is not in the available list.
-  assert.equal(status.model, 'openai/gpt-oss-20b');
-  assert.deepEqual(status.models, ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']);
+  assert.equal(status.model, GROQ_POLISH_MODEL);
   assert.equal(JSON.stringify(status).includes('test-key'), false);
-  console.log('ok: getAiStatus returns model + available ids, no key');
+  console.log('ok: getAiStatus returns polish model, no key');
 }
 
-// 8) End-to-end buildGroundedItinerary
+// 8) applyAiPolish keeps stop texts
 {
-  process.env.GROQ_API_KEY = 'test-key-not-real';
-  delete process.env.GROQ_MODEL;
-  const out = await withMockFetch(async (url) => {
-    if (String(url).includes('/models')) {
-      return modelsList(['openai/gpt-oss-20b']);
-    }
-    return chatOk(
-      draft.map((d, i) => ({
-        day: i + 1,
-        title: `Composed ${d.title}`,
-        focus: d.focus,
-        items: [`Polished: ${d.items[0]}`],
-        tips: ['Leave No Trace'],
-      })),
-      'openai/gpt-oss-20b',
-    );
-  }, () =>
-    buildGroundedItinerary(
-      {
-        ...dest,
-        scores: { backpacking: 90, hiking: 70, outdoors: 60, sightseeing: 20, city: 0 },
-        short: 'Park',
-        tags: ['backpacking'],
-        nightlyLodging: 160,
-        dailyFood: 55,
-        dailyActivities: 40,
-        transportIn: 120,
-      },
-      { nights: 3, weights: { backpacking: 55, hiking: 25, outdoors: 15, sightseeing: 5, city: 0 } },
-    ),
-  );
-
-  assert.equal(out.aiAvailable, true);
-  assert.equal(out.aiUsed, true);
-  assert.equal(out.aiError, null);
-  assert.equal(out.aiModel, 'openai/gpt-oss-20b');
-  assert.match(out.itinerary[0].title, /^Composed /);
-  assert.ok(out.elapsedMs < 5000, `expected fast classic path, got ${out.elapsedMs}ms`);
-  console.log('ok: buildGroundedItinerary aiUsed:true via classic corridor + mock Groq');
+  const polished = applyAiPolish(draft, validPolishFromDraft('X'));
+  assert.equal(polished[1].blocks.morning[0].text, draft[1].blocks.morning[0].text);
+  assert.equal(polished[3].blocks.afternoon[0].text, "Betty's Hope");
+  assert.match(polished[0].title, /^X:/);
+  console.log('ok: applyAiPolish wording only');
 }
 
-assert.ok(GROQ_MODEL_PREFERENCE.includes('openai/gpt-oss-120b'));
-assert.ok(GROQ_MODEL_PREFERENCE.includes('llama-3.1-8b-instant'));
+{
+  assert.equal(placesAreSame("Nelson's Dockyard", 'Antigua Naval Dockyard'), true);
+  assert.equal(placeCanonicalKey("Nelson's Dockyard"), placeCanonicalKey('Antigua Naval Dockyard'));
+  assert.equal(isJsonValidationError(400, 'Failed to validate JSON'), true);
+  assert.match(simplifiedItinerarySystemPrompt(6), /valid JSON|polish/i);
+  assert.equal(slimFactsPayload({ ideasByFocus: { beach: [1, 2, 3, 4, 5] } }).ideasByFocus.beach.length, 3);
+  console.log('ok: misc helpers');
+}
 
 delete process.env.GROQ_API_KEY;
 delete process.env.GROQ_MODEL;
-console.log('\nAll AI tests passed.');
+delete process.env.AI_TIMEOUT_MS;
+
+console.log('\nAll AI polish tests passed.');
