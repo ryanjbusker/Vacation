@@ -48,6 +48,7 @@ import { enrichAttractionMedia } from './poiMedia.js';
 import { resolveArrivalAirport } from './airports.js';
 import { enrichDestinationLodging } from './lodging.js';
 import { applyLodgingRates } from '../src/lib/lodging.js';
+import { applyBudgetTargetStays } from '../src/lib/scoring.js';
 
 export { getAiStatus };
 
@@ -220,12 +221,23 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
     ...(features?.attractions || []),
     ...(dest.routes || []).map((r) => r.name),
   ]);
+  const stay = prefs.selectedHotel || dest.defaultHotel || null;
   return {
     destination: dest.name,
     region: dest.region,
     nights: prefs.nights,
     dayCount: baseItinerary.length,
     occasion: prefs.occasion || null,
+    budget: Number(prefs.budget) || null,
+    selectedStay: stay
+      ? {
+          name: stay.name,
+          area: stay.area || null,
+          tier: stay.tier || null,
+          nightly: stay.nightly || null,
+          allInclusive: Boolean(stay.allInclusive),
+        }
+      : null,
     /** User-set interest weights — day focus MUST follow these, not a generic park profile. */
     userWeights: weights,
     orderedFocus,
@@ -300,6 +312,7 @@ Rules:
 - Each place at most once across the whole trip (treat aliases as the same place, e.g. Nelson's Dockyard = Antigua Naval Dockyard).
 - For backpacking days with a segment, keep start/end/sleep/distance from that segment; you may improve titles and tips.
 - Transport tips: at most 1 short line from transport / arrivalAirport. Never invent a drive from a mainland hub (JFK, LHR) to an island.
+- When selectedStay is present, assume the traveler is based at that hotel/resort (name + area). Weave one short arrival or return tip that references it; do not invent other hotels.
 ${occasionLine}
 - Output MUST be valid JSON only (no markdown fences, no trailing commentary). Use plain ASCII in strings.
 - Schema: {"days":[{"day":1,"title":"","focus":"","items":[""],"tips":[""]}]}
@@ -598,7 +611,11 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
     try {
       dest = await enrichDestinationLodging(dest, safePrefs);
     } catch {
-      dest = applyLodgingRates(dest, { budget: safePrefs.budget, nights });
+      try {
+        dest = applyBudgetTargetStays(dest, { ...safePrefs, nights });
+      } catch {
+        dest = applyLodgingRates(dest, { budget: safePrefs.budget, nights });
+      }
     }
   }
 

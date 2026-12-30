@@ -1998,6 +1998,35 @@ button {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--sea-deep, #0a4f52) 25%, transparent);
 }
 
+.stay-card.is-best-fit {
+  border-color: color-mix(in srgb, var(--sea, #0d6e6e) 55%, var(--line));
+}
+
+.stay-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.stay-best-fit {
+  display: inline-block;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 0.15rem 0.45rem;
+  border-radius: 6px;
+  background: var(--sea-soft, #d4ebe8);
+  color: var(--sea-deep, #0a4f52);
+}
+
+.stay-fit {
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--ink-soft, #3d5258);
+}
+
 .stay-card-img,
 .stay-card-ph {
   width: 100%;
