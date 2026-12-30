@@ -723,20 +723,28 @@ export function pickBudgetTargetStay(scored, { budget, nearPct = 0.1, dest = nul
   let reason = 'best_fit';
 
   if (under.length) {
-    const band = under.filter((s) => s.tripTotal >= b * (1 - nearPct));
-    const pool = band.length ? band : under;
+    // Parks: never let a far gateway (Marathon / Gage) win the "near budget" band
+    // over an in-park or Terlingua stay that sits further under budget.
+    const parkNearby = parkish
+      ? under.filter((s) => parkStayProximityScore(s.hotel, dest) >= 0)
+      : under;
+    const parkPool = parkNearby.length ? parkNearby : under;
+    const band = parkPool.filter((s) => s.tripTotal >= b * (1 - nearPct));
+    const pool = band.length ? band : parkPool;
     pool.sort((a, c) => {
-      // Closest to budget from below, then park proximity, then nicest
-      const closeness = c.tripTotal - a.tripTotal;
-      if (Math.abs(closeness) > 1) return closeness;
       if (parkish) {
         const prox = parkStayProximityScore(c.hotel, dest) - parkStayProximityScore(a.hotel, dest);
         if (prox) return prox;
       }
+      // Closest to budget from below, then nicest
+      const closeness = c.tripTotal - a.tripTotal;
+      if (Math.abs(closeness) > 1) return closeness;
       return hotelQualityScore(c.hotel) - hotelQualityScore(a.hotel);
     });
     pick = pool[0];
-    const maxQ = Math.max(...list.map((s) => hotelQualityScore(s.hotel) + (parkish ? parkStayProximityScore(s.hotel, dest) : 0)));
+    const maxQ = Math.max(
+      ...list.map((s) => hotelQualityScore(s.hotel) + (parkish ? parkStayProximityScore(s.hotel, dest) : 0)),
+    );
     if (
       !band.length &&
       hotelQualityScore(pick.hotel) + (parkish ? parkStayProximityScore(pick.hotel, dest) : 0) >= maxQ &&

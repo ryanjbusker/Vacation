@@ -286,5 +286,7 @@ export function dayTitleForFocus(focus, primaryStop = '') {
   };
   const label = labels[focus] || 'Explore';
   if (stop && stop.length <= 48) return `${label}: ${stop}`;
-  return label;
+  // Never return a bare generic like "Outdoors day" / "Sightseeing day" with no stop.
+  if (stop) return `${label}: ${stop.slice(0, 45)}…`;
+  return label === 'Explore' ? 'Explore the area' : `${label} nearby`;
 }

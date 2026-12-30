@@ -9,6 +9,7 @@ import {
   writeEnrichCache,
   clearEnrichMemoryCache,
   stopsHash,
+  isEnrichPayloadCacheable,
 } from './enrichCache.js';
 import { buildItinerary } from '../src/lib/scoring.js';
 import { DESTINATIONS } from '../src/data/destinations.js';
@@ -17,7 +18,7 @@ clearEnrichMemoryCache();
 
 const dest = { name: 'Antigua', qid: 'Q3090', id: 'live-antigua' };
 const key = enrichCacheKey(dest);
-assert.match(key, /^enrich:v2:/);
+assert.match(key, /^enrich:v3:/);
 
 const payload = {
   destination: { ...dest, routes: [{ name: 'Boggy Peak (Mt Obama)', distanceMi: 3.2 }] },
@@ -33,6 +34,32 @@ assert.ok(hit.value.features.trails.length >= 1);
 clearEnrichMemoryCache();
 const miss = await readEnrichCache({ name: 'Nowhereville-xyz', id: 'nowhere-xyz' });
 assert.equal(miss.status, 'miss');
+
+// Thin park payloads must never be cached (no trails).
+clearEnrichMemoryCache();
+const thinPark = {
+  name: 'Big Bend National Park',
+  qid: 'Q143',
+  id: 'big-bend',
+  kind: 'park',
+};
+const thinPayload = {
+  destination: { ...thinPark, routes: [], itineraryIdeas: { hiking: [] } },
+  features: { trails: [], attractions: ['Santa Elena Canyon'] },
+};
+assert.equal(isEnrichPayloadCacheable(thinPark, thinPayload), false);
+await writeEnrichCache(thinPark, thinPayload);
+const thinRead = await readEnrichCache(thinPark);
+assert.equal(thinRead.status, 'miss', 'trail-less park payload must not cache');
+
+const richPayload = {
+  destination: {
+    ...thinPark,
+    routes: [{ name: 'Window Trail', activity: 'hiking', distanceMi: 5.6 }],
+  },
+  features: { trails: [{ name: 'Emory Peak', distanceMi: 10.5 }] },
+};
+assert.equal(isEnrichPayloadCacheable(thinPark, richPayload), true);
 
 const bb = DESTINATIONS.find((d) => d.id === 'big-bend');
 const prefs = {

@@ -207,6 +207,17 @@ console.log(
 
 assertNoFillers(glPlan, gl.name);
 assert.ok(!/water sports/i.test(JSON.stringify(glPlan)));
+// Arrival west (Lake McDonald) must not leap to Swiftcurrent / Many Glacier evening.
+const glD1Aft = JSON.stringify(glPlan[0].blocks?.afternoon || []);
+const glD1Eve = JSON.stringify(glPlan[0].blocks?.evening || []);
+if (/lake mcdonald|apgar/i.test(glD1Aft)) {
+  assert.doesNotMatch(glD1Eve, /swiftcurrent|many glacier hotel dining|historic lobby/i);
+  assert.match(glD1Eve, /lake mcdonald|apgar/i);
+}
+const swiftEve = glPlan
+  .flatMap((d) => d.blocks?.evening || [])
+  .filter((e) => /swiftcurrent/i.test(typeof e === 'string' ? e : e?.text || '')).length;
+assert.ok(swiftEve <= 2, `Swiftcurrent evenings ≤2, got ${swiftEve}`);
 for (const d of glPlan.slice(0, -1)) {
   assert.ok((d.blocks?.evening || []).length > 0, `Glacier D${d.day} evening`);
 }

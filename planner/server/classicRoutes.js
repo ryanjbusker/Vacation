@@ -807,10 +807,33 @@ const ANTIGUA_POINTS = {
 };
 
 /**
+ * Curated park trail seeds — always available even when OSM times out.
+ * Used by gatherPlaceFeatures + thin-enrich fallbacks.
+ */
+export function parkTrailSeeds(placeName, dest = null) {
+  const corridor = findClassicCorridor(placeName, dest);
+  if (!corridor?.dayHikes?.length) return null;
+  const trails = corridor.dayHikes
+    .filter((h) => h?.name && !/scenic.?drive/i.test(h.name || ''))
+    .map((h) => ({ ...h, source: 'park-seed', kind: 'trail' }));
+  if (!trails.length) return null;
+  return {
+    mergeNetwork: true,
+    hikes: trails,
+    outdoors: (corridor.sights || []).map((s) => (typeof s === 'string' ? s : s.name)).filter(Boolean),
+    city: [],
+    sights: corridor.sights || [],
+  };
+}
+
+/**
  * Curated outdoor / POI seeds for known destinations.
  * Fast pool for cold builds; `mergeNetwork: true` means still race live OSM/Wikipedia.
+ * Major parks always resolve via parkTrailSeeds so trails never depend on OSM timing.
  */
 export function cityOutdoorGuide(placeName) {
+  const parkSeed = parkTrailSeeds(placeName);
+  if (parkSeed) return parkSeed;
   if (placeAliasMatches(placeName, 'kyoto')) {
     const at = (name) => ({ lat: KYOTO_POINTS[name][0], lon: KYOTO_POINTS[name][1] });
     return {

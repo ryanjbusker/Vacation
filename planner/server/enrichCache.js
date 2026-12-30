@@ -3,7 +3,8 @@
  * Warm hits keep stop sets identical whether AI polish runs or not.
  */
 
-const SCHEMA = 'v2';
+/** v3: reject thin park payloads (no trails) so bad misses cannot poison warm hits. */
+const SCHEMA = 'v3';
 const TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** Soft stale window: still serve, then refresh in background when possible. */
 const STALE_MS = TTL_MS;
@@ -18,6 +19,37 @@ export function enrichCacheKey(dest = {}) {
     .replace(/^-+|-+$/g, '')
     .slice(0, 80);
   return `enrich:${SCHEMA}:${fold || 'unknown'}`;
+}
+
+function hikeRouteCount(destination = {}) {
+  return (destination.routes || []).filter(
+    (r) =>
+      r &&
+      (r.activity === 'hiking' || r.activity === 'day-hike' || r.activity === 'backpacking') &&
+      !/scenic.?drive/i.test(r.activity || '') &&
+      !/scenic.?drive/i.test(r.name || ''),
+  ).length;
+}
+
+function trailFeatureCount(features = {}) {
+  return (features.trails || []).filter((t) => t?.name).length;
+}
+
+/**
+ * National parks / trail destinations must ship at least one hike before we cache.
+ * Thin OSM timeouts must not poison warm hits.
+ */
+export function isEnrichPayloadCacheable(dest, value) {
+  const destination = value?.destination || value;
+  const features = value?.features || {};
+  if (!destination?.name) return false;
+  const parkish =
+    destination.kind === 'park' ||
+    /national park|\bnp\b/i.test(`${destination.name || ''} ${destination.region || ''}`);
+  if (!parkish) return true;
+  const hikes = hikeRouteCount(destination) + trailFeatureCount(features);
+  const ideas = destination.itineraryIdeas?.hiking?.length || 0;
+  return hikes + ideas >= 1;
 }
 
 function clonePayload(value) {
@@ -41,19 +73,31 @@ export async function readEnrichCache(dest) {
   const now = Date.now();
   const local = memory.get(key);
   if (local?.value && local.ts) {
-    const age = now - local.ts;
-    if (age <= TTL_MS) return { status: 'hit', value: clonePayload(local.value), ageMs: age };
-    if (age <= STALE_MS * 2) return { status: 'stale', value: clonePayload(local.value), ageMs: age };
+    if (!isEnrichPayloadCacheable(dest, local.value)) {
+      memory.delete(key);
+    } else {
+      const age = now - local.ts;
+      if (age <= TTL_MS) return { status: 'hit', value: clonePayload(local.value), ageMs: age };
+      if (age <= STALE_MS * 2) return { status: 'stale', value: clonePayload(local.value), ageMs: age };
+    }
   }
   try {
     const store = await getBlobStore();
     if (store) {
       const row = await store.get(key, { type: 'json' });
       if (row?.value && row?.ts) {
-        memory.set(key, row);
-        const age = now - row.ts;
-        if (age <= TTL_MS) return { status: 'hit', value: clonePayload(row.value), ageMs: age };
-        if (age <= STALE_MS * 2) return { status: 'stale', value: clonePayload(row.value), ageMs: age };
+        if (!isEnrichPayloadCacheable(dest, row.value)) {
+          try {
+            await store.delete(key);
+          } catch {
+            /* ignore */
+          }
+        } else {
+          memory.set(key, row);
+          const age = now - row.ts;
+          if (age <= TTL_MS) return { status: 'hit', value: clonePayload(row.value), ageMs: age };
+          if (age <= STALE_MS * 2) return { status: 'stale', value: clonePayload(row.value), ageMs: age };
+        }
       }
     }
   } catch (err) {
@@ -63,6 +107,10 @@ export async function readEnrichCache(dest) {
 }
 
 export async function writeEnrichCache(dest, value) {
+  if (!isEnrichPayloadCacheable(dest, value)) {
+    console.warn('enrich cache skip: payload missing required trails for', dest?.name || dest?.id);
+    return null;
+  }
   const key = enrichCacheKey(dest);
   const row = { ts: Date.now(), schema: SCHEMA, value: clonePayload(value) };
   memory.set(key, row);

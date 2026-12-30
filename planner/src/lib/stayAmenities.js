@@ -1585,8 +1585,19 @@ function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false }, 
   const dinners = raw.filter(isEveningish);
   let daytime = raw.filter((t) => !isEveningish(t));
 
-  // Arrival may start in a gateway valley; mid/departure days stay in the stay's area.
-  if (!arrivalPartial) {
+  // Far gateway stays (Gage / Marathon): keep park-centered days — do not strip trails.
+  const stayFarFromPark =
+    hotel &&
+    dest?.lat != null &&
+    hotel.lat != null &&
+    (() => {
+      const mi = placesNearAnchor(dest, hotel, dest, SAME_AREA_MAX_MI);
+      return !mi;
+    })();
+
+  // Arrival may start in a gateway valley; mid/departure days stay in the stay's area
+  // unless the stay itself is far from the park (then plan in-park).
+  if (!arrivalPartial && !stayFarFromPark) {
     const nearStay = daytime.filter((t) => placesNearAnchor(dest, t, hotel, SAME_AREA_MAX_MI));
     if (nearStay.length) {
       daytime = nearStay;
@@ -1634,11 +1645,32 @@ function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false }, 
   }
 
   if (arrivalPartial) {
-    blocks.afternoon = daytime.slice(0, 2).map((t) => blockEntry(t, { durationHours: 2 }));
-    const eve =
-      dinners[0] ||
-      (pack.restaurants?.[0] ? `Dinner at ${pack.restaurants[0]}` : null) ||
-      parkEveningIdeas(dest, hotel, pack)[0];
+    // Arrival daytime stays west-side when the seed afternoon is west (no 2.5h leap to Many Glacier).
+    const westOnly = daytime.filter((t) =>
+      /lake mcdonald|apgar|avalanche|cedar|west glacier/i.test(String(t)),
+    );
+    const dayPool = westOnly.length ? westOnly : daytime;
+    blocks.afternoon = dayPool.slice(0, 2).map((t) => blockEntry(t, { durationHours: 2 }));
+    const aftBlob = JSON.stringify(blocks.afternoon);
+    // Don't leap Lake McDonald (west) → Swiftcurrent / Many Glacier lobby (east) on arrival evening.
+    const aftWest = /lake mcdonald|apgar|avalanche|cedar|west glacier/i.test(aftBlob);
+    const aftEast = /swiftcurrent|many glacier|grinnell|iceberg/i.test(aftBlob);
+    let eve = null;
+    if (aftWest && !aftEast) {
+      eve = 'Sunset at Lake McDonald';
+    } else if (dinners[0]) {
+      eve = dinners[0];
+    } else if (stayNearDayEnd && pack.restaurants?.[0]) {
+      eve = `Dinner at ${pack.restaurants[0]}`;
+    } else {
+      eve = parkEveningIdeas(dest, hotel, pack).find((n) => {
+        if (aftWest && /swiftcurrent|many glacier|historic lobby|dining room/i.test(n)) return false;
+        return true;
+      });
+    }
+    if (aftWest && eve && /swiftcurrent|many glacier|historic lobby|dining room/i.test(eve)) {
+      eve = 'Sunset at Lake McDonald';
+    }
     blocks.evening = eve ? [blockEntry(eve, { durationHours: 2 })] : [];
   } else if (departurePartial) {
     const softMorning = daytime
@@ -1726,16 +1758,28 @@ function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false }, 
     blocks.afternoon = afternoonItems.slice(0, 2).map((t) => blockEntry(t, { durationHours: 2.5 }));
   }
 
-  if (!departurePartial) {
-    let eveningLabels = dinners.slice(0, 2);
+  // Arrival already chose a west-safe evening — do not overwrite with stay-lobby / Swiftcurrent.
+  if (!departurePartial && !arrivalPartial) {
+    const dayBlob = JSON.stringify({ morning: blocks.morning, afternoon: blocks.afternoon });
+    const dayWest = /lake mcdonald|apgar|avalanche|cedar|west glacier/i.test(dayBlob);
+    let eveningLabels = dinners.slice(0, 2).filter((n) => {
+      if (dayWest && /swiftcurrent|many glacier|historic lobby/i.test(n)) return false;
+      return true;
+    });
     if (!eveningLabels.length) {
-      eveningLabels = parkEveningIdeas(dest, hotel, pack).filter((n) =>
-        placesNearAnchor(dest, n, hotel, SAME_AREA_MAX_MI) ||
-          /\b(stargaz|sunset|night-?sky|sotol|lobby|lakeshore)\b/i.test(n),
-      );
+      eveningLabels = parkEveningIdeas(dest, hotel, pack).filter((n) => {
+        if (dayWest && /swiftcurrent|many glacier|historic lobby/i.test(n)) return false;
+        return (
+          placesNearAnchor(dest, n, hotel, SAME_AREA_MAX_MI) ||
+          /\b(stargaz|sunset|night-?sky|sotol|lobby|lakeshore)\b/i.test(n)
+        );
+      });
     }
-    if (!eveningLabels.length && pack.restaurants?.[0] && stayNearDayEnd) {
+    if (!eveningLabels.length && pack.restaurants?.[0] && stayNearDayEnd && !dayWest) {
       eveningLabels = [`Dinner at ${pack.restaurants[0]}`];
+    }
+    if (!eveningLabels.length && dayWest) {
+      eveningLabels = ['Sunset at Lake McDonald'];
     }
     blocks.evening = eveningLabels.slice(0, 1).map((t) => blockEntry(t, { durationHours: 2 }));
   }
@@ -2044,24 +2088,78 @@ export function scrubItineraryPlaceholders(itinerary, dest) {
       ) {
         repl = nextPoi(used);
       }
+      // Park companions when the explore pool is exhausted or every leftover is a hike.
+      if (!repl) {
+        const parkCompanions = /\bbig bend\b/i.test(dest?.name || '')
+          ? [
+              'Casa Grande viewpoint',
+              'Window View Trail',
+              'Balanced Rock',
+              'Chisos Basin amphitheater',
+              'Santa Elena Canyon overlook',
+              'Hot Springs historic area',
+            ]
+          : /\bglacier\b/i.test(dest?.name || '')
+            ? [
+                'Many Glacier Hotel lakeshore',
+                'Swiftcurrent Lake shoreline stroll',
+                'Hidden Lake Overlook',
+                'Trail of the Cedars',
+              ]
+            : [];
+        repl =
+          parkCompanions.find((n) => {
+            if (!n || placesAreSame(n, morningBare)) return false;
+            if (used.has(n.toLowerCase()) || globalUsed.has(n.toLowerCase())) return false;
+            if (isDestHikeName(dest, n) && !/view trail|overlook|shoreline|lakeshore/i.test(n)) {
+              return false;
+            }
+            return true;
+          }) || null;
+      }
       if (repl) {
         used.add(repl.toLowerCase());
         remember(repl);
         blocks.afternoon = [blockEntry(repl, { durationHours: 2 })];
       }
     }
-    // Non-departure evenings must not stay empty. Stay dinners / sunsets may repeat;
-    // other POIs stay globally unique.
+    // Mid-day mornings must not stay empty after scrub (except arrival travel days).
+    if (
+      blocks &&
+      !departure &&
+      day.pacing !== 'travel' &&
+      !(blocks.morning || []).length
+    ) {
+      let repl = nextPoi(used);
+      while (
+        repl &&
+        (isScenicDriveName(repl) ||
+          isPlaceholderItem(repl, { destName: dest?.name }) ||
+          globalUsed.has(stripItemLabel(repl).toLowerCase()))
+      ) {
+        repl = nextPoi(used);
+      }
+      if (repl) {
+        used.add(repl.toLowerCase());
+        remember(repl);
+        blocks.morning = [blockEntry(repl, { durationHours: 2.5 })];
+      }
+    }
+    // Non-departure evenings must not stay empty.
+    // Stay dinners may repeat; sunset / stargaze spots stay globally unique (no Sotol×3).
     if (blocks && !departure && !(blocks.evening || []).length) {
-      const softEve = (n) =>
-        /\b(dinner at|sunset|stargaz|night-?sky|nightcap|sotol)\b/i.test(String(n || ''));
+      const stayDinner = (n) => /\bdinner at\b/i.test(String(n || ''));
+      const sunsetish = (n) =>
+        /\b(sunset|stargaz|night-?sky|sotol vista)\b/i.test(String(n || '')) &&
+        !/\bsunset and dinner vibe at\b/i.test(String(n || ''));
       const eveIdeas = parkEveningIdeas(dest, day.stayName ? { name: day.stayName } : null, {
         restaurants: [],
         amenities: [],
       }).filter((n) => {
         if (isPlaceholderItem(n, { destName: dest?.name })) return false;
-        if (softEve(n)) return true;
-        return !globalUsed.has(stripItemLabel(n).toLowerCase());
+        if (stayDinner(n)) return true;
+        if (sunsetish(n) && globalUsed.has(stripItemLabel(n).toLowerCase())) return false;
+        return !globalUsed.has(stripItemLabel(n).toLowerCase()) || stayDinner(n);
       });
       const repl = eveIdeas[0] || nextPoi(used);
       if (repl) {

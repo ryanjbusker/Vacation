@@ -552,14 +552,34 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 5500 } = {}) {
   }
 
   // Classic corridors already ship named camps/trails/transport — skip network I/O.
+  // Always materialize dayHikes as trails so cache validation + Explore never see an empty pool.
   if (hasClassic) {
     const corridor = findClassicCorridor(name, dest);
     const airport = await resolveArrivalAirport(dest, { timeoutMs: 3000 }).catch(() => null);
+    const trails = (corridor.dayHikes || [])
+      .filter((h) => h?.name && !isScenicDriveName(h.name))
+      .map((h) => ({ ...h, source: 'classic-corridor', kind: 'trail' }));
+    const attractionMeta = Object.fromEntries(
+      trails.map((t) => [
+        t.name,
+        {
+          name: t.name,
+          kind: 'trail',
+          category: 'trail',
+          lat: t.lat ?? null,
+          lon: t.lon ?? null,
+          description:
+            t.distanceMi != null ? `Hiking route ~${t.distanceMi} mi.` : `Trail near ${name}.`,
+          source: 'classic-corridor',
+        },
+      ]),
+    );
     return {
-      trails: [],
+      trails,
       trailheads: [],
       camps: [],
-      attractions: (corridor.sights || []).map((s) => s.name),
+      attractions: (corridor.sights || []).map((s) => (typeof s === 'string' ? s : s.name)),
+      attractionMeta,
       points: knownPlacePoints(name, dest),
       transport: classicTransportBlurb(name, dest) || buildArrivalTransportTip(dest, airport),
       arrivalAirport: airport,
@@ -567,6 +587,7 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 5500 } = {}) {
       voyageTitle: null,
       themes: cityDayThemes(name),
       classic: true,
+      seeded: true,
     };
   }
 
