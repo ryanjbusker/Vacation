@@ -44,18 +44,36 @@ export function normalizePlaceCore(name) {
   return k;
 }
 
+/** Trail/hike activity marker — lookout trail ≠ lookout dinner viewpoint. */
+function trailActivityCore(core) {
+  const s = String(core || '');
+  // Match trail/hike even when distance junk follows (e.g. ...trail15mieasy)
+  if (/(trail|hike|hiking|walk)(?=$|\d|mi|ft|easy|moderate|hard|strenuous)/i.test(s)) {
+    const base = s.replace(/(trail|hike|hiking|walk).*$/i, '');
+    return { base, trail: true };
+  }
+  return { base: s, trail: false };
+}
+
 /**
  * Canonical key for dedupe. Aliases of the same place share one key.
+ * "Shirley Heights Lookout Trail" stays distinct from "Shirley Heights Lookout"
+ * so a daytime hike and a sunset visit can both appear.
  */
 export function placeCanonicalKey(name) {
   const core = normalizePlaceCore(name);
   if (!core) return '';
+  const coreTrail = trailActivityCore(core);
   for (const group of PLACE_ALIAS_GROUPS) {
     const canon = attractionKey(group[0]);
     for (const alias of group) {
       const a = attractionKey(alias);
       if (!a) continue;
-      if (core === a || core.includes(a) || a.includes(core)) return canon;
+      if (core === a) return canon;
+      const aliasTrail = trailActivityCore(a);
+      // Do not collapse a trail/hike name into a non-trail alias (or the reverse)
+      if (coreTrail.trail !== aliasTrail.trail) continue;
+      if (core.includes(a) || a.includes(core)) return canon;
     }
   }
   return core;
@@ -66,6 +84,10 @@ export function placesAreSame(a, b) {
   const kb = placeCanonicalKey(b);
   if (!ka || !kb) return false;
   if (ka === kb) return true;
+  const aTrail = trailActivityCore(ka);
+  const bTrail = trailActivityCore(kb);
+  // Trail/hike names stay distinct from the non-trail viewpoint of the same hill
+  if (aTrail.trail !== bTrail.trail) return false;
   // Containment for long UNESCO titles vs short local names
   if (ka.length >= 8 && kb.length >= 8 && (ka.includes(kb) || kb.includes(ka))) return true;
   return false;

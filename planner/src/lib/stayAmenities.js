@@ -392,6 +392,21 @@ const ANTIGUA_CITY_SIGHTS = [
   'English Harbour village',
 ];
 
+/** Daytime sightseeing landmarks (not trails, not beaches). */
+export const ANTIGUA_SIGHT_LANDMARKS = [
+  { name: "Nelson's Dockyard", kind: 'sightseeing', area: 'english_harbour' },
+  { name: 'Shirley Heights Lookout', kind: 'sightseeing', area: 'english_harbour', daytime: true },
+  { name: "Betty's Hope", kind: 'sightseeing', area: 'east' },
+  { name: 'Fort James', kind: 'sightseeing', area: 'st_johns' },
+  { name: "Devil's Bridge", kind: 'sightseeing', area: 'east' },
+  { name: "St. John's Cathedral", kind: 'sightseeing', area: 'st_johns' },
+  { name: 'Museum of Antigua & Barbuda', kind: 'sightseeing', area: 'st_johns' },
+  { name: 'English Harbour village', kind: 'sightseeing', area: 'english_harbour' },
+];
+
+const ENGLISH_HARBOUR_HIKE_RE =
+  /shirley heights lookout trail|middle ground|pillars of hercules|english harbour/i;
+
 /** Destination must-see anchors that should survive beach-heavy weights. */
 const DEST_ANCHORS = [
   {
@@ -520,8 +535,8 @@ export function nearbyExcursionIdeas(
         if (/hike|trail|hiking/.test(pl) && /trail|hike|hiking|peak|summit/.test(kindL)) return true;
         return false;
       });
-    // Strong boost so an allocated hiking morning still wins when sightseeing % is higher
-    const preferBoost = matchesPrefer ? 120 : 0;
+    // Modest boost — hard exclude gates below prevent trails leaking into sightseeing
+    const preferBoost = matchesPrefer ? 55 : 0;
     candidates.push({
       name: bare,
       kind,
@@ -556,12 +571,22 @@ export function nearbyExcursionIdeas(
         difficulty: h.difficulty,
         durationHours: h.durationHours,
         isHike: true,
+        area: ENGLISH_HARBOUR_HIKE_RE.test(h.name) ? 'english_harbour' : null,
       });
     }
     for (const name of ANTIGUA_CITY_SIGHTS) push(name, 'city');
+    for (const s of ANTIGUA_SIGHT_LANDMARKS) {
+      push(s.name, s.kind || 'sightseeing', { area: s.area || null });
+    }
   }
 
   const w = normalizeWeights(weights);
+  // Only the primary prefer kind controls hard gates (not secondary fallbacks)
+  const primaryPrefer = prefer?.[0] ? String(prefer[0]).toLowerCase() : '';
+  const preferHiking = /hike|trail|hiking|backpacking/.test(primaryPrefer);
+  const preferSight = /sight|city|museum|fort|dockyard/.test(primaryPrefer);
+  const preferBeach = /beach|water|snorkel/.test(primaryPrefer);
+  const preferOutdoors = /outdoors|nature|viewpoint|lookout/.test(primaryPrefer);
   const trailHeavy = (w.hiking || 0) >= 15 || (w.hiking || 0) + (w.outdoors || 0) >= 30;
   const urbanHeavy = (w.city || 0) + (w.sightseeing || 0) >= 35 && (w.beach || 0) < 20;
   const beachHeavy = (w.beach || 0) >= 35 && (w.hiking || 0) < 15;
@@ -573,8 +598,13 @@ export function nearbyExcursionIdeas(
     if (/food|nightlife/.test(String(c.kind))) continue;
     if (nameAlreadyUsed(used, c.name)) continue;
     const isHike = Boolean(c.isHike) || /hike|trail|hiking/.test(String(c.kind));
-    // Drop weight-mismatched kinds before marking used, so filters don't starve later picks
-    if (isHike && !trailHeavy && (w.hiking || 0) < 15) continue;
+    const isBeach = /beach|snorkel|water|coast/i.test(String(c.kind) + c.name);
+    // Hard focus gates — preferKinds must not leak trails into sightseeing slots
+    if ((preferSight || preferOutdoors || preferBeach) && isHike) continue;
+    if (preferSight && isBeach) continue;
+    if (preferBeach && isHike) continue;
+    if (preferHiking && !isHike) continue;
+    if (isHike && !preferHiking && (w.hiking || 0) < 15) continue;
     if (
       urbanHeavy &&
       (/beach|snorkel|stingray|tour|water/i.test(String(c.kind) + c.name) ||
@@ -593,6 +623,7 @@ export function nearbyExcursionIdeas(
       difficulty: c.difficulty,
       durationHours: c.durationHours,
       isHike,
+      area: c.area || null,
     });
   }
   return out;
@@ -644,64 +675,59 @@ function ensureDestinationAnchors(out, dest, hotel, pack, prefs = {}) {
   if (sight < 12) return out;
 
   const blob = out.map((d) => (d.items || []).join(' ')).join(' | ');
-  const mustList = anchors.must || anchors.anchors.slice(0, 2);
-  const missing = mustList.filter((a) => {
-    if (new RegExp(a.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(blob)) return false;
-    const key = placeCanonicalKey(a.name);
-    return !key || !placeCanonicalKey(blob).includes(key);
-  });
-  if (!missing.length) return out;
+  if (/nelson'?s?\s*dockyard|naval dockyard/i.test(blob)) return out;
 
+  // Soft inject: put Dockyard on a sightseeing/outdoors day without wiping hike mornings
   let target = out.findIndex(
     (d, i) =>
       !d.resortDay &&
       i > 0 &&
       i < out.length - 1 &&
-      d.focus !== 'hiking' &&
-      !d.route &&
-      !/dockyard|shirley|nelson|trail|hike/i.test(`${d.title} ${(d.items || []).join(' ')}`),
+      (d.focus === 'sightseeing' || d.focus === 'city' || d.focus === 'outdoors') &&
+      !/nelson'?s?\s*dockyard/i.test(`${d.title} ${(d.items || []).join(' ')}`),
   );
   if (target < 0) {
     target = out.findIndex(
-      (d, i) => !d.resortDay && i > 0 && i < out.length - 1 && d.focus !== 'hiking' && !d.route,
+      (d, i) =>
+        !d.resortDay &&
+        i > 0 &&
+        i < out.length - 1 &&
+        !/nelson'?s?\s*dockyard/i.test(`${d.title} ${(d.items || []).join(' ')}`),
     );
   }
   if (target < 0) return out;
 
   const day = out[target];
-  const halfDay = sight < 25;
-  const inject = halfDay ? missing.slice(0, 1) : missing.slice(0, 2);
-  const morning = inject[0]
-    ? [blockEntry(inject[0].name, { durationHours: 2.5, travelNote: travelNoteFor(dest, hotel, inject[0].name) })]
-    : day.blocks?.morning || [];
-  let afternoon;
-  if (inject[1]) {
-    afternoon = [
-      blockEntry(inject[1].name, { durationHours: 2.5, travelNote: travelNoteFor(dest, hotel, inject[1].name) }),
-    ];
-  } else if (halfDay && day.blocks?.afternoon?.length) {
-    afternoon = day.blocks.afternoon;
-  } else if (inject[0]) {
-    afternoon = [
-      blockEntry(`Continue around ${inject[0].name}`, {
-        durationHours: 2,
-        travelNote: travelNoteFor(dest, hotel, inject[0].name),
-      }),
-    ];
-  } else {
-    afternoon = day.blocks?.afternoon || [];
-  }
-  const evening = day.blocks?.evening?.length
-    ? day.blocks.evening
-    : [
-        eveningForStay(hotel, pack, dest, new Set(), {
-          preferShirley: !halfDay && inject.some((x) => /shirley|dockyard/i.test(x.name)),
-        }),
-      ];
-  const blocks = { morning, afternoon, evening };
+  const slotText = (slot) =>
+    (day.blocks?.[slot] || []).map((b) => (typeof b === 'string' ? b : b.text || '')).join(' ');
+  const morningHasHike = /trail|hike|obama|signal|middle ground|pillars|rendezvous/i.test(slotText('morning'));
+  const dockyardBlock = [
+    blockEntry("Nelson's Dockyard", {
+      durationHours: 2.5,
+      travelNote: travelNoteFor(dest, hotel, "Nelson's Dockyard"),
+    }),
+  ];
+  const blocks = {
+    morning: morningHasHike ? day.blocks.morning : dockyardBlock,
+    afternoon: morningHasHike
+      ? dockyardBlock
+      : day.blocks?.afternoon?.length
+        ? day.blocks.afternoon
+        : [blockEntry('Continue around English Harbour', { durationHours: 2 })],
+    evening: day.blocks?.evening?.length
+      ? day.blocks.evening
+      : [eveningForStay(hotel, pack, dest, new Set(), { preferShirley: true })],
+  };
+  const titleBits = [
+    ...blocks.morning.map((b) => (typeof b === 'string' ? b : b.text || '')),
+    ...blocks.afternoon.map((b) => (typeof b === 'string' ? b : b.text || '')),
+  ]
+    .map((t) => String(t).split('—')[0].trim())
+    .filter((t) => t && !/^continue /i.test(t))
+    .slice(0, 2);
   out[target] = {
     ...day,
-    title: inject.map((x) => x.name).join(' + ') || day.title,
+    title: titleBits.join(' + ') || "Nelson's Dockyard",
     focus: 'sightseeing',
     blocks,
     items: flattenBlocksToItems(blocks).map(formatBlockEntry),
@@ -710,8 +736,9 @@ function ensureDestinationAnchors(out, dest, hotel, pack, prefs = {}) {
 }
 
 function eveningForStay(hotel, pack, dest, usedNames, { preferShirley = false } = {}) {
-  if (preferShirley && !nameAlreadyUsed(usedNames, 'Shirley Heights Lookout')) {
-    markUsedName(usedNames, 'Shirley Heights Lookout');
+  // Sunset add-on is allowed after a daytime Shirley visit, but only once per trip
+  if (preferShirley && !usedNames.has('shirley-heights-sunset')) {
+    usedNames.add('shirley-heights-sunset');
     return blockEntry('Sunset and dinner vibe at Shirley Heights Lookout', {
       durationHours: 2.5,
       travelNote: travelNoteFor(dest, hotel, 'Shirley Heights Lookout'),
@@ -871,20 +898,9 @@ function buildDepartureDay({ hotel, pack, dest, usedNames, usedAmenities, seedIt
     if (morning.length >= 2) break;
     const bare = stripItemLabel(it);
     if (/depart|check out|flight/i.test(bare)) continue;
-    // Keep hikes off departure mornings unless short + close to the stay
-    const looksHike = /\b(trail|hike|mi\b|summit|peak|obama|signal hill|boggy)\b/i.test(bare);
-    if (looksHike) {
-      const distMatch = String(it).match(/([\d.]+)\s*mi/i);
-      const catalog = ANTIGUA_HIKE_CATALOG.find((h) => placesAreSame(h.name, bare));
-      const distMi = distMatch ? Number(distMatch[1]) : catalog?.distanceMi;
-      const pt = dest?.placePoints?.[bare] || dest?.attractionMeta?.[bare];
-      let driveMi = null;
-      if (origin.lat != null && pt?.lat != null) {
-        driveMi = driveHaversineMi(origin, { lat: pt.lat, lon: pt.lon });
-      }
-      if ((distMi != null && distMi > 2.5) || (driveMi != null && driveMi > 6) || (distMi == null && driveMi == null)) {
-        continue;
-      }
+    // Never put trail mornings on departure — mid-trip slots own the hikes
+    if (/\b(trail|hike|summit|peak|obama|signal hill|boggy|middle ground|pillars|rendezvous)\b/i.test(bare)) {
+      continue;
     }
     if (nameAlreadyUsed(usedNames, bare)) continue;
     markUsedName(usedNames, bare);
@@ -912,14 +928,100 @@ function buildDepartureDay({ hotel, pack, dest, usedNames, usedAmenities, seedIt
 
 function preferKindsForFocus(focus, weights = {}) {
   const w = normalizeWeights(weights);
-  if (focus === 'hiking' || focus === 'backpacking') return ['hiking', 'trail', 'outdoors'];
+  if (focus === 'hiking' || focus === 'backpacking') return ['hiking', 'trail'];
   if (focus === 'beach') return ['beach', 'water', 'tour'];
   if (focus === 'city') return ['city', 'sightseeing', 'sight'];
   if (focus === 'sightseeing') return ['sightseeing', 'sight', 'city'];
-  if (focus === 'outdoors') return ['outdoors', 'hiking', 'beach'];
-  // Fall back to top weight
+  // Outdoors without hiking — keep trails out of non-hiking slots
+  if (focus === 'outdoors') return ['outdoors', 'nature', 'viewpoint', 'lookout'];
   const top = Object.entries(w).sort((a, b) => b[1] - a[1])[0]?.[0];
   return preferKindsForFocus(top || 'sightseeing', weights);
+}
+
+function landmarkPick(usedNames, { area = null, preferDockyard = false } = {}) {
+  const pool = preferDockyard
+    ? [
+        ...ANTIGUA_SIGHT_LANDMARKS.filter((s) => /dockyard|nelson/i.test(s.name)),
+        ...ANTIGUA_SIGHT_LANDMARKS,
+      ]
+    : ANTIGUA_SIGHT_LANDMARKS;
+  for (const s of pool) {
+    if (nameAlreadyUsed(usedNames, s.name)) continue;
+    if (area && s.area && s.area !== area) continue;
+    return {
+      name: s.name,
+      kind: s.kind || 'sightseeing',
+      isHike: false,
+      area: s.area || null,
+      durationHours: 2.5,
+    };
+  }
+  return null;
+}
+
+function englishHarbourHikePick(usedNames) {
+  const preferred = [
+    'Shirley Heights Lookout Trail',
+    'Middle Ground Trail',
+    'Pillars of Hercules hike',
+  ];
+  for (const name of preferred) {
+    if (nameAlreadyUsed(usedNames, name)) continue;
+    const cat = ANTIGUA_HIKE_CATALOG.find((h) => placesAreSame(h.name, name) || h.name === name);
+    return {
+      name: cat?.name || name,
+      kind: 'hiking',
+      isHike: true,
+      area: 'english_harbour',
+      distanceMi: cat?.distanceMi,
+      difficulty: cat?.difficulty,
+      durationHours: cat?.durationHours || 2,
+    };
+  }
+  return null;
+}
+
+function pickForFocus(dest, hotel, usedNames, weights, focus) {
+  // Sightseeing / city → real landmarks first (Dockyard, forts, museums) — never trails
+  if ((focus === 'sightseeing' || focus === 'city') && destAnchorPack(dest)) {
+    const landmark = landmarkPick(usedNames, {
+      preferDockyard: !nameAlreadyUsed(usedNames, "Nelson's Dockyard"),
+    });
+    if (landmark) {
+      markUsedName(usedNames, landmark.name);
+      return {
+        ...landmark,
+        travelNote: travelNoteFor(dest, hotel, landmark.name),
+      };
+    }
+  }
+
+  const preferKinds = preferKindsForFocus(focus, weights);
+  let pick = nearbyExcursionIdeas(dest, hotel, {
+    limit: 1,
+    used: usedNames,
+    weights,
+    preferKinds,
+  })[0];
+  if ((focus === 'hiking' || focus === 'backpacking') && pick && !pick.isHike) {
+    pick =
+      nearbyExcursionIdeas(dest, hotel, {
+        limit: 1,
+        used: usedNames,
+        weights,
+        preferKinds: ['hiking', 'trail'],
+      })[0] || pick;
+  }
+  if ((focus === 'sightseeing' || focus === 'city') && pick?.isHike) {
+    pick =
+      nearbyExcursionIdeas(dest, hotel, {
+        limit: 1,
+        used: usedNames,
+        weights,
+        preferKinds: preferKindsForFocus('sightseeing', weights),
+      })[0] || null;
+  }
+  return pick || null;
 }
 
 function buildExcursionDayBlocks({
@@ -933,25 +1035,80 @@ function buildExcursionDayBlocks({
   weights = {},
   morningFocus = null,
   afternoonFocus = null,
+  preferCityEvening = false,
 }) {
   const w = normalizeWeights(weights);
-  const focus = day.focus || morningFocus || afternoonFocus || 'sightseeing';
-  const amFocus = morningFocus || focus;
-  const pmFocus = afternoonFocus || focus;
-  // Meaningful hiking share (≥15%) or an allocated hiking block must keep trails
-  const wantsHikes =
-    amFocus === 'hiking' ||
-    amFocus === 'backpacking' ||
-    pmFocus === 'hiking' ||
-    pmFocus === 'backpacking' ||
-    (w.hiking || 0) >= 15;
-  const trailHeavy =
-    wantsHikes || (w.hiking || 0) + (w.outdoors || 0) >= 30 || focus === 'hiking' || focus === 'backpacking';
+  const amFocus = morningFocus || day.focus || 'sightseeing';
+  const pmFocus = afternoonFocus || morningFocus || day.focus || 'sightseeing';
+  const focus =
+    amFocus === pmFocus
+      ? amFocus
+      : amFocus === 'hiking' || pmFocus === 'hiking'
+        ? amFocus === 'hiking'
+          ? 'hiking'
+          : pmFocus === 'sightseeing' || pmFocus === 'city'
+            ? pmFocus
+            : amFocus
+        : amFocus;
+
+  let effectiveAm = amFocus;
+  let effectivePm = pmFocus;
+  // English Harbour pairing: hike morning (heat) + Dockyard afternoon + Shirley sunset
+  const harbourPair = Boolean(
+    destAnchorPack(dest) &&
+      (((amFocus === 'hiking' || amFocus === 'backpacking') &&
+        (pmFocus === 'sightseeing' || pmFocus === 'city')) ||
+        ((pmFocus === 'hiking' || pmFocus === 'backpacking') &&
+          (amFocus === 'sightseeing' || amFocus === 'city'))),
+  );
+  if (harbourPair) {
+    if (
+      (amFocus === 'sightseeing' || amFocus === 'city') &&
+      (pmFocus === 'hiking' || pmFocus === 'backpacking')
+    ) {
+      // Prefer trail in the morning, Dockyard in the afternoon
+      effectiveAm = 'hiking';
+      effectivePm = 'sightseeing';
+    }
+  }
+
+  const needMorningHike = effectiveAm === 'hiking' || effectiveAm === 'backpacking';
+  const needAfternoonHike = effectivePm === 'hiking' || effectivePm === 'backpacking';
   const picks = [];
 
-  // Preserve a draft hike / route when this day (or hiking weight) asks for it
+  // Dedicated English Harbour day: Shirley Heights Lookout Trail → Nelson's Dockyard
   if (
-    (trailHeavy || amFocus === 'hiking') &&
+    harbourPair &&
+    needMorningHike &&
+    (effectivePm === 'sightseeing' || effectivePm === 'city')
+  ) {
+    const hike = englishHarbourHikePick(usedNames);
+    if (hike) {
+      markUsedName(usedNames, hike.name);
+      picks.push({
+        ...hike,
+        travelNote: travelNoteFor(dest, hotel, hike.name),
+        slot: 'morning',
+      });
+    }
+    if (!nameAlreadyUsed(usedNames, "Nelson's Dockyard")) {
+      markUsedName(usedNames, "Nelson's Dockyard");
+      picks.push({
+        name: "Nelson's Dockyard",
+        kind: 'sightseeing',
+        isHike: false,
+        slot: 'afternoon',
+        area: 'english_harbour',
+        travelNote: travelNoteFor(dest, hotel, "Nelson's Dockyard"),
+        durationHours: 2.5,
+      });
+    }
+  }
+
+  // Morning: only preserve a draft route when THIS morning is a hiking slot
+  if (
+    needMorningHike &&
+    !picks.some((p) => p.slot === 'morning') &&
     day.route?.name &&
     !nameAlreadyUsed(usedNames, day.route.name)
   ) {
@@ -965,17 +1122,15 @@ function buildExcursionDayBlocks({
       durationHours: Math.max(2, (day.route.distanceMi || 2) * 0.75),
       travelNote: travelNoteFor(dest, hotel, day.route.name),
       slot: 'morning',
+      area: ENGLISH_HARBOUR_HIKE_RE.test(day.route.name) ? 'english_harbour' : null,
     });
   }
 
-  // Seed only real hike-looking draft items — never promote beach draft filler to a "hike"
-  if (trailHeavy || amFocus === 'hiking' || amFocus === 'backpacking') {
+  if (needMorningHike && !picks.some((p) => p.slot === 'morning' && p.isHike)) {
     for (const it of day.items || []) {
-      if (picks.length >= 2) break;
       const bare = stripItemLabel(it);
       if (!bare || /check in|resort day|all meals|yoga|nightcap|dinner/i.test(bare)) continue;
-      const looksHike = /\b(trail|hike|\d+(\.\d+)?\s*mi|ft gain|summit|peak)\b/i.test(it);
-      if (!looksHike) continue;
+      if (!/\b(trail|hike|\d+(\.\d+)?\s*mi|ft gain|summit|peak)\b/i.test(it)) continue;
       if (nameAlreadyUsed(usedNames, bare)) continue;
       markUsedName(usedNames, bare);
       const distMatch = String(it).match(/([\d.]+)\s*mi/i);
@@ -989,161 +1144,211 @@ function buildExcursionDayBlocks({
         durationHours: 3,
         travelNote: travelNoteFor(dest, hotel, bare.split('—')[0].trim()),
         slot: 'morning',
+        area: ENGLISH_HARBOUR_HIKE_RE.test(bare) ? 'english_harbour' : null,
       });
+      break;
     }
   }
 
-  // Morning focus pick — always fill a hiking morning from the trail catalog when needed
-  const needMorningHike = amFocus === 'hiking' || amFocus === 'backpacking';
-  if (!picks.some((p) => p.slot === 'morning' && (p.isHike || !needMorningHike))) {
-    const morningPick = nearbyExcursionIdeas(dest, hotel, {
-      limit: 1,
-      used: usedNames,
-      weights: w,
-      preferKinds: preferKindsForFocus(amFocus, w),
-    })[0];
-    if (morningPick) {
-      if (needMorningHike && !morningPick.isHike) {
-        // Prefer a real trail over a mismatched first hit
-        const hike = nearbyExcursionIdeas(dest, hotel, {
-          limit: 1,
-          used: usedNames,
-          weights: w,
-          preferKinds: ['hiking', 'trail'],
-        })[0];
-        picks.push({ ...(hike || morningPick), slot: 'morning' });
-      } else {
-        picks.push({ ...morningPick, slot: 'morning' });
+  if (!picks.some((p) => p.slot === 'morning')) {
+    // Prefer Dockyard on sightseeing mornings when anchors are wanted (no hike pair)
+    if (
+      preferAnchors &&
+      (effectiveAm === 'sightseeing' || effectiveAm === 'city') &&
+      destAnchorPack(dest) &&
+      !nameAlreadyUsed(usedNames, "Nelson's Dockyard")
+    ) {
+      markUsedName(usedNames, "Nelson's Dockyard");
+      picks.push({
+        name: "Nelson's Dockyard",
+        kind: 'sightseeing',
+        isHike: false,
+        slot: 'morning',
+        area: 'english_harbour',
+        travelNote: travelNoteFor(dest, hotel, "Nelson's Dockyard"),
+        durationHours: 2.5,
+      });
+    }
+    if (!picks.some((p) => p.slot === 'morning')) {
+      const amPick = pickForFocus(dest, hotel, usedNames, w, effectiveAm);
+      if (amPick) picks.push({ ...amPick, slot: 'morning' });
+    }
+  }
+
+  // Afternoon — honor effectivePm; pair English Harbour hike → Dockyard when sightseeing
+  if (!picks.some((p) => p.slot === 'afternoon')) {
+    const morning = picks.find((p) => p.slot === 'morning');
+    if (
+      morning?.isHike &&
+      (effectivePm === 'sightseeing' || effectivePm === 'city') &&
+      (morning.area === 'english_harbour' || ENGLISH_HARBOUR_HIKE_RE.test(morning.name || '')) &&
+      !nameAlreadyUsed(usedNames, "Nelson's Dockyard")
+    ) {
+      markUsedName(usedNames, "Nelson's Dockyard");
+      picks.push({
+        name: "Nelson's Dockyard",
+        kind: 'sightseeing',
+        isHike: false,
+        slot: 'afternoon',
+        area: 'english_harbour',
+        travelNote: travelNoteFor(dest, hotel, "Nelson's Dockyard"),
+        durationHours: 2.5,
+      });
+    } else if (
+      preferAnchors &&
+      (effectivePm === 'sightseeing' || effectivePm === 'city') &&
+      !needAfternoonHike &&
+      destAnchorPack(dest) &&
+      !nameAlreadyUsed(usedNames, "Nelson's Dockyard")
+    ) {
+      markUsedName(usedNames, "Nelson's Dockyard");
+      picks.push({
+        name: "Nelson's Dockyard",
+        kind: 'sightseeing',
+        isHike: false,
+        slot: 'afternoon',
+        area: 'english_harbour',
+        travelNote: travelNoteFor(dest, hotel, "Nelson's Dockyard"),
+        durationHours: 2.5,
+      });
+    } else {
+      const pmPick = pickForFocus(dest, hotel, usedNames, w, effectivePm);
+      if (pmPick?.name) picks.push({ ...pmPick, slot: 'afternoon' });
+    }
+  }
+
+  // Guarantee both daytime slots are filled for mid-trip days
+  if (!picks.some((p) => p.slot === 'afternoon')) {
+    const pmPick = pickForFocus(dest, hotel, usedNames, w, needAfternoonHike ? 'hiking' : effectivePm);
+    if (pmPick?.name) {
+      picks.push({ ...pmPick, slot: 'afternoon' });
+    } else if (needAfternoonHike) {
+      const hike = nearbyExcursionIdeas(dest, hotel, {
+        limit: 1,
+        used: usedNames,
+        weights: w,
+        preferKinds: ['hiking', 'trail'],
+      })[0];
+      if (hike) picks.push({ ...hike, slot: 'afternoon' });
+    } else if (effectivePm === 'sightseeing' || effectivePm === 'city') {
+      const landmark = landmarkPick(usedNames);
+      if (landmark) {
+        markUsedName(usedNames, landmark.name);
+        picks.push({
+          ...landmark,
+          slot: 'afternoon',
+          travelNote: travelNoteFor(dest, hotel, landmark.name),
+        });
       }
     }
   }
 
-  if (preferAnchors && amFocus !== 'hiking' && pmFocus !== 'hiking' && (w.sightseeing || 0) + (w.city || 0) >= 12) {
-    const stillNeed = Math.max(0, 2 - picks.length);
-    if (stillNeed > 0) {
-      picks.push(
-        ...pickAnchorExcursions(dest, usedNames, stillNeed).map((p) => ({
-          ...p,
-          slot: picks.some((x) => x.slot === 'morning') ? 'afternoon' : 'morning',
-        })),
-      );
-    }
-  }
-
-  if (picks.length < 2) {
-    const preferKinds = preferKindsForFocus(pmFocus || focus, w);
-    const nearby = nearbyExcursionIdeas(dest, hotel, {
-      limit: 3 - picks.length,
-      used: usedNames,
-      weights: w,
-      preferKinds,
-    });
-    for (const n of nearby) picks.push({ ...n, slot: picks.some((p) => p.slot === 'morning') ? 'afternoon' : 'morning' });
-  }
-
-  const urbanShare = (w.city || 0) + (w.sightseeing || 0);
-  for (const it of day.items || []) {
-    if (picks.length >= 3) break;
-    const bare = stripItemLabel(it).split('—')[0].trim();
-    if (!bare || /check in|resort day|all meals|yoga|nightcap|dinner/i.test(bare)) continue;
-    if (
-      urbanShare >= 35 &&
-      (w.beach || 0) < 20 &&
-      /beach|snorkel|stingray|cabana|half moon|hawksbill|deep bay|darkwood/i.test(bare)
-    ) {
-      continue;
-    }
-    if (!wantsHikes && (w.hiking || 0) < 15 && /\b(trail|hike|mi,|ft gain)\b/i.test(bare)) continue;
-    if (nameAlreadyUsed(usedNames, bare)) continue;
-    markUsedName(usedNames, bare);
-    picks.push({ name: bare, kind: pmFocus || focus || 'sight', slot: 'afternoon' });
-  }
-
   if (!picks.length) {
-    const fallback = nearbyExcursionIdeas(dest, hotel, {
-      limit: 2,
-      used: usedNames,
-      weights: w,
-      preferKinds: preferKindsForFocus(focus, w),
-    });
-    picks.push(...fallback.map((n, i) => ({ ...n, slot: i === 0 ? 'morning' : 'afternoon' })));
+    const fallback = pickForFocus(dest, hotel, usedNames, w, amFocus);
+    if (fallback) picks.push({ ...fallback, slot: 'morning' });
   }
 
-  // Hikes in the morning to avoid heat
-  if (wantsHikes || trailHeavy) {
-    picks.sort((a, b) => Number(Boolean(b.isHike)) - Number(Boolean(a.isHike)));
-  }
+  const morningPick = picks.find((p) => p.slot === 'morning') || picks[0];
+  const afternoonPick =
+    picks.find((p) => p.slot === 'afternoon' && p !== morningPick) ||
+    picks.find((p) => p !== morningPick) ||
+    null;
 
   const morning = [];
   const afternoon = [];
-  const daytime = picks.filter((p) => !p.evening);
-  const sunsetAnchor = picks.find((p) => p.evening);
-  const main = daytime[0] || picks[0];
-  const second = daytime.find((p) => p !== main) || null;
-
-  if (main) {
-    const label = main.isHike ? formatHikePick(main) : main.name;
+  if (morningPick) {
+    const label = morningPick.isHike ? formatHikePick(morningPick) : morningPick.name;
     morning.push(
       blockEntry(label, {
-        durationHours: main.durationHours || (main.isHike ? 3 : 2.5),
-        travelNote: main.travelNote || travelNoteFor(dest, hotel, main.name),
+        durationHours: morningPick.durationHours || (morningPick.isHike ? 3 : 2.5),
+        travelNote: morningPick.travelNote || travelNoteFor(dest, hotel, morningPick.name),
       }),
     );
   }
-  if (second) {
-    const label = second.isHike ? formatHikePick(second) : second.name;
+  if (afternoonPick) {
+    const label = afternoonPick.isHike ? formatHikePick(afternoonPick) : afternoonPick.name;
     afternoon.push(
       blockEntry(label, {
-        durationHours: second.durationHours || 2.5,
-        travelNote: second.travelNote || travelNoteFor(dest, hotel, second.name),
+        durationHours: afternoonPick.durationHours || 2.5,
+        travelNote: afternoonPick.travelNote || travelNoteFor(dest, hotel, afternoonPick.name),
       }),
     );
-  } else if (main) {
-    if (main.isHike) {
+  } else if (morningPick) {
+    if (morningPick.isHike) {
       afternoon.push(
-        blockEntry(`Cool-down swim or viewpoint near ${main.name}`, {
+        blockEntry(`Cool-down swim or viewpoint near ${morningPick.name}`, {
           durationHours: 2,
-          travelNote: travelNoteFor(dest, hotel, main.name),
+          travelNote: travelNoteFor(dest, hotel, morningPick.name),
         }),
       );
     } else {
       afternoon.push(
-        blockEntry(`Continue exploring around ${main.name}`, {
+        blockEntry(`Continue exploring around ${morningPick.name}`, {
           durationHours: 2,
-          travelNote: travelNoteFor(dest, hotel, main.name),
+          travelNote: travelNoteFor(dest, hotel, morningPick.name),
         }),
       );
     }
   }
 
+  const englishHarbourDay = picks.some(
+    (p) => p.area === 'english_harbour' || /dockyard|shirley|english harbour|middle ground|pillars/i.test(p.name || ''),
+  );
   const wantShirley =
-    Boolean(sunsetAnchor) ||
+    englishHarbourDay ||
     (preferAnchors && (w.sightseeing || 0) >= 15) ||
     picks.some((p) => /dockyard|shirley/i.test(p.name));
+
+  let eveningEntry = null;
+  // English Harbour day keeps the Shirley sunset; city evening goes on other days
+  if (wantShirley && englishHarbourDay && destAnchorPack(dest)) {
+    eveningEntry = eveningForStay(hotel, pack, dest, usedNames, { preferShirley: true });
+  } else if (preferCityEvening && (w.city || 0) >= 12) {
+    const citySpot =
+      ANTIGUA_CITY_SIGHTS.find((n) => !nameAlreadyUsed(usedNames, n) && /st\.?\s*john|market|cathedral|museum/i.test(n)) ||
+      ANTIGUA_CITY_SIGHTS.find((n) => !nameAlreadyUsed(usedNames, n));
+    if (citySpot) {
+      markUsedName(usedNames, citySpot);
+      eveningEntry = blockEntry(`${citySpot} evening — market stroll or a named restaurant`, {
+        durationHours: 2.5,
+        travelNote: travelNoteFor(dest, hotel, citySpot),
+      });
+    }
+  }
+  if (!eveningEntry) {
+    eveningEntry = eveningForStay(hotel, pack, dest, usedNames, {
+      preferShirley: wantShirley && destAnchorPack(dest),
+    });
+  }
   const evening = [
-    eveningForStay(hotel, pack, dest, usedNames, {
-      preferShirley:
-        wantShirley && destAnchorPack(dest) && !nameAlreadyUsed(usedNames, 'Shirley Heights Lookout'),
-    }),
-  ];
-  evening.push(
+    eveningEntry,
     blockEntry(`Nightcap back at ${hotel.name}`, { durationHours: 1, travelNote: 'on property' }),
-  );
+  ];
 
   const blocks = { morning, afternoon, evening };
   const blob = flattenBlocksToItems(blocks).join(' ').toLowerCase();
   let shownFocus = focus;
-  if (picks.some((p) => p.isHike) || /\b(trail|hike|\d+(\.\d+)?\s*mi|ft gain)\b/.test(blob)) {
+  if (/\b(dockyard|fort|museum|betty|cathedral|shirley heights lookout(?!\s+trail))\b/.test(blob)) {
+    shownFocus =
+      effectiveAm === 'city' || effectivePm === 'city' || amFocus === 'city' || pmFocus === 'city'
+        ? 'city'
+        : 'sightseeing';
+  } else if (
+    (effectiveAm === 'hiking' || effectiveAm === 'backpacking') &&
+    (effectivePm === 'hiking' || effectivePm === 'backpacking' || !afternoonPick || afternoonPick.isHike)
+  ) {
     shownFocus = 'hiking';
-  } else if (/\b(dockyard|fort|museum|betty|st\.?\s*john'?s?)\b/.test(blob)) {
-    shownFocus = focus === 'city' ? 'city' : 'sightseeing';
-  } else if (/\b(beach|snorkel|stingray)\b/.test(blob)) {
+  } else if (effectiveAm === 'sightseeing' || effectivePm === 'sightseeing') {
+    shownFocus = 'sightseeing';
+  } else if (effectiveAm === 'beach' || effectivePm === 'beach' || /\b(beach|snorkel|stingray)\b/.test(blob)) {
     shownFocus = 'beach';
   } else if (/\b(bridge|rainforest|zip|drive)\b/.test(blob)) {
     shownFocus = 'outdoors';
+  } else if (morningPick?.isHike && !/\b(dockyard|fort|museum)\b/.test(blob)) {
+    shownFocus = 'hiking';
   }
 
-  const titleBits = picks.slice(0, 2).map((p) => p.name);
+  const titleBits = [morningPick, afternoonPick].filter(Boolean).map((p) => p.name);
   return {
     ...day,
     title: titleBits.length ? titleBits.join(' + ') : day.title || `Explore from ${hotel.name}`,
@@ -1152,7 +1357,7 @@ function buildExcursionDayBlocks({
     items: flattenBlocksToItems(blocks).map(formatBlockEntry),
     tips: [
       `Excursions from ${hotel.name}${hotel.area ? ` · ${hotel.area}` : ''}.`,
-      main?.isHike ? 'Hike in the morning to avoid midday heat; carry water.' : null,
+      morningPick?.isHike ? 'Hike in the morning to avoid midday heat; carry water.' : null,
       ...(day.tips || []).filter((t) => !/start from|based at/i.test(t)),
     ]
       .filter(Boolean)
@@ -1163,8 +1368,8 @@ function buildExcursionDayBlocks({
     routeMeta:
       shownFocus === 'hiking'
         ? day.routeMeta ||
-          (main?.isHike
-            ? { name: main.name, kind: 'day-hike', difficulty: main.difficulty || null }
+          (morningPick?.isHike
+            ? { name: morningPick.name, kind: 'day-hike', difficulty: morningPick.difficulty || null }
             : null)
         : null,
   };
@@ -1263,19 +1468,32 @@ export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = nul
     afternoon: halfSlots[k * 2 + 1] || halfSlots[k * 2] || 'sightseeing',
   }));
 
-  // Resort days consume a beach-paired mid day (never a hiking morning)
+  // Prefer resort on beach+beach / beach+outdoors; avoid stealing sightseeing or city slots
   const resortPicks = new Set();
+  const stolenCitySlots = [];
   if (resort && resortN > 0) {
-    const beachDays = daySlots.filter(
-      (s) =>
-        (s.morning === 'beach' || s.afternoon === 'beach') &&
-        s.morning !== 'hiking' &&
-        s.afternoon !== 'hiking',
-    );
-    const pool = beachDays.length ? beachDays : daySlots.filter((s) => s.morning !== 'hiking');
-    for (let r = 0; r < resortN && r < pool.length; r++) {
-      const pick = pool[Math.min(pool.length - 1, Math.floor(((r + 0.5) * pool.length) / resortN))];
+    const scoreDay = (s) => {
+      let score = 0;
+      if (s.morning === 'beach') score += 2;
+      if (s.afternoon === 'beach') score += 2;
+      if (s.morning === 'outdoors' || s.afternoon === 'outdoors') score += 1;
+      if (s.morning === 'hiking' || s.afternoon === 'hiking') score -= 5;
+      if (s.morning === 'sightseeing' || s.afternoon === 'sightseeing') score -= 3;
+      if (s.morning === 'city' || s.afternoon === 'city') score -= 2;
+      return score;
+    };
+    const pool = [...daySlots].sort((a, b) => scoreDay(b) - scoreDay(a));
+    for (const pick of pool) {
+      if (resortPicks.size >= resortN) break;
+      if (scoreDay(pick) <= 0 && pool.some((p) => !resortPicks.has(p.dayIndex) && scoreDay(p) > 0)) {
+        continue;
+      }
       resortPicks.add(pick.dayIndex);
+      if (pick.morning === 'city' || pick.afternoon === 'city') stolenCitySlots.push(pick.dayIndex);
+    }
+    if (!resortPicks.size && pool[0]) {
+      resortPicks.add(pool[0].dayIndex);
+      if (pool[0].morning === 'city' || pool[0].afternoon === 'city') stolenCitySlots.push(pool[0].dayIndex);
     }
   }
 
@@ -1284,18 +1502,49 @@ export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = nul
   const sightScore = (w.sightseeing || 0) + (w.city || 0) * 0.5;
   const wantAnchors = Boolean(destAnchorPack(dest)) && sightScore >= 12;
   const slotByDay = new Map(daySlots.map((s) => [s.dayIndex, s]));
+  // Dockyard/Shirley day: prefer hike+sightseeing English Harbour pairing, else any sightseeing slot
   const anchorIdx = wantAnchors
     ? daySlots.find(
         (s) =>
           !resortPicks.has(s.dayIndex) &&
+          ((s.morning === 'hiking' && (s.afternoon === 'sightseeing' || s.afternoon === 'city')) ||
+            (s.morning === 'sightseeing' && (s.afternoon === 'hiking' || s.afternoon === 'backpacking')) ||
+            (s.morning === 'sightseeing' && s.afternoon === 'sightseeing')),
+      )?.dayIndex ??
+      daySlots.find(
+        (s) =>
+          !resortPicks.has(s.dayIndex) &&
           (s.morning === 'sightseeing' ||
-            s.morning === 'city' ||
             s.afternoon === 'sightseeing' ||
+            s.morning === 'city' ||
             s.afternoon === 'city'),
       )?.dayIndex ??
-      daySlots.find((s) => !resortPicks.has(s.dayIndex) && s.morning !== 'hiking')?.dayIndex ??
       -1
     : -1;
+
+  // City evening on a non-resort mid day when city ≥12% (or city slot was swallowed by resort).
+  // Prefer a non-anchor day so English Harbour can keep the Shirley sunset.
+  const cityEveningIdx =
+    (w.city || 0) >= 12
+      ? daySlots.find(
+          (s) =>
+            !resortPicks.has(s.dayIndex) &&
+            s.dayIndex !== anchorIdx &&
+            (s.morning === 'city' ||
+              s.afternoon === 'city' ||
+              s.afternoon === 'sightseeing' ||
+              stolenCitySlots.length > 0),
+        )?.dayIndex ??
+        daySlots.find(
+          (s) =>
+            !resortPicks.has(s.dayIndex) &&
+            s.dayIndex !== anchorIdx &&
+            (s.morning === 'sightseeing' || s.afternoon === 'sightseeing' || s.afternoon === 'outdoors'),
+        )?.dayIndex ??
+        daySlots.find((s) => !resortPicks.has(s.dayIndex) && s.dayIndex !== anchorIdx)?.dayIndex ??
+        daySlots.find((s) => !resortPicks.has(s.dayIndex))?.dayIndex ??
+        -1
+      : -1;
 
   out = out.map((day, i) => {
     const isFirst = i === 0;
@@ -1343,11 +1592,12 @@ export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = nul
 
     if (resort) {
       const slots = slotByDay.get(i) || { morning: day.focus, afternoon: day.focus };
+      // Keep mixed days mixed — do not collapse sightseeing+hiking into hiking-only
       const primary =
         slots.morning === slots.afternoon
           ? slots.morning
-          : slots.morning === 'hiking' || slots.afternoon === 'hiking'
-            ? 'hiking'
+          : slots.morning === 'sightseeing' || slots.afternoon === 'sightseeing'
+            ? 'sightseeing'
             : slots.morning;
       return buildExcursionDayBlocks({
         day: { ...day, day: i + 1, focus: primary },
@@ -1360,6 +1610,7 @@ export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = nul
         weights: prefs.weights || {},
         morningFocus: slots.morning,
         afternoonFocus: slots.afternoon,
+        preferCityEvening: i === cityEveningIdx,
       });
     }
 

@@ -12,6 +12,8 @@ export function stripItemLabel(raw) {
   return String(raw || '')
     .replace(/\s*\(~?[\d.]+ mi[^)]*\)\s*$/i, '')
     .replace(/\s*—\s*[\d.]+ ?h(ours?)?\b.*$/i, '')
+    .replace(/\s*—\s*[\d.]+ ?mi\b.*$/i, '')
+    .replace(/\s*—\s*(Easy|Moderate|Hard|Difficult|Strenuous)\b.*$/i, '')
     .replace(/\s*\([\d.]+ ?h(ours?)?[^)]*\)\s*$/i, '')
     .replace(/\s*\([^)]*(?:from|drive|travel)[^)]*\)\s*$/i, '')
     .trim();
@@ -86,7 +88,9 @@ export function finalDedupeItinerary(itinerary, dest = null, { thresholdM = 300 
         /^(check in|check-out|check out|depart|flight|all meals|morning yoga|transfer|arrive|nightcap|easy morning|spa or cabana|continue exploring)/i.test(
           bare,
         ) ||
-        /\b(dinner at|lunch at|breakfast at|nightcap|yoga or fitness|pool \/ beach|all meals)\b/i.test(bare);
+        /\b(dinner at|lunch at|breakfast at|nightcap|yoga or fitness|pool \/ beach|all meals)\b/i.test(bare) ||
+        // Shirley Heights sunset is an intentional evening add-on after a daytime visit/hike
+        /\bsunset and dinner vibe at\b/i.test(text);
       if (!soft && isDup(bare)) continue;
       if (
         soft &&

@@ -248,6 +248,41 @@ function departureHasLongHike(itinerary) {
   const hasSignal = /signal hill/i.test(blob);
   assert.ok(!(hasMount && hasSignal), `Mt Obama listed under two names: ${blob.slice(0, 400)}`);
 
+  // Gray regression: tied 29/29 sightseeing↔hiking → real landmarks, not trail-filled sight slots
+  assert.match(blob, /nelson'?s?\s*dockyard/i, `Nelson's Dockyard must appear: ${blob.slice(0, 500)}`);
+  let sightLandmarks = 0;
+  let hikeBlocksN = 0;
+  for (const d of midDays(asPct)) {
+    if (d.resortDay) continue;
+    for (const slot of ['morning', 'afternoon']) {
+      const t = (d.blocks?.[slot] || [])
+        .map((b) => (typeof b === 'string' ? b : b.text || ''))
+        .join(' ');
+      if (/trail|hike|obama|signal|middle ground|pillars|rendezvous/i.test(t)) {
+        hikeBlocksN += 1;
+      } else if (
+        /dockyard|betty'?s?\s*hope|fort james|devil'?s?\s*bridge|cathedral|museum of antigua|shirley heights lookout(?!\s+trail)|english harbour village/i.test(
+          t,
+        )
+      ) {
+        sightLandmarks += 1;
+      }
+    }
+  }
+  assert.ok(
+    sightLandmarks >= 2,
+    `Gray weights need ≥2 sightseeing landmark blocks, got ${sightLandmarks}: ${planTitles(asPct).join(' | ')}`,
+  );
+  assert.ok(
+    hikeBlocksN >= 2,
+    `Gray weights need ≥2 hiking blocks, got ${hikeBlocksN}: ${planTitles(asPct).join(' | ')}`,
+  );
+  // Lookout trail and lookout sunset/viewpoint stay distinct
+  assert.equal(
+    placesAreSame('Shirley Heights Lookout Trail', 'Shirley Heights Lookout'),
+    false,
+  );
+
   // ≥15% hiking still gets a mid-trip trail morning (not only when hiking dominates)
   const mixedB = buildItinerary(dest, {
     nights: 5,
@@ -267,6 +302,8 @@ function departureHasLongHike(itinerary) {
   console.log('ok: Gray Antigua mixed weights', {
     titles: planTitles(asPct),
     hike: h,
+    sightLandmarks,
+    hikeBlocksN,
     beachOrResort: beachN,
     obamaHits,
     mixedB: planTitles(mixedB),
@@ -291,16 +328,29 @@ function departureHasLongHike(itinerary) {
       if (w[k] >= 15) {
         if (counts[k] < 1) failures += 1;
       }
-      // Share within ~1.5 slots of proportional expectation
+      // Tighter band: within ~1.25 slots of proportional expectation
       const expected = (w[k] / 100) * slotCount;
-      if (Math.abs(counts[k] - expected) > 1.6 + (w[k] >= 15 ? 0 : 0.5)) {
-        // Allow larger slack for tiny weights that may round to 0
+      if (Math.abs(counts[k] - expected) > 1.25 + (w[k] >= 15 ? 0 : 0.4)) {
         if (w[k] >= 12) failures += 1;
       }
     }
   }
-  assert.ok(failures <= 3, `property share tracking too loose: ${failures} failures / ${samples} samples`);
-  console.log('ok: property — slot shares track weights', { samples, failures });
+  assert.ok(failures <= 2, `property share tracking too loose: ${failures} failures / ${samples} samples`);
+
+  // Tied top weights (Gray-like) must get roughly equal slot counts
+  const tied = allocateInterestSlots(
+    { sightseeing: 29, hiking: 29, outdoors: 5, city: 14, backpacking: 0, beach: 24 },
+    8,
+    { minPct: 15 },
+  );
+  const tiedCounts = {
+    sightseeing: tied.filter((x) => x === 'sightseeing').length,
+    hiking: tied.filter((x) => x === 'hiking').length,
+  };
+  assert.equal(tiedCounts.sightseeing, tiedCounts.hiking, `tied 29/29 → equal slots, got ${JSON.stringify(tiedCounts)}`);
+  assert.ok(tiedCounts.sightseeing >= 2 && tiedCounts.sightseeing <= 3);
+
+  console.log('ok: property — slot shares track weights', { samples, failures, tiedCounts });
 }
 
 console.log('all proportional-weight tests passed');
