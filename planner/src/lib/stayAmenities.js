@@ -601,7 +601,7 @@ export function nearbyExcursionIdeas(
     const isBeach = /beach|snorkel|water|coast/i.test(String(c.kind) + c.name);
     // Hard focus gates — preferKinds must not leak trails into sightseeing slots
     if ((preferSight || preferOutdoors || preferBeach) && isHike) continue;
-    if (preferSight && isBeach) continue;
+    if ((preferSight || preferOutdoors) && isBeach) continue;
     if (preferBeach && isHike) continue;
     if (preferHiking && !isHike) continue;
     if (isHike && !preferHiking && (w.hiking || 0) < 15) continue;
@@ -986,12 +986,27 @@ function pickForFocus(dest, hotel, usedNames, weights, focus) {
   if ((focus === 'sightseeing' || focus === 'city') && destAnchorPack(dest)) {
     const landmark = landmarkPick(usedNames, {
       preferDockyard: !nameAlreadyUsed(usedNames, "Nelson's Dockyard"),
+      area: focus === 'city' ? 'st_johns' : null,
     });
     if (landmark) {
       markUsedName(usedNames, landmark.name);
       return {
         ...landmark,
         travelNote: travelNoteFor(dest, hotel, landmark.name),
+      };
+    }
+  }
+  // Outdoors on Antigua → Devil's Bridge / Fig Tree style, not beaches or trails
+  if (focus === 'outdoors' && destAnchorPack(dest)) {
+    for (const name of ["Devil's Bridge", 'Fig Tree Drive', 'English Harbour village']) {
+      if (nameAlreadyUsed(usedNames, name)) continue;
+      markUsedName(usedNames, name);
+      return {
+        name,
+        kind: 'outdoors',
+        isHike: false,
+        travelNote: travelNoteFor(dest, hotel, name),
+        durationHours: 2.5,
       };
     }
   }
