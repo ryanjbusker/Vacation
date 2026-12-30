@@ -24,8 +24,9 @@ const OSM_FOOT_HIGHWAYS = new Set(['path', 'footway', 'steps', 'bridleway', 'ped
 const TRAIL_NAME_RE =
   /\b(trail|hike|hiking|trek|trekking|footpath|walkway|boardwalk|path|loop trail|nature walk|rainforest walk|rim walk)\b/i;
 
-/** Summit / peak day-hike names (Emory Peak, etc.) — not roads. */
-const PEAK_HIKE_RE = /\b(peak|summit)\b/i;
+/** Summit / peak / rim / dome day-hike names (Emory Peak, Half Dome, Clouds Rest, South Rim) — not roads. */
+const PEAK_HIKE_RE =
+  /\b(peak|summit|dome|clouds rest|south rim|north rim|east rim|west rim|panorama trail)\b/i;
 
 /** Scenic / vehicular drive naming (user-facing labels). */
 const SCENIC_DRIVE_NAME_RE =
@@ -41,9 +42,69 @@ const ROAD_SUFFIX_RE = /\b(road|rd\.?|drive|dr\.?)\b/i;
 const HEADLINE_SCENIC_DRIVE_RE =
   /\b(scenic\s+drive|byway|parkway|highway|hwy\.?|going[- ]to[- ]the[- ]sun|ross\s+maxwell(?:\s+scenic\s+drive)?|chisos\s+basin\s+road|fig\s+tree\s+drive|tioga|beartooth|trail\s+ridge)\b/i;
 
-/** Generic planner filler — never schedule as a stop. */
+/** Generic planner filler — never schedule as a stop (except allowed departure pack-up). */
 export const PLACEHOLDER_ITEM_RE =
-  /^(scenic drive near|named day hike (near|associated)|open-air afternoon in the parks)/i;
+  /^(scenic drive near|named day hike (near|associated)|open-air afternoon|guided or self-paced|museum or landmark visit|neighborhood wandering|beach morning and a sunset|trail-skills or overnight|cool-down swim or viewpoint near|continue exploring around|settle in and ease into)/i;
+
+/** Soft evening templates that never name a real venue. */
+export const MARKET_STROLL_FILLER_RE =
+  /\bevening\s*[—–-]\s*market stroll or a named restaurant\b/i;
+
+/** "Window Trail near Big Bend National Park." / "Grinnell … near Glacier…" */
+export const NEAR_DEST_FILLER_RE =
+  /\bnear\s+[A-Z][\w'’.-]*(?:\s+[A-Z][\w'’.-]*)*(?:\s*\([^)]*\))?\s*\.?$/;
+
+/** "Museum or landmark visit in Big Bend National Park." */
+export const VISIT_IN_DEST_FILLER_RE =
+  /\b(visit|afternoon|morning|day hike|explore|wandering).*\bin\s+[A-Z][\w'’.-]/i;
+
+export const FULL_DAY_HIKE_MI = 8;
+/** Same-day companion / dinner-at-stay max haversine miles. */
+export const SAME_AREA_MAX_MI = 30;
+
+/**
+ * Named park sub-areas — haversine alone misses Glacier west↔east (road time ≫ crow flies).
+ * @returns {string|null} area key, or null when unknown / not a split park
+ */
+export function parkAreaKey(destOrName, placeName) {
+  const destName =
+    typeof destOrName === 'string' ? destOrName : destOrName?.name || destOrName?.id || '';
+  const d = String(destName).toLowerCase();
+  const n = String(placeName || '')
+    .split('—')[0]
+    .replace(/^Full day:\s*/i, '')
+    .replace(/\s*\([^)]*\)\s*$/, '')
+    .toLowerCase();
+  if (!n) return null;
+  if (/\bglacier\b/.test(d)) {
+    if (/mcdonald|apgar|avalanche|fish creek|lake mcdonald/.test(n)) return 'west';
+    if (/many glacier|grinnell|swiftcurrent|iceberg|ptarmigan/.test(n)) return 'east';
+    if (/logan|highline|hidden lake|going[- ]to[- ]the[- ]sun|st\.?\s*mary|jackson glacier/.test(n)) {
+      return 'central';
+    }
+    return null;
+  }
+  if (/\bbig bend\b/.test(d)) {
+    if (/santa elena|ross maxwell|sotol|mule ears|castolon|burro mesa/.test(n)) return 'west';
+    if (/chisos|window|emory|south rim|lost mine|basin lodge|casa grande/.test(n)) return 'chisos';
+    if (/hot springs|rio grande village|boquillas|mariscal/.test(n)) return 'east';
+    if (/marathon|gage/.test(n)) return 'marathon';
+    return null;
+  }
+  return null;
+}
+
+/** True when two stops share a park sub-area, or either is unzoned (fall back to caller). */
+export function sameParkArea(dest, a, b) {
+  const ka = parkAreaKey(dest, typeof a === 'string' ? a : a?.name || a);
+  const kb = parkAreaKey(dest, typeof b === 'string' ? b : b?.name || b);
+  if (!ka || !kb) return true;
+  // Central Glacier pairs with either valley for a day hike; west↔east never.
+  if (/\bglacier\b/i.test(dest?.name || '')) {
+    if (ka === 'central' || kb === 'central') return true;
+  }
+  return ka === kb;
+}
 
 /**
  * True when the name (or OSM tags) describe a scenic drive / road, not a trail.
@@ -96,11 +157,63 @@ export function isHeadlineScenicDrive(name, osmTags = null) {
   return false;
 }
 
-export function isPlaceholderItem(text) {
-  const bare = String(text || '')
-    .split('—')[0]
-    .trim();
-  return !bare || PLACEHOLDER_ITEM_RE.test(bare);
+/**
+ * @param {string} text
+ * @param {{ allowDepartPackUp?: boolean, destName?: string }} [opts]
+ */
+export function isPlaceholderItem(text, opts = {}) {
+  const raw = String(text || '').trim();
+  const bare = raw.split('—')[0].trim();
+  if (!bare) return true;
+  if (opts.allowDepartPackUp && /^pack up and depart from\b/i.test(bare)) return false;
+  if (/^pack up and depart from\b/i.test(bare) && !opts.allowDepartPackUp) return true;
+  if (PLACEHOLDER_ITEM_RE.test(bare)) return true;
+  if (MARKET_STROLL_FILLER_RE.test(raw) || MARKET_STROLL_FILLER_RE.test(bare)) return true;
+  if (NEAR_DEST_FILLER_RE.test(bare) && !isTrailStopName(bare.replace(NEAR_DEST_FILLER_RE, '').trim())) {
+    // "Window Trail near Big Bend…" — trail name + near dest = filler blurb
+    if (/\bnear\b/i.test(bare)) return true;
+  }
+  if (/\bnear\b/i.test(bare) && opts.destName) {
+    const destFold = String(opts.destName)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '');
+    const bareFold = bare.toLowerCase().replace(/[^a-z0-9]+/g, '');
+    if (destFold && bareFold.includes(destFold) && /\bnear\b/i.test(bare)) return true;
+  }
+  if (VISIT_IN_DEST_FILLER_RE.test(bare) && /\b(museum or landmark|open-air|guided or self-paced|neighborhood wandering)\b/i.test(bare)) {
+    return true;
+  }
+  // Summary-style echo: "<Trail Name> near <Dest>"
+  if (/^.+\s+near\s+.+\.?$/i.test(bare) && !/\b(dinner|sunset|stargaz|lodge|hotel|restaurant)\b/i.test(bare)) {
+    return true;
+  }
+  return false;
+}
+
+/** Collect real POI names from a destination for filler replacement. */
+export function explorePoolNames(dest = {}) {
+  const out = [];
+  const seen = new Set();
+  const push = (n) => {
+    const s = String(n || '')
+      .split('—')[0]
+      .trim();
+    if (!s || isPlaceholderItem(s, { destName: dest.name })) return;
+    const key = s.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(s);
+  };
+  for (const r of dest.routes || []) {
+    if (r?.activity === 'hiking' || r?.activity === 'scenic_drive') push(r.name);
+  }
+  for (const list of Object.values(dest.itineraryIdeas || {})) {
+    for (const n of list || []) push(n);
+  }
+  for (const n of dest.highlights || []) push(n);
+  for (const n of Object.keys(dest.placePoints || {})) push(n);
+  for (const n of Object.keys(dest.attractionMeta || {})) push(n);
+  return out;
 }
 
 /**

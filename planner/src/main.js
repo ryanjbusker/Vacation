@@ -42,7 +42,7 @@ import {
   rerankByProximity,
   clusterPicksIntoDays,
   filterCardsByCategory,
-  EXPLORE_CATEGORIES,
+  exploreChipModel,
 } from './lib/explore.js';
 import { pickDefaultHotel } from './lib/lodging.js';
 import {
@@ -1055,7 +1055,15 @@ function renderExplorePanel(dest) {
   state._exploreCards = allCards;
   const pickedIds = new Set(state.myPlan.map((p) => p.id));
   const remaining = allCards.filter((c) => !pickedIds.has(c.id));
-  const cat = state.exploreCategory || 'all';
+  let cat = state.exploreCategory || 'all';
+  const chipPreview = exploreChipModel(
+    allCards.filter((c) => !pickedIds.has(c.id)),
+    { includeResort: resortCards.length > 0, hideEmpty: true },
+  );
+  if (cat !== 'all' && !chipPreview.some((c) => c.id === cat && c.count > 0)) {
+    cat = 'all';
+    state.exploreCategory = 'all';
+  }
   const filtered =
     cat === 'resort'
       ? remaining.filter((c) => c.category === 'resort' || c.resortAmenity)
@@ -1083,11 +1091,10 @@ function renderExplorePanel(dest) {
       </div>
     </article>`;
 
-  const exploreCats = [
-    ...EXPLORE_CATEGORIES.slice(0, 1),
-    ...(resortCards.length ? [{ id: 'resort', label: 'At your resort' }] : []),
-    ...EXPLORE_CATEGORIES.slice(1),
-  ];
+  const exploreCats = exploreChipModel(remaining, {
+    includeResort: resortCards.length > 0,
+    hideEmpty: true,
+  });
 
   return `
     <div class="explore-layout">
@@ -1096,7 +1103,7 @@ function renderExplorePanel(dest) {
           ${exploreCats
             .map(
               (c) =>
-                `<button type="button" class="chip-btn ${cat === c.id ? 'is-active' : ''}" data-action="explore-cat" data-cat="${c.id}">${escapeHtml(c.label)}</button>`,
+                `<button type="button" class="chip-btn ${cat === c.id ? 'is-active' : ''}${c.disabled ? ' is-disabled' : ''}" data-action="explore-cat" data-cat="${c.id}" ${c.disabled ? 'disabled aria-disabled="true"' : ''}>${escapeHtml(c.label)}</button>`,
             )
             .join('')}
         </div>

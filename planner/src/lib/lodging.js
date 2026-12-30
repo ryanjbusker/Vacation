@@ -3,6 +3,8 @@
  * Higher trip budgets select nicer hotels — not just a bigger number.
  */
 
+import { driveHaversineMi } from './drive.js';
+
 export const LODGING_TIERS = ['budget', 'mid', 'luxury'];
 
 /** Destination market profiles with realistic nightly USD ranges. */
@@ -644,6 +646,46 @@ export function hotelQualityScore(h) {
   return (tierRank[h?.tier] || 2) * 10000 + (Number(h?.nightly) || 0);
 }
 
+/** Prefer in-park / gateway stays over far luxury towns for park trips. */
+export function parkStayProximityScore(hotel, dest) {
+  if (!hotel) return 0;
+  const blob = `${hotel.name || ''} ${hotel.area || ''} ${hotel.description || ''}`;
+  if (/\bin-park|chisos basin|many glacier|lake mcdonald|apgar|yosemite valley|zion canyon\b/i.test(blob)) {
+    return 12000;
+  }
+  if (/\bterlingua|lajitas|study butte|west glacier|st\.?\s*mary|springdale|tusayan\b/i.test(blob)) {
+    return 6000;
+  }
+  if (/\bmarathon\b/i.test(blob)) return -9000;
+  if (hotel.lat != null && dest?.lat != null) {
+    const mi = driveHaversineMi(hotel, dest);
+    if (mi != null) {
+      if (mi <= 15) return 10000;
+      if (mi <= 30) return 4000;
+      if (mi > 50) return -12000;
+    }
+  }
+  return 0;
+}
+
+/** Human drive warning when stay is far from the destination center. */
+export function stayDriveWarning(hotel, dest) {
+  if (!hotel) return null;
+  if (hotel.lat == null || dest?.lat == null) {
+    if (/\bmarathon\b/i.test(`${hotel?.area || ''} ${hotel?.description || ''}`)) {
+      return 'About 1 h 15 min from the park each way';
+    }
+    return null;
+  }
+  const mi = driveHaversineMi(hotel, dest);
+  if (mi == null || mi <= 30) return null;
+  const minutes = Math.round((mi / 50) * 60);
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  const label = h > 0 ? (m ? `${h} h ${m} min` : `${h} h`) : `${m} min`;
+  return `About ${label} from the park each way`;
+}
+
 /** Lodging $/night the budget can support after non-lodging costs. */
 export function lodgingAllowanceFromBudget(budget, nights, nonLodging = 0) {
   const n = Math.max(1, Number(nights) || 1);
@@ -657,12 +699,22 @@ export function lodgingAllowanceFromBudget(budget, nights, nonLodging = 0) {
  *
  * @param {Array} scored  [{ hotel, tripTotal, ... }]
  */
-export function pickBudgetTargetStay(scored, { budget, nearPct = 0.1 } = {}) {
+export function pickBudgetTargetStay(scored, { budget, nearPct = 0.1, dest = null } = {}) {
   const b = Math.max(0, Number(budget) || 0);
   const list = (scored || []).filter((s) => s?.hotel && Number.isFinite(Number(s.tripTotal)));
   if (!list.length) return null;
+  const parkish =
+    dest &&
+    (dest.kind === 'park' ||
+      /national park|us_park/i.test(`${dest.kind || ''} ${dest.lodgingMarket || ''} ${dest.name || ''}`));
   if (b <= 0) {
-    const top = [...list].sort((a, c) => hotelQualityScore(c.hotel) - hotelQualityScore(a.hotel))[0];
+    const top = [...list].sort((a, c) => {
+      if (parkish) {
+        const prox = parkStayProximityScore(c.hotel, dest) - parkStayProximityScore(a.hotel, dest);
+        if (prox) return prox;
+      }
+      return hotelQualityScore(c.hotel) - hotelQualityScore(a.hotel);
+    })[0];
     return { ...top, reason: 'no_budget', budgetFitLabel: null, bestFit: true };
   }
 
@@ -674,14 +726,22 @@ export function pickBudgetTargetStay(scored, { budget, nearPct = 0.1 } = {}) {
     const band = under.filter((s) => s.tripTotal >= b * (1 - nearPct));
     const pool = band.length ? band : under;
     pool.sort((a, c) => {
-      // Closest to budget from below, then nicest
+      // Closest to budget from below, then park proximity, then nicest
       const closeness = c.tripTotal - a.tripTotal;
       if (Math.abs(closeness) > 1) return closeness;
+      if (parkish) {
+        const prox = parkStayProximityScore(c.hotel, dest) - parkStayProximityScore(a.hotel, dest);
+        if (prox) return prox;
+      }
       return hotelQualityScore(c.hotel) - hotelQualityScore(a.hotel);
     });
     pick = pool[0];
-    const maxQ = Math.max(...list.map((s) => hotelQualityScore(s.hotel)));
-    if (!band.length && hotelQualityScore(pick.hotel) >= maxQ && pick.tripTotal < b * (1 - nearPct)) {
+    const maxQ = Math.max(...list.map((s) => hotelQualityScore(s.hotel) + (parkish ? parkStayProximityScore(s.hotel, dest) : 0)));
+    if (
+      !band.length &&
+      hotelQualityScore(pick.hotel) + (parkish ? parkStayProximityScore(pick.hotel, dest) : 0) >= maxQ &&
+      pick.tripTotal < b * (1 - nearPct)
+    ) {
       reason = 'top_of_market';
     }
   } else {
@@ -689,6 +749,10 @@ export function pickBudgetTargetStay(scored, { budget, nearPct = 0.1 } = {}) {
       const da = a.tripTotal - b;
       const dc = c.tripTotal - b;
       if (da !== dc) return da - dc;
+      if (parkish) {
+        const prox = parkStayProximityScore(c.hotel, dest) - parkStayProximityScore(a.hotel, dest);
+        if (prox) return prox;
+      }
       return hotelQualityScore(c.hotel) - hotelQualityScore(a.hotel);
     });
     pick = over[0];
@@ -772,14 +836,15 @@ export function arrangeStaysForBudget(scored, pick, { budget, max = 8 } = {}) {
  * Rank catalog hotels against the user's dollar budget using a trip-total cost function.
  * @param {function} costForHotel (hotel) => { total, lodging, food, ... }
  */
-export function rankStaysForBudget(hotels, { budget, nights, costForHotel, nearPct = 0.1, max = 8 } = {}) {
+export function rankStaysForBudget(hotels, { budget, nights, costForHotel, nearPct = 0.1, max = 8, dest = null } = {}) {
   const scored = (hotels || [])
     .map((hotel) => {
       const cost = typeof costForHotel === 'function' ? costForHotel(hotel) : null;
       const tripTotal = Number(cost?.total);
       if (!Number.isFinite(tripTotal)) return null;
+      const warning = stayDriveWarning(hotel, dest);
       return {
-        hotel,
+        hotel: warning ? { ...hotel, driveWarning: warning } : hotel,
         tripTotal,
         lodging: cost.lodging,
         food: cost.food,
@@ -788,8 +853,11 @@ export function rankStaysForBudget(hotels, { budget, nights, costForHotel, nearP
     })
     .filter(Boolean);
 
-  const pick = pickBudgetTargetStay(scored, { budget, nearPct });
-  const arranged = arrangeStaysForBudget(scored, pick, { budget, max });
+  const pick = pickBudgetTargetStay(scored, { budget, nearPct, dest });
+  const arranged = arrangeStaysForBudget(scored, pick, { budget, max }).map((h) => {
+    const warning = h.driveWarning || stayDriveWarning(h, dest);
+    return warning ? { ...h, driveWarning: warning } : h;
+  });
   return {
     hotels: arranged,
     defaultHotel: arranged.find((h) => h.bestFit) || arranged[0] || null,

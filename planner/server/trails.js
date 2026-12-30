@@ -63,7 +63,7 @@ async function getJson(url, timeoutMs = 15000) {
  * Wikidata: hiking trails located in / part of the place, or whose label
  * contains the full place phrase (not a single ambiguous token like "Glacier").
  */
-export async function fetchWikidataTrails(placeName) {
+export async function fetchWikidataTrails(placeName, { timeoutMs = 6000 } = {}) {
   const full = (placeName || '').split(/[,(]/)[0].trim();
   if (!full || full.length < 3) return [];
   const safe = full.replace(/"/g, '');
@@ -95,7 +95,7 @@ SELECT DISTINCT ?item ?itemLabel ?len ?wiki WHERE {
 LIMIT 20
 `;
   try {
-    const data = await runSparql(query, 28000);
+    const data = await runSparql(query, timeoutMs);
     return (data.results?.bindings || [])
       .map((b) => {
         const km = b.len?.value != null ? Number(b.len.value) : null;
@@ -177,36 +177,42 @@ export async function fetchWikipediaTrailMentions(placeName) {
   const tokens = placeRelevanceTokens(searchPlace);
   const seen = new Set();
   const out = [];
-  for (const qRaw of queries) {
-    try {
-      const data = await getJson(
-        `${WIKI_API}?action=query&list=search&srsearch=${encodeURIComponent(qRaw)}&srlimit=12&format=json&origin=*`,
-      );
-      for (const s of data.query?.search || []) {
-        if (seen.has(s.title)) continue;
-        seen.add(s.title);
-        if (/disambiguation|list of|^hiking$/i.test(s.title)) continue;
-        if (!isVisitablePoiTitle(s.title)) continue;
-        if (nameBelongsToOtherPark(s.title, place)) continue;
-        const blob = `${s.title} ${(s.snippet || '').replace(/<[^>]+>/g, '')}`.toLowerCase();
-        // Require at least one distinctive place token in title or snippet
-        if (tokens.length && !tokens.some((t) => blob.includes(t))) continue;
-        const kind = /trail|hike|path|walk|trek|circuit|route|overlook/i.test(s.title)
-          ? 'trail'
-          : 'attraction';
-        if (!isVisitablePoi(s.title, { kind })) continue;
-        out.push({
-          source: 'wikipedia',
-          name: s.title,
-          kind,
-          snippet: (s.snippet || '').replace(/<[^>]+>/g, ''),
-          wikiTitle: s.title,
-          distanceMi: null,
-          elevationFt: null,
-        });
+  // Run Wikipedia searches in parallel — sequential doubled cold latency.
+  const batches = await Promise.all(
+    queries.map(async (qRaw) => {
+      try {
+        return await getJson(
+          `${WIKI_API}?action=query&list=search&srsearch=${encodeURIComponent(qRaw)}&srlimit=12&format=json&origin=*`,
+          6000,
+        );
+      } catch (err) {
+        console.warn('wiki trail search failed', err.message);
+        return null;
       }
-    } catch (err) {
-      console.warn('wiki trail search failed', err.message);
+    }),
+  );
+  for (const data of batches) {
+    for (const s of data?.query?.search || []) {
+      if (seen.has(s.title)) continue;
+      seen.add(s.title);
+      if (/disambiguation|list of|^hiking$/i.test(s.title)) continue;
+      if (!isVisitablePoiTitle(s.title)) continue;
+      if (nameBelongsToOtherPark(s.title, place)) continue;
+      const blob = `${s.title} ${(s.snippet || '').replace(/<[^>]+>/g, '')}`.toLowerCase();
+      if (tokens.length && !tokens.some((t) => blob.includes(t))) continue;
+      const kind = /trail|hike|path|walk|trek|circuit|route|overlook/i.test(s.title)
+        ? 'trail'
+        : 'attraction';
+      if (!isVisitablePoi(s.title, { kind })) continue;
+      out.push({
+        source: 'wikipedia',
+        name: s.title,
+        kind,
+        snippet: (s.snippet || '').replace(/<[^>]+>/g, ''),
+        wikiTitle: s.title,
+        distanceMi: null,
+        elevationFt: null,
+      });
     }
   }
   return out;
@@ -293,8 +299,9 @@ function voyagePageTitle(placeName) {
 export async function fetchWikivoyage(placeName, { arrivalAirport = null } = {}) {
   const title = voyagePageTitle(placeName);
   const out = { transport: null, see: [], sleep: [], eat: [], title: null, getInWikitext: null };
+  const VOYAGE_MS = 5000;
   try {
-    const summary = await getJson(`${VOYAGE_SUMMARY}/${encodeURIComponent(title.replace(/ /g, '_'))}`, 12000);
+    const summary = await getJson(`${VOYAGE_SUMMARY}/${encodeURIComponent(title.replace(/ /g, '_'))}`, VOYAGE_MS);
     if (summary?.title && summary.type !== 'disambiguation') {
       out.title = summary.title;
       out.extract = summary.extract || '';
@@ -307,30 +314,28 @@ export async function fetchWikivoyage(placeName, { arrivalAirport = null } = {})
     // Pull "Get in" + "See" / "Do" section indexes
     const sections = await getJson(
       `${VOYAGE_API}?action=parse&page=${encodeURIComponent(out.title || title)}&prop=sections&format=json`,
-      12000,
+      VOYAGE_MS,
     );
     const secs = sections.parse?.sections || [];
     const getIn = secs.find((s) => /get in|arrive/i.test(s.line));
     const see = secs.find((s) => /^see$/i.test(s.line) || /see and do|attractions/i.test(s.line));
     const doSec = secs.find((s) => /^do$/i.test(s.line));
 
-    if (getIn) {
-      const parsed = await getJson(
-        `${VOYAGE_API}?action=parse&page=${encodeURIComponent(out.title || title)}&prop=wikitext&section=${getIn.index}&format=json`,
-        12000,
-      );
-      const wt = parsed.parse?.wikitext?.['*'] || '';
-      out.getInWikitext = wt;
-      out.transport = summarizeTransport(wt, placeName, arrivalAirport);
-    }
-
-    for (const sec of [see, doSec].filter(Boolean)) {
+    const sectionFetches = [getIn, see, doSec].filter(Boolean).map(async (sec) => {
       const parsed = await getJson(
         `${VOYAGE_API}?action=parse&page=${encodeURIComponent(out.title || title)}&prop=wikitext&section=${sec.index}&format=json`,
-        12000,
+        VOYAGE_MS,
       );
-      const wt = parsed.parse?.wikitext?.['*'] || '';
-      out.see.push(...extractListingNames(wt).slice(0, 12));
+      return { sec, wt: parsed.parse?.wikitext?.['*'] || '' };
+    });
+    const sectionRows = await Promise.all(sectionFetches);
+    for (const { sec, wt } of sectionRows) {
+      if (getIn && sec.index === getIn.index) {
+        out.getInWikitext = wt;
+        out.transport = summarizeTransport(wt, placeName, arrivalAirport);
+      } else {
+        out.see.push(...extractListingNames(wt).slice(0, 12));
+      }
     }
   } catch (err) {
     console.warn('wikivoyage parse failed', err.message);
@@ -473,16 +478,83 @@ function nearDestination(feature, dest, maxMi = 25) {
   return mi == null || mi <= maxMi;
 }
 
-export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
+function featuresFromGuide(dest, guide, airport) {
+  const name = dest.name;
+  const named = (list, kind) =>
+    (list || []).map((s) => {
+      if (typeof s === 'string') return { name: s, kind, source: 'seed' };
+      return { ...s, kind: s.kind || kind, source: s.source || 'seed' };
+    });
+  const seedPois = [
+    ...named(guide.sights, 'sight'),
+    ...named(guide.beaches, 'beach'),
+    ...named(guide.outdoors, 'outdoors'),
+    ...named(guide.city, 'sight'),
+    ...named(guide.tours, 'tour'),
+    ...named(guide.food, 'food'),
+    ...named(guide.nightlife, 'nightlife'),
+    ...named(guide.water, 'water'),
+  ];
+  const attractions = [
+    ...seedPois.map((s) => s.name),
+    ...(cityDayThemes(name) || []).flatMap((th) => th.items),
+  ].filter(Boolean);
+  const points = { ...knownPlacePoints(name, dest) };
+  for (const p of seedPois) {
+    if (p?.name && p.lat != null && p.lon != null) {
+      points[p.name] = { lat: p.lat, lon: p.lon, kind: p.kind };
+    }
+  }
+  const attractionMeta = Object.fromEntries(
+    seedPois
+      .filter((p) => p?.name)
+      .map((p) => [
+        p.name,
+        {
+          name: p.name,
+          kind: p.kind || 'attraction',
+          category: p.kind || 'attraction',
+          lat: p.lat ?? points[p.name]?.lat ?? null,
+          lon: p.lon ?? points[p.name]?.lon ?? null,
+          description: p.description || `${p.name} in ${name}.`,
+          source: 'seed',
+        },
+      ]),
+  );
+  return {
+    trails: (guide.hikes || []).map((h) => ({ ...h, source: 'guide', kind: 'trail' })),
+    trailheads: [],
+    camps: [],
+    attractions,
+    attractionMeta,
+    scenicDrives: [],
+    transport: classicTransportBlurb(name, dest) || buildArrivalTransportTip(dest, airport),
+    arrivalAirport: airport,
+    osmError: null,
+    voyageTitle: null,
+    themes: cityDayThemes(name),
+    points,
+    seeded: true,
+  };
+}
+
+export async function gatherPlaceFeatures(dest, { timeoutMs = 5500 } = {}) {
   const lat = dest.lat ?? null;
   const lon = dest.lon ?? null;
   const name = dest.name;
   const hasClassic = Boolean(findClassicCorridor(name, dest));
+  const guide = cityOutdoorGuide(name);
+
+  // Seed-only fast pool (timeoutMs ≤ 100): return curated POIs without waiting on OSM/wiki.
+  if (timeoutMs <= 100 && guide) {
+    const airport = await resolveArrivalAirport(dest, { timeoutMs: 800 }).catch(() => null);
+    return featuresFromGuide(dest, guide, airport);
+  }
 
   // Classic corridors already ship named camps/trails/transport — skip network I/O.
   if (hasClassic) {
     const corridor = findClassicCorridor(name, dest);
-    const airport = await resolveArrivalAirport(dest, { timeoutMs: 4000 }).catch(() => null);
+    const airport = await resolveArrivalAirport(dest, { timeoutMs: 3000 }).catch(() => null);
     return {
       trails: [],
       trailheads: [],
@@ -498,33 +570,26 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
     };
   }
 
-  const guide = cityOutdoorGuide(name);
-  if (guide) {
-    const airport = await resolveArrivalAirport(dest, { timeoutMs: 4000 }).catch(() => null);
-    return {
-      trails: guide.hikes.map((h) => ({ ...h, source: 'guide', kind: 'trail' })),
-      trailheads: [],
-      camps: [],
-      attractions: (cityDayThemes(name) || []).flatMap((th) => th.items),
-      transport: classicTransportBlurb(name, dest) || buildArrivalTransportTip(dest, airport),
-      arrivalAirport: airport,
-      osmError: null,
-      voyageTitle: null,
-      themes: cityDayThemes(name),
-      points: knownPlacePoints(name, dest),
-    };
+  // Pure curated guides (e.g. Kyoto) skip network; mergeNetwork seeds still race OSM/wiki.
+  if (guide && guide.mergeNetwork === false) {
+    const airport = await resolveArrivalAirport(dest, { timeoutMs: 3000 }).catch(() => null);
+    return featuresFromGuide(dest, guide, airport);
   }
 
-  const airportPromise = resolveArrivalAirport(dest, { timeoutMs: Math.min(timeoutMs, 7000) });
+  const airportPromise = resolveArrivalAirport(dest, { timeoutMs: Math.min(timeoutMs, 4000) });
+  const seedPromise = guide
+    ? airportPromise.then((airport) => featuresFromGuide(dest, guide, airport)).catch(() => null)
+    : Promise.resolve(null);
 
   const tasks = [
     fetchOsmTrailFeatures({ lat, lon, nameHint: name, timeoutMs }),
     fetchOsmTourismFeatures({ lat, lon, nameHint: name, timeoutMs }),
-    fetchWikidataTrails(name),
+    fetchWikidataTrails(name, { timeoutMs }),
     fetchWikidataAttractions(name, { qid: dest.qid, timeoutMs }),
     fetchWikipediaTrailMentions(name),
     airportPromise.then((airport) => fetchWikivoyage(name, { arrivalAirport: airport })),
     airportPromise,
+    seedPromise,
   ];
 
   const settled = await Promise.allSettled(
@@ -545,6 +610,7 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
   const wikiMentions = settledValue(settled[4], []);
   const voyage = settledValue(settled[5], { transport: null, see: [], title: null });
   const arrivalAirport = settledValue(settled[6], null);
+  const seedFeatures = settledValue(settled[7], null);
 
   const trailMap = new Map();
   const scenicDriveMap = new Map();
@@ -574,6 +640,8 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
   };
 
   [
+    // Curated seeds first so timeouts still leave a rich stop pool.
+    ...(seedFeatures?.trails || []),
     ...(osm.routes || []).filter((t) => nearDestination(t, dest, 25)),
     ...wdTrails,
     ...wikiMentions.filter((x) => x.kind === 'trail'),
@@ -625,6 +693,26 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
     });
   };
 
+  for (const [seedName, seedInfo] of Object.entries(seedFeatures?.attractionMeta || {})) {
+    pushAttr(seedName, {
+      source: 'seed',
+      kind: seedInfo.kind || seedInfo.category || 'attraction',
+      lat: seedInfo.lat ?? seedFeatures?.points?.[seedName]?.lat ?? null,
+      lon: seedInfo.lon ?? seedFeatures?.points?.[seedName]?.lon ?? null,
+      description: seedInfo.description || null,
+    });
+  }
+  for (const a of seedFeatures?.attractions || []) {
+    if (seedFeatures?.attractionMeta?.[a]) continue;
+    const pts = seedFeatures?.points?.[a];
+    const beachish = /\b(beach|bay|cove)\b/i.test(String(a));
+    pushAttr(a, {
+      source: 'seed',
+      kind: beachish ? 'beach' : 'attraction',
+      lat: pts?.lat ?? null,
+      lon: pts?.lon ?? null,
+    });
+  }
   for (const a of osmTourism.attractions || []) pushAttr(a, { osmTags: a.osmTags, source: 'osm' });
   for (const a of wdAttractions) pushAttr(a, { source: 'wikidata' });
   for (const n of voyage.see || []) {
@@ -765,6 +853,7 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
     buildArrivalTransportTip(dest, arrivalAirport);
 
   const points = {
+    ...(seedFeatures?.points || {}),
     ...(osmTourism.points || {}),
     ...Object.fromEntries(
       [...trails, ...(osm.trailheads || []), ...(osm.camps || []), ...mixed]
@@ -980,7 +1069,7 @@ export function buildGroundedRoutes(dest, features, nights) {
       lat: dh.lat,
       lon: dh.lon,
       difficulty: dh.distanceMi >= 10 ? 'Hard' : dh.distanceMi >= 4 ? 'Moderate' : 'Easy',
-      summary: dh.summary || `${dh.name} near ${dest.name}.`,
+      summary: dh.summary || null,
       transport: {
         toTrailhead: `Drive or take the park shuttle to the ${dh.name} trailhead.`,
         fromTrailhead: 'Return to your lodging by the same route.',
@@ -1056,7 +1145,7 @@ export function buildGroundedRoutes(dest, features, nights) {
         lat: t.lat,
         lon: t.lon,
         difficulty: mi >= 10 ? 'Hard' : mi >= 4 ? 'Moderate' : 'Easy',
-        summary: `Named day hike near ${dest.name}.`,
+        summary: null,
         transport: {
           toTrailhead: `Take local transit or a short drive from ${dest.name} to the start of ${t.name}.`,
           fromTrailhead: `Return to ${dest.name} the same way.`,
@@ -1161,7 +1250,11 @@ export function buildGroundedIdeas(dest, features, routes) {
     ferryTips: [...new Set(ferryTips)].slice(0, 3),
     itineraryIdeas: {
       sightseeing: sightList,
-      hiking: hikeList.length ? hikeList : isCoastalPlace(dest.name) ? beachList.slice(0, 2) : [`Day hike near ${dest.name}`],
+      hiking: hikeList.length
+        ? hikeList
+        : isCoastalPlace(dest.name)
+          ? beachList.slice(0, 2)
+          : [],
       outdoors: outdoorList.length ? outdoorList : beachList,
       city: cityList,
       backpacking: hikeList.slice(0, 2),

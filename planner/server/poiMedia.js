@@ -17,7 +17,7 @@ function cleanImageUrl(url) {
   }
 }
 
-async function fetchJson(url, { timeoutMs = 8000 } = {}) {
+async function fetchJson(url, { timeoutMs = 5000 } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -38,7 +38,7 @@ async function commonsThumb(query) {
       `https://commons.wikimedia.org/w/api.php?action=query&generator=search` +
       `&gsrsearch=${encodeURIComponent(query)}&gsrnamespace=6&gsrlimit=4` +
       `&prop=imageinfo&iiprop=url|mime&iiurlwidth=800&format=json`;
-    const data = await fetchJson(searchUrl, { timeoutMs: 8000 });
+    const data = await fetchJson(searchUrl, { timeoutMs: 4000 });
     for (const p of Object.values(data.query?.pages || {})) {
       const ii = (p.imageinfo || [])[0];
       if (!ii || !String(ii.mime || '').startsWith('image/')) continue;
@@ -55,7 +55,7 @@ async function commonsThumb(query) {
 /**
  * Batch Wikipedia pageimages + extracts for titles.
  */
-export async function fetchWikipediaMedia(titles, { timeoutMs = 10000 } = {}) {
+export async function fetchWikipediaMedia(titles, { timeoutMs = 6000 } = {}) {
   const list = [...new Set((titles || []).map((t) => String(t || '').trim()).filter(Boolean))].slice(0, 20);
   if (!list.length) return {};
   const out = {};
@@ -135,20 +135,21 @@ export async function enrichAttractionMedia(attractionMeta = {}, { placeName = '
   const placeShort = placeName.split(/&|,/)[0].trim();
 
   // Parallelize geocode + commons fallbacks (bounded) so Netlify stays under the enrich budget.
+  // Prefer curated seed coords; only geocode a few missing ones under a tight budget.
   const needGeo = rankedEntries
     .filter(([name, info]) => (info.lat ?? points[name]?.lat) == null || (info.lon ?? points[name]?.lon) == null)
-    .slice(0, 8);
+    .slice(0, 4);
   const needCommons = rankedEntries
     .filter(([name, info]) => {
       const media = mediaByTitle[name] || mediaByTitle[`${name}, ${placeShort}`] || {};
       return !(info.image || media.image);
     })
-    .slice(0, 12);
+    .slice(0, 6);
 
   const geoResults = await Promise.all(
     needGeo.map(async ([name]) => {
       try {
-        const geo = await geocodePlace(`${name}, ${placeShort || placeName}`, { timeoutMs: 4500 });
+        const geo = await geocodePlace(`${name}, ${placeShort || placeName}`, { timeoutMs: 2500 });
         if (geo?.source === 'nominatim' && geo.lat != null) {
           return [name, { lat: geo.lat, lon: geo.lon }];
         }
