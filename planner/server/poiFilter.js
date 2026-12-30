@@ -262,12 +262,17 @@ export function inferFocusFromItems(items = [], fallback = 'sightseeing') {
   if (/\b(beach|snorkel(?:ing)?|reef|catamaran|sail(?:ing)?|swim(?:ming)?|resort|spa|sunset|honeymoon|relax|stingray)\b/.test(text)) {
     return 'beach';
   }
-  if (/\b(\d+(\.\d+)?\s*mi|trail|hike|trek)\b/.test(text)) return 'hiking';
+  // Scenic drives / roads are outdoors, never trail days.
+  const driveOnly =
+    /\b(scenic\s+drive|byway|parkway|highway|hwy\.?|\broad\b|\brd\.?\b|\bdrive\b|\bdr\.?\b)/i.test(text) &&
+    !/\b(trail|hike|trek|footpath|rainforest walk|nature walk)\b/i.test(text);
+  if (driveOnly) return 'outdoors';
+  if (/\b(\d+(\.\d+)?\s*mi|trail|hike|trek)\b/.test(text) && !driveOnly) return 'hiking';
   if (/\b(museum|gallery|cathedral|temple|old town|market|neighborhood|district|nightlife|dinner|food)\b/.test(text)) {
     return 'city';
   }
-  if (/\b(lookout|viewpoint|park|garden|lake|falls|forest|nature|drive|scenic|heights)\b/.test(text)) {
+  if (/\b(lookout|viewpoint|park|garden|lake|falls|forest|nature|drive|scenic|heights|road)\b/.test(text)) {
     return 'outdoors';
   }
-  return fallback;
+  return fallback === 'hiking' && driveOnly ? 'outdoors' : fallback;
 }

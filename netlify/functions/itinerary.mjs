@@ -5,6 +5,8 @@
  *
  * Never returns 500/502 for planner failures — always HTTP 200 with a usable
  * deterministic itinerary (AI polish is best-effort and silent on failure).
+ *
+ * Debug: ?debug=1 or header x-debug: 1 adds aiDiagnostics (no secrets).
  */
 import { buildGroundedItinerary, buildDeterministicFallback } from '../../planner/server/discover.js';
 
@@ -12,12 +14,20 @@ const headers = {
   'Content-Type': 'application/json; charset=utf-8',
   'Cache-Control': 'no-store',
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, x-debug',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
 /** Hard wall so Netlify never kills us with 502. */
 const FUNCTION_BUDGET_MS = 15000;
+
+function wantsDebug(event) {
+  const q = event.queryStringParameters || {};
+  if (q.debug === '1' || q.debug === 'true') return true;
+  const h = event.headers || {};
+  const v = h['x-debug'] ?? h['X-Debug'] ?? h['X-DEBUG'];
+  return v === '1' || v === 'true';
+}
 
 export async function handler(event) {
   if (event.httpMethod === 'OPTIONS') {
@@ -27,6 +37,7 @@ export async function handler(event) {
     return { statusCode: 405, headers, body: JSON.stringify({ error: 'POST only' }) };
   }
 
+  const debug = wantsDebug(event);
   let body = {};
   try {
     body = JSON.parse(event.body || '{}');
@@ -40,6 +51,17 @@ export async function handler(event) {
         aiUsed: false,
         aiAvailable: false,
         aiError: null,
+        ...(debug
+          ? {
+              aiDiagnostics: {
+                aiAttempted: false,
+                aiMs: 0,
+                polishKept: false,
+                discardReason: 'invalid_json_body',
+                totalMs: 0,
+              },
+            }
+          : {}),
       }),
     };
   }
@@ -54,11 +76,22 @@ export async function handler(event) {
         aiUsed: false,
         aiAvailable: false,
         aiError: null,
+        ...(debug
+          ? {
+              aiDiagnostics: {
+                aiAttempted: false,
+                aiMs: 0,
+                polishKept: false,
+                discardReason: 'missing_destination',
+                totalMs: 0,
+              },
+            }
+          : {}),
       }),
     };
   }
 
-  const prefs = body.prefs || {};
+  const prefs = { ...(body.prefs || {}), ...(debug ? { debug: true } : {}) };
   const started = Date.now();
 
   try {
@@ -73,7 +106,19 @@ export async function handler(event) {
     clearTimeout(timer);
 
     if (raced.ok) {
-      return { statusCode: 200, headers, body: JSON.stringify(raced.result) };
+      const result = raced.result;
+      // Ensure diagnostics when debug requested (fallback path may omit them).
+      if (debug && !result.aiDiagnostics) {
+        result.aiDiagnostics = {
+          aiAttempted: Boolean(result.aiUsed),
+          aiMs: 0,
+          polishKept: Boolean(result.aiUsed),
+          discardReason: result.aiUsed ? null : 'unknown',
+          totalMs: result.elapsedMs ?? Date.now() - started,
+        };
+      }
+      if (!debug && result.aiDiagnostics) delete result.aiDiagnostics;
+      return { statusCode: 200, headers, body: JSON.stringify(result) };
     }
 
     // Budget exceeded — return deterministic plan without waiting on AI/enrichment
@@ -86,6 +131,17 @@ export async function handler(event) {
         aiUsed: false,
         aiError: null,
         elapsedMs: Date.now() - started,
+        ...(debug
+          ? {
+              aiDiagnostics: {
+                aiAttempted: false,
+                aiMs: 0,
+                polishKept: false,
+                discardReason: 'function_budget_exceeded',
+                totalMs: Date.now() - started,
+              },
+            }
+          : {}),
       }),
     };
   } catch (err) {
@@ -99,6 +155,17 @@ export async function handler(event) {
           aiUsed: false,
           aiError: null,
           elapsedMs: Date.now() - started,
+          ...(debug
+            ? {
+                aiDiagnostics: {
+                  aiAttempted: false,
+                  aiMs: 0,
+                  polishKept: false,
+                  discardReason: 'handler_exception',
+                  totalMs: Date.now() - started,
+                },
+              }
+            : {}),
         }),
       };
     } catch {
@@ -113,6 +180,17 @@ export async function handler(event) {
           aiError: null,
           error: 'itinerary_unavailable',
           elapsedMs: Date.now() - started,
+          ...(debug
+            ? {
+                aiDiagnostics: {
+                  aiAttempted: false,
+                  aiMs: 0,
+                  polishKept: false,
+                  discardReason: 'itinerary_unavailable',
+                  totalMs: Date.now() - started,
+                },
+              }
+            : {}),
         }),
       };
     }

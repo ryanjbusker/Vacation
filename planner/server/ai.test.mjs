@@ -420,8 +420,52 @@ function validPolishFromDraft(titlePrefix = 'Polished') {
   assert.equal(out.aiError, null);
   assert.equal(out.itinerary.length, 6);
   assert.equal(out.itinerary.length, tripDayCount(5));
+  assert.equal(out.aiDiagnostics, undefined, 'no diagnostics without debug');
   delete process.env.AI_TIMEOUT_MS;
   console.log('ok: buildGroundedItinerary returns deterministic plan; aiError null');
+}
+
+// 6b) debug=1 returns aiDiagnostics without leaking keys
+{
+  process.env.GROQ_API_KEY = 'gsk_supersecret_test_key_xyz';
+  process.env.AI_TIMEOUT_MS = '50';
+  const out = await withMockFetch(
+    async () => {
+      await new Promise((r) => setTimeout(r, 80));
+      throw new Error('AbortError');
+    },
+    () =>
+      buildGroundedItinerary(
+        {
+          ...dest,
+          scores: { sightseeing: 30, hiking: 30, beach: 25, city: 15 },
+          nightlyLodging: 200,
+          dailyFood: 50,
+          dailyActivities: 40,
+          transportIn: 80,
+          short: 'Island',
+          tags: ['beach'],
+        },
+        {
+          nights: 5,
+          budget: 8000,
+          occasion: 'honeymoon',
+          weights: { sightseeing: 29, hiking: 29, outdoors: 5, city: 14, backpacking: 0, beach: 24 },
+          debug: true,
+        },
+      ),
+  );
+  assert.ok(out.aiDiagnostics, 'debug should include aiDiagnostics');
+  assert.equal(typeof out.aiDiagnostics.aiAttempted, 'boolean');
+  assert.equal(typeof out.aiDiagnostics.aiMs, 'number');
+  assert.equal(typeof out.aiDiagnostics.polishKept, 'boolean');
+  assert.equal(typeof out.aiDiagnostics.totalMs, 'number');
+  assert.equal(out.aiDiagnostics.polishKept, false);
+  const blob = JSON.stringify(out);
+  assert.equal(blob.includes('gsk_supersecret'), false, 'must not leak API key');
+  assert.equal(blob.includes('supersecret_test_key'), false);
+  delete process.env.AI_TIMEOUT_MS;
+  console.log('ok: aiDiagnostics present with debug; no key leak', out.aiDiagnostics);
 }
 
 // 7) getAiStatus never returns key

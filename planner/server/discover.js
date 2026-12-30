@@ -344,17 +344,40 @@ export async function buildDeterministicFallback(destination, prefs = {}) {
   };
 }
 
+/** Strip anything that looks like a secret from diagnostic strings. */
+function safeDiagReason(err) {
+  if (err == null) return null;
+  let s = String(err).slice(0, 200);
+  s = s.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
+  s = s.replace(/gsk_[A-Za-z0-9]+/g, '[redacted]');
+  s = s.replace(/sk-[A-Za-z0-9_-]+/g, '[redacted]');
+  if (process.env.GROQ_API_KEY) s = s.split(process.env.GROQ_API_KEY).join('[redacted]');
+  if (process.env.OPENAI_API_KEY) s = s.split(process.env.OPENAI_API_KEY).join('[redacted]');
+  return s;
+}
+
 /**
  * When GROQ_API_KEY (or OPENAI_API_KEY) is set, AI polishes wording only.
  * Deterministic plan is source of truth — invalid / timed-out / rate-limited
  * output is discarded (itinerary: null) so the caller keeps the base plan.
  *
- * Returns { itinerary, error, model }. error is safe (never secrets); callers
- * should not surface it to end users when falling back.
+ * Returns { itinerary, error, model, aiMs, polishKept, discardReason }.
+ * error / discardReason are safe (never secrets); callers should not surface
+ * them to end users when falling back unless debug is explicitly requested.
  */
 export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, features = null) {
   const key = process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY;
-  if (!key) return { itinerary: null, error: null, model: null };
+  if (!key) {
+    return {
+      itinerary: null,
+      error: null,
+      model: null,
+      aiMs: 0,
+      polishKept: false,
+      discardReason: 'no_api_key',
+      aiAttempted: false,
+    };
+  }
 
   const useGroq = Boolean(process.env.GROQ_API_KEY);
   const envTimeout = Number(process.env.AI_TIMEOUT_MS);
@@ -383,22 +406,31 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
     },
   ];
 
+  const aiStarted = Date.now();
+  const finish = (payload) => ({
+    ...payload,
+    aiMs: Date.now() - aiStarted,
+    polishKept: Boolean(payload.itinerary),
+    discardReason: payload.itinerary ? null : safeDiagReason(payload.error),
+    aiAttempted: true,
+  });
+
   const applyParsed = (parsed, model, note = null) => {
     const check = validateAiPolish(parsed, skeleton);
     if (!check.ok) {
-      return {
+      return finish({
         itinerary: null,
         error: check.error,
         model,
         promptChars: factsPayloadChars(compact),
-      };
+      });
     }
-    return {
+    return finish({
       itinerary: applyAiPolish(baseItinerary, parsed),
       error: note || null,
       model,
       promptChars: factsPayloadChars(compact),
-    };
+    });
   };
 
   if (useGroq) {
@@ -408,12 +440,12 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       maxTokens: Number(process.env.AI_MAX_TOKENS) || 1200,
     });
     if (!result.ok) {
-      return {
+      return finish({
         itinerary: null,
         error: result.error,
         model: result.model,
         promptChars: factsPayloadChars(compact),
-      };
+      });
     }
     return applyParsed(result.parsed, result.model, result.note);
   }
@@ -449,21 +481,25 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       } catch {
         if (rawText) detail = `HTTP ${res.status}: ${rawText.slice(0, 120)}`;
       }
-      return { itinerary: null, error: `openai_request_failed (${model}): ${detail}`, model };
+      return finish({
+        itinerary: null,
+        error: `openai_request_failed (${model}): ${detail}`,
+        model,
+      });
     }
     let data;
     try {
       data = JSON.parse(rawText);
     } catch {
-      return { itinerary: null, error: 'openai_response_not_json', model };
+      return finish({ itinerary: null, error: 'openai_response_not_json', model });
     }
     const text = data.choices?.[0]?.message?.content || '';
-    if (!text) return { itinerary: null, error: 'openai_empty_content', model };
+    if (!text) return finish({ itinerary: null, error: 'openai_empty_content', model });
     let parsed;
     try {
       parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim());
     } catch {
-      return { itinerary: null, error: 'openai_content_json_parse_failed', model };
+      return finish({ itinerary: null, error: 'openai_content_json_parse_failed', model });
     }
     return applyParsed(parsed, model);
   } catch (err) {
@@ -471,7 +507,7 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       err?.name === 'AbortError'
         ? `openai_timeout (${aiTimeoutMs}ms)`
         : `openai_exception: ${String(err.message || err).slice(0, 160)}`;
-    return { itinerary: null, error: reason, model };
+    return finish({ itinerary: null, error: reason, model });
   } finally {
     clearTimeout(timer);
   }
@@ -578,7 +614,15 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
   // Total function target ~15s: skip polish if enrichment already ate the budget.
   const TOTAL_BUDGET_MS = 15000;
   const remainingMs = TOTAL_BUDGET_MS - (Date.now() - started);
-  let aiResult = { itinerary: null, error: null, model: null };
+  let aiResult = {
+    itinerary: null,
+    error: null,
+    model: null,
+    aiMs: 0,
+    polishKept: false,
+    discardReason: hasAi ? 'skipped_low_budget' : 'no_api_key',
+    aiAttempted: false,
+  };
   if (remainingMs >= 2500 && hasAi) {
     const prevTimeout = process.env.AI_TIMEOUT_MS;
     const polishBudget = Math.min(GROQ_POLISH_TIMEOUT_MS, Math.max(2000, remainingMs - 500));
@@ -590,9 +634,15 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
         itinerary: null,
         error: `ai_exception: ${String(err?.message || err).slice(0, 120)}`,
         model: null,
+        aiMs: 0,
+        polishKept: false,
+        discardReason: safeDiagReason(err?.message || err),
+        aiAttempted: true,
       };
     }
     if (!prevTimeout) delete process.env.AI_TIMEOUT_MS;
+  } else if (hasAi && remainingMs < 2500) {
+    aiResult.discardReason = 'skipped_low_budget';
   }
 
   const aiDays = aiResult?.itinerary || null;
@@ -608,8 +658,16 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
         : null;
 
   const finalDays = attachPolishIds(aiDays || itinerary);
+  const totalMs = Date.now() - started;
+  const wantDebug =
+    prefs.debug === true ||
+    prefs.debug === 1 ||
+    prefs.debug === '1' ||
+    safePrefs.debug === true ||
+    safePrefs.debug === 1 ||
+    safePrefs.debug === '1';
 
-  return {
+  const payload = {
     destination: dest,
     itinerary: attachMapStops(dest, finalDays),
     aiUsed,
@@ -617,8 +675,20 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
     aiError,
     aiModel,
     noVerifiedRouteNote: routeNote,
-    elapsedMs: Date.now() - started,
+    elapsedMs: totalMs,
   };
+
+  if (wantDebug) {
+    payload.aiDiagnostics = {
+      aiAttempted: Boolean(aiResult?.aiAttempted),
+      aiMs: Number(aiResult?.aiMs) || 0,
+      polishKept: Boolean(aiResult?.polishKept || aiUsed),
+      discardReason: aiUsed ? null : safeDiagReason(aiResult?.discardReason || aiResult?.error),
+      totalMs,
+    };
+  }
+
+  return payload;
 }
 
 export async function discoverDestinations(prefs = {}) {
