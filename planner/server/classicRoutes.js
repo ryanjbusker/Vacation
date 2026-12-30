@@ -138,6 +138,53 @@ const CLASSIC = [
   },
   {
     match: [
+      'big bend national park',
+      'big bend',
+      'big bend np',
+    ],
+    ids: ['big-bend', 'live-big-bend-national-park', 'live-big-bend'],
+    id: 'big-bend-chisos',
+    name: 'Chisos Basin day hikes',
+    activity: 'hiking',
+    lat: 29.27,
+    lon: -103.3,
+    transport: {
+      airport: 'MAF (Midland) or El Paso; drive ~3–5 hr',
+      drive: 'Drive into the park via Persimmon Gap or Study Butte / Terlingua',
+      entrance: 'Chisos Basin or Panther Junction',
+    },
+    stops: [
+      {
+        name: 'Chisos Basin trailheads',
+        kind: 'trailhead',
+        lat: 29.27,
+        lon: -103.301,
+      },
+    ],
+    sights: [
+      { name: 'Ross Maxwell Scenic Drive', lat: 29.15, lon: -103.4 },
+      { name: 'Santa Elena Canyon', lat: 29.166, lon: -103.61 },
+      { name: 'Hot Springs historic area', lat: 29.178, lon: -102.995 },
+      { name: 'Chisos Basin Road', lat: 29.27, lon: -103.3 },
+      // Near-lodge afternoon companions for short Basin hikes (not scenic drives).
+      { name: 'Chisos Basin', lat: 29.272, lon: -103.301 },
+      { name: 'Balanced Rock', lat: 29.275, lon: -103.26 },
+      { name: 'Window View Trail', lat: 29.271, lon: -103.302 },
+      { name: 'Casa Grande viewpoint', lat: 29.27, lon: -103.295 },
+      { name: 'Chisos Basin amphitheater', lat: 29.273, lon: -103.302 },
+    ],
+    dayHikes: [
+      { name: 'Lost Mine Trail', lat: 29.2747, lon: -103.287, distanceMi: 4.8, elevationFt: 1100 },
+      { name: 'Window Trail', lat: 29.27, lon: -103.305, distanceMi: 5.6, elevationFt: 1000 },
+      { name: 'South Rim via Laguna Meadow', lat: 29.27, lon: -103.3, distanceMi: 12, elevationFt: 2000 },
+      { name: 'Emory Peak', lat: 29.246, lon: -103.304, distanceMi: 10.5, elevationFt: 2500 },
+      { name: 'Santa Elena Canyon Trail', lat: 29.166, lon: -103.61, distanceMi: 1.6, elevationFt: 100 },
+      { name: 'Mule Ears Spring Trail', lat: 29.18, lon: -103.4, distanceMi: 3.8, elevationFt: 400 },
+      { name: 'Pine Canyon Trail', lat: 29.27, lon: -103.22, distanceMi: 4.0, elevationFt: 800 },
+    ],
+  },
+  {
+    match: [
       'glacier national park',
       'glacier national park u s',
       'glacier np',
@@ -742,19 +789,125 @@ const KYOTO_POINTS = {
 };
 
 /** Curated trail and nature options for cities whose open-data results are thin. */
-export function cityOutdoorGuide(placeName) {
-  if (!placeAliasMatches(placeName, 'kyoto')) return null;
-  const at = (name) => ({ lat: KYOTO_POINTS[name][0], lon: KYOTO_POINTS[name][1] });
+const ANTIGUA_POINTS = {
+  "Nelson's Dockyard": [17.007, -61.764],
+  'Shirley Heights Lookout': [17.002, -61.75],
+  "Devil's Bridge": [17.101, -61.682],
+  'Half Moon Bay': [17.05, -61.68],
+  'Darkwood Beach': [17.04, -61.89],
+  'Ffryes Beach': [17.035, -61.89],
+  'Fig Tree Drive': [17.02, -61.78],
+  'Boggy Peak (Mt Obama)': [17.04, -61.83],
+  'Signal Hill / Mt Obama': [17.04, -61.83],
+  'Fort James': [17.137, -61.863],
+  "Betty's Hope": [17.078, -61.765],
+  "St. John's Cathedral": [17.122, -61.844],
+  'English Harbour village': [17.01, -61.765],
+  'Stingray City': [17.09, -61.72],
+};
+
+/**
+ * Curated park trail seeds — always available even when OSM times out.
+ * Used by gatherPlaceFeatures + thin-enrich fallbacks.
+ */
+export function parkTrailSeeds(placeName, dest = null) {
+  const corridor = findClassicCorridor(placeName, dest);
+  if (!corridor?.dayHikes?.length) return null;
+  const trails = corridor.dayHikes
+    .filter((h) => h?.name && !/scenic.?drive/i.test(h.name || ''))
+    .map((h) => ({ ...h, source: 'park-seed', kind: 'trail' }));
+  if (!trails.length) return null;
   return {
-    hikes: [
-      { name: 'Mount Daimonji hike', distanceMi: 2.5, elevationFt: 1100, ...at('Mount Daimonji hike') },
-      { name: 'Kurama to Kibune hike', distanceMi: 4, elevationFt: 1300, ...at('Kurama to Kibune hike') },
-      { name: 'Mount Inari summit loop', distanceMi: 2.5, elevationFt: 750, ...at('Mount Inari summit loop') },
-      { name: 'Mount Hiei hike from Shugakuin', distanceMi: 8, elevationFt: 2400, ...at('Mount Hiei hike from Shugakuin') },
-    ],
-    outdoors: ['Kamo River walk', 'Kyoto Botanical Garden', 'Maruyama Park', 'Arashiyama riverside'],
-    city: ['Gion', 'Nishiki Market', 'Pontocho', 'Teramachi Shopping Street', 'Kyoto National Museum', 'Kyoto International Manga Museum', 'Kyoto City KYOCERA Museum of Art'],
+    mergeNetwork: true,
+    hikes: trails,
+    outdoors: (corridor.sights || []).map((s) => (typeof s === 'string' ? s : s.name)).filter(Boolean),
+    city: [],
+    sights: corridor.sights || [],
   };
+}
+
+/**
+ * Curated outdoor / POI seeds for known destinations.
+ * Fast pool for cold builds; `mergeNetwork: true` means still race live OSM/Wikipedia.
+ * Major parks always resolve via parkTrailSeeds so trails never depend on OSM timing.
+ */
+export function cityOutdoorGuide(placeName) {
+  const parkSeed = parkTrailSeeds(placeName);
+  if (parkSeed) return parkSeed;
+  if (placeAliasMatches(placeName, 'kyoto')) {
+    const at = (name) => ({ lat: KYOTO_POINTS[name][0], lon: KYOTO_POINTS[name][1] });
+    return {
+      mergeNetwork: false,
+      hikes: [
+        { name: 'Mount Daimonji hike', distanceMi: 2.5, elevationFt: 1100, ...at('Mount Daimonji hike') },
+        { name: 'Kurama to Kibune hike', distanceMi: 4, elevationFt: 1300, ...at('Kurama to Kibune hike') },
+        { name: 'Mount Inari summit loop', distanceMi: 2.5, elevationFt: 750, ...at('Mount Inari summit loop') },
+        { name: 'Mount Hiei hike from Shugakuin', distanceMi: 8, elevationFt: 2400, ...at('Mount Hiei hike from Shugakuin') },
+      ],
+      outdoors: ['Kamo River walk', 'Kyoto Botanical Garden', 'Maruyama Park', 'Arashiyama riverside'],
+      city: [
+        'Gion',
+        'Nishiki Market',
+        'Pontocho',
+        'Teramachi Shopping Street',
+        'Kyoto National Museum',
+        'Kyoto International Manga Museum',
+        'Kyoto City KYOCERA Museum of Art',
+      ],
+    };
+  }
+  if (
+    placeAliasMatches(placeName, 'antigua') ||
+    (/\bantigua\b/i.test(String(placeName || '')) && !/\bguatemala\b/i.test(String(placeName || '')))
+  ) {
+    const at = (name) =>
+      ANTIGUA_POINTS[name] ? { lat: ANTIGUA_POINTS[name][0], lon: ANTIGUA_POINTS[name][1] } : {};
+    return {
+      mergeNetwork: true,
+      hikes: [
+        { name: 'Boggy Peak (Mt Obama)', distanceMi: 3.2, elevationFt: 1200, ...at('Boggy Peak (Mt Obama)') },
+        { name: 'Signal Hill / Mt Obama', distanceMi: 3.2, elevationFt: 1100, ...at('Signal Hill / Mt Obama') },
+        { name: 'Shirley Heights Lookout Trail', distanceMi: 1.5, elevationFt: 400, ...at('Shirley Heights Lookout') },
+        { name: 'Fig Tree Drive rainforest walk', distanceMi: 2.0, elevationFt: 200, ...at('Fig Tree Drive') },
+      ],
+      outdoors: ["Devil's Bridge", 'Fig Tree Drive', 'Stingray City'],
+      city: ["Nelson's Dockyard", 'Shirley Heights Lookout', 'Fort James', "Betty's Hope", "St. John's Cathedral"],
+      beaches: ['Half Moon Bay', 'Darkwood Beach', 'Ffryes Beach'],
+      // Curated Explore chips — tours / food / nightlife / water so cold builds aren't empty.
+      tours: [
+        { name: 'Stingray City Antigua', kind: 'tour', ...at('Stingray City') },
+        { name: 'Catamaran cruise around Antigua', kind: 'tour', lat: 17.02, lon: -61.78 },
+        { name: 'Rainforest zipline canopy tour', kind: 'tour', lat: 17.05, lon: -61.82 },
+        { name: 'English Harbour boat tour', kind: 'tour', ...at("Nelson's Dockyard") },
+      ],
+      food: [
+        { name: "Cecilia's High Point", kind: 'food', lat: 17.08, lon: -61.85 },
+        { name: 'Papa Zouk', kind: 'food', lat: 17.12, lon: -61.85 },
+        { name: 'Sheer Rocks', kind: 'food', lat: 17.03, lon: -61.89 },
+        { name: "Catherine's Cafe", kind: 'food', ...at("Nelson's Dockyard") },
+      ],
+      nightlife: [
+        { name: 'Shirley Heights Sunday party', kind: 'nightlife', ...at('Shirley Heights Lookout') },
+        { name: 'Abracadabra nightclub', kind: 'nightlife', ...at("Nelson's Dockyard") },
+        { name: 'Caribbean Helicopters Sunset Bar', kind: 'nightlife', lat: 17.14, lon: -61.8 },
+      ],
+      water: [
+        { name: 'Jolly Harbour Marina', kind: 'water', lat: 17.07, lon: -61.89 },
+        { name: 'English Harbour marina', kind: 'water', ...at("Nelson's Dockyard") },
+        { name: 'Galley Bay reef snorkel', kind: 'water', lat: 17.116, lon: -61.89 },
+      ],
+      sights: [
+        { name: "Nelson's Dockyard", ...at("Nelson's Dockyard") },
+        { name: 'Shirley Heights Lookout', ...at('Shirley Heights Lookout') },
+        { name: "Devil's Bridge", ...at("Devil's Bridge") },
+        { name: 'Half Moon Bay', ...at('Half Moon Bay'), kind: 'beach' },
+        { name: 'Darkwood Beach', ...at('Darkwood Beach'), kind: 'beach' },
+        { name: 'Fort James', ...at('Fort James') },
+        { name: "Betty's Hope", ...at("Betty's Hope") },
+      ],
+    };
+  }
+  return null;
 }
 
 /** Named coordinates for a destination, used to place itinerary stops on the map. */
@@ -769,6 +922,12 @@ export function knownPlacePoints(placeName, dest = null) {
   }
   if (placeAliasMatches(placeName, 'kyoto')) {
     for (const [name, [lat, lon]] of Object.entries(KYOTO_POINTS)) out[name] = { lat, lon };
+  }
+  if (
+    placeAliasMatches(placeName, 'antigua') ||
+    (/\bantigua\b/i.test(String(placeName || '')) && !/\bguatemala\b/i.test(String(placeName || '')))
+  ) {
+    for (const [name, [lat, lon]] of Object.entries(ANTIGUA_POINTS)) out[name] = { lat, lon };
   }
   return out;
 }

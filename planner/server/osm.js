@@ -290,11 +290,15 @@ out tags center 120;
   node["historic"~"fort|castle|ruins|monument|archaeological_site"]["name"](${box});
   way["historic"~"fort|castle|ruins|monument|archaeological_site"]["name"](${box});
   node["leisure"~"park|marina|garden|water_park"]["name"](${box});
+  way["leisure"="marina"]["name"](${box});
   node["amenity"~"restaurant|cafe|marketplace|bar|pub|nightclub|biergarten"]["name"](${box});
-  node["shop"="boat"]["name"](${box});
+  node["shop"~"boat|travel_agency"]["name"](${box});
+  node["office"="travel_agent"]["name"](${box});
+  node["tourism"="tour"]["name"](${box});
+  node["route"="ferry"]["name"](${box});
   node["sport"~"scuba_diving|surfing|sailing"]["name"](${box});
 );
-out tags center 100;
+out tags center 120;
 `;
   try {
     const [beachData, poiData] = await Promise.all([
@@ -331,7 +335,17 @@ out tags center 100;
       if (/marina|aquarium|water_park|scuba|surfing|sailing/i.test(`${tags.leisure || ''} ${tags.tourism || ''} ${tags.sport || ''}`)) {
         kind = 'water';
       }
-      if (/\b(boat|tour|excursion)\b/i.test(`${n} ${tags.tourism || ''} ${tags.shop || ''}`)) kind = 'tour';
+      if (
+        tags.tourism === 'tour' ||
+        tags.shop === 'travel_agency' ||
+        tags.office === 'travel_agent' ||
+        tags.shop === 'boat' ||
+        /\b(boat|tour|excursion|catamaran|cruise|zip\s*line|stingray)\b/i.test(
+          `${n} ${tags.tourism || ''} ${tags.shop || ''} ${tags.office || ''}`,
+        )
+      ) {
+        kind = 'tour';
+      }
       // Historic forts/castles stay sights even if another tag raced first.
       if (/\b(fort|castle|ruins|monument|archaeological_site)\b/i.test(String(tags.historic || ''))) {
         kind = 'sight';

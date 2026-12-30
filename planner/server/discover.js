@@ -28,7 +28,7 @@ import {
   attachMapStops,
   applyBudgetTargetStays,
 } from '../src/lib/scoring.js';
-import { knownPlacePoints } from './classicRoutes.js';
+import { knownPlacePoints, cityOutdoorGuide } from './classicRoutes.js';
 import {
   groqChatJson,
   getAiStatus,
@@ -53,8 +53,13 @@ import { resolveArrivalAirport } from './airports.js';
 import { enrichDestinationLodging } from './lodging.js';
 import { applyLodgingRates } from '../src/lib/lodging.js';
 import { resolveStayAmenities } from '../src/lib/stayAmenities.js';
+import {
+  readEnrichCache,
+  writeEnrichCache,
+  stopsHash,
+} from './enrichCache.js';
 
-export { getAiStatus, slimFactsPayload, factsPayloadChars };
+export { getAiStatus, slimFactsPayload, factsPayloadChars, stopsHash };
 
 function normalizeWeights(weights = {}) {
   const entries = Object.entries(weights);
@@ -101,8 +106,14 @@ function dedupeByName(destinations) {
  * Attach real OSM/Wikipedia trails & attractions to a destination.
  */
 export async function enrichDestinationWithTrails(dest, nights = 4, prefs = {}) {
-  // Curated seeds still get trails/POIs (classic corridors + OSM) so Explore isn't empty.
-  const features = await gatherPlaceFeatures(dest);
+  // Features + lodging in parallel — biggest cold-path win without shrinking the stop pool.
+  const featureTimeoutMs = Number(prefs.featureTimeoutMs) || 5500;
+  const lodgingPromise = enrichDestinationLodging(dest, { ...prefs, nights }).catch((err) => {
+    console.warn('lodging enrich failed', err?.message || err);
+    return applyLodgingRates(dest, { budget: prefs.budget, nights });
+  });
+
+  const features = await gatherPlaceFeatures(dest, { timeoutMs: featureTimeoutMs });
   const grounded = buildGroundedRoutes(dest, features, nights);
   const ideas = buildGroundedIdeas(dest, features, grounded.routes);
 
@@ -165,15 +176,67 @@ export async function enrichDestinationWithTrails(dest, nights = 4, prefs = {}) 
       };
     }
   }
-  const attractionMeta = await enrichAttractionMedia(rawMeta, {
-    placeName: dest.name,
-    points: features.points || {},
-  });
 
-  let enriched = {
+  const [attractionMeta, lodgingBase] = await Promise.all([
+    enrichAttractionMedia(rawMeta, {
+      placeName: dest.name,
+      points: features.points || {},
+    }),
+    lodgingPromise,
+  ]);
+
+  // Merge curated day hikes / ideas with live grounded data so parks keep marquee trails
+  // (Lost Mine, Window, Highline, etc.) even when OSM returns spur roads or thin coverage.
+  const mergeRoutes = (curated = [], live = []) => {
+    const out = [];
+    const seen = new Set();
+    const push = (r) => {
+      if (!r?.name) return;
+      const key = String(r.name).toLowerCase().replace(/[^a-z0-9]+/g, '');
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      out.push(r);
+    };
+    for (const r of curated || []) push(r);
+    for (const r of live || []) push(r);
+    return out;
+  };
+  const mergeIdeaLists = (a = [], b = []) => {
+    const seen = new Set();
+    const out = [];
+    for (const n of [...(a || []), ...(b || [])]) {
+      const s = String(n || '').trim();
+      if (!s) continue;
+      const key = s.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(s);
+    }
+    return out;
+  };
+  const mergedIdeas = { ...(dest.itineraryIdeas || {}) };
+  for (const [k, list] of Object.entries(ideas.itineraryIdeas || {})) {
+    mergedIdeas[k] = mergeIdeaLists(dest.itineraryIdeas?.[k], list);
+  }
+
+  const enriched = {
+    ...lodgingBase,
     ...dest,
-    routes: grounded.routes,
-    itineraryIdeas: ideas.itineraryIdeas,
+    // Lodging fields from parallel enrich win over bare dest.
+    stayOptions: lodgingBase.stayOptions || dest.stayOptions,
+    defaultHotel: lodgingBase.defaultHotel || dest.defaultHotel,
+    lodgingNightly: lodgingBase.lodgingNightly ?? dest.lodgingNightly,
+    lodgingTiers: lodgingBase.lodgingTiers || dest.lodgingTiers,
+    lodgingMarket: lodgingBase.lodgingMarket || dest.lodgingMarket,
+    lodgingAllowance: lodgingBase.lodgingAllowance ?? dest.lodgingAllowance,
+    lodgingTopOfMarket: lodgingBase.lodgingTopOfMarket ?? dest.lodgingTopOfMarket,
+    lodgingAllInclusive: lodgingBase.lodgingAllInclusive ?? dest.lodgingAllInclusive,
+    nightlyLodging: lodgingBase.nightlyLodging ?? dest.nightlyLodging,
+    nightlyLodgingMin: lodgingBase.nightlyLodgingMin ?? dest.nightlyLodgingMin,
+    nightlyLodgingMax: lodgingBase.nightlyLodgingMax ?? dest.nightlyLodgingMax,
+    dailyFood: lodgingBase.dailyFood ?? dest.dailyFood,
+    routes: mergeRoutes(dest.routes, grounded.routes),
+    itineraryIdeas: mergedIdeas,
     dayThemes: ideas.dayThemes || null,
     placePoints: features.points || {},
     attractionMeta,
@@ -197,13 +260,6 @@ export async function enrichDestinationWithTrails(dest, nights = 4, prefs = {}) 
     noVerifiedBackpacking,
     noVerifiedRouteNote: note,
   };
-
-  try {
-    enriched = await enrichDestinationLodging(enriched, { ...prefs, nights });
-  } catch (err) {
-    console.warn('lodging enrich failed', err.message);
-    enriched = applyLodgingRates(enriched, { budget: prefs.budget, nights });
-  }
 
   return { destination: enriched, features: { ...features, attractionMeta }, noVerifiedBackpacking };
 }
@@ -513,6 +569,11 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
   }
 }
 
+/** Same enrich budget with or without AI — stop set must not depend on keys. */
+export const ENRICH_BUDGET_MS = 9000;
+/** Hard wall so Netlify never 502s; polish is optional and skipped first under pressure. */
+export const TOTAL_FUNCTION_BUDGET_MS = 15000;
+
 export async function buildGroundedItinerary(destination, prefs = {}) {
   const safePrefs = defaultPrefs(destination, prefs);
   const nights = safePrefs.nights;
@@ -520,32 +581,138 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
   let dest = destination;
   let features = null;
 
-  // Airport resolve is curated/fast — always race it so Explore/flight tips survive slow OSM.
-  const airportPromise = resolveArrivalAirport(dest, { timeoutMs: 5000 }).catch(() => null);
+  // Only resolve airport when the cached/enriched dest lacks one — avoid a 4s Wikidata wait on warm hits.
+  let airportPromise = Promise.resolve(null);
 
-  // Cap enrichment so polish AI fits inside a ~15s total function budget.
-  // Without AI keys, spend more of the budget on OSM/Wikipedia so Explore cards populate.
   const hasAi = Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY);
-  const enrichBudgetMs = hasAi ? 5000 : 22000;
-  const enrich = enrichDestinationWithTrails(dest, nights, safePrefs);
-  let timer;
-  const timed = await Promise.race([
-    enrich.then((v) => ({ ok: true, v })),
-    new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false }), enrichBudgetMs); }),
-  ]);
-  clearTimeout(timer);
-  if (timed.ok) {
-    dest = timed.v.destination;
-    features = timed.v.features;
-  } else {
-    console.warn('enrichDestinationWithTrails timed out; applying lodging rates only');
+  // Enrichment budget is identical whether AI is on — never shrink the stop pool for polish.
+  const enrichBudgetMs = Number(prefs.enrichBudgetMs) || ENRICH_BUDGET_MS;
+  let enrichCache = 'miss';
+  let enrichMs = 0;
+  const enrichStarted = Date.now();
+
+  const applySeedPool = async (baseDest) => {
+    let next = baseDest;
     try {
-      dest = await enrichDestinationLodging(dest, safePrefs);
+      next = applyBudgetTargetStays(baseDest, { ...safePrefs, nights });
     } catch {
+      next = applyLodgingRates(baseDest, { budget: safePrefs.budget, nights });
+    }
+    const seedFeatures = await gatherPlaceFeatures(baseDest, { timeoutMs: 50 });
+    next = {
+      ...next,
+      placePoints: { ...(next.placePoints || {}), ...(seedFeatures.points || {}) },
+      attractionMeta: {
+        ...(next.attractionMeta || {}),
+        ...(seedFeatures.attractionMeta || {}),
+      },
+      routes: next.routes?.length
+        ? next.routes
+        : (seedFeatures.trails || []).map((t) => ({
+            name: t.name,
+            activity: 'hiking',
+            distanceMi: t.distanceMi,
+            elevationFt: t.elevationFt,
+          })),
+      itineraryIdeas: next.itineraryIdeas || {
+        beach: (seedFeatures.attractions || []).filter((n) => /\bbeach|bay\b/i.test(n)),
+        sightseeing: seedFeatures.attractions || [],
+        outdoors: seedFeatures.attractions || [],
+        hiking: (seedFeatures.trails || []).map((t) => t.name),
+        city: seedFeatures.attractions || [],
+        backpacking: [],
+      },
+      featuresSummary: {
+        trailCount: seedFeatures.trails?.length || 0,
+        attractionCount: seedFeatures.attractions?.length || 0,
+        attractionMeta: seedFeatures.attractionMeta || {},
+        placePoints: seedFeatures.points || {},
+      },
+      arrivalAirport: next.arrivalAirport || seedFeatures.arrivalAirport || null,
+    };
+    return { destination: next, features: seedFeatures };
+  };
+
+  const cached = await readEnrichCache(dest);
+  if (cached.status === 'hit' && cached.value?.destination) {
+    dest = cached.value.destination;
+    features = cached.value.features || null;
+    enrichCache = 'hit';
+    enrichMs = Date.now() - enrichStarted;
+  } else if (cached.status === 'stale' && cached.value?.destination) {
+    // Stale-while-revalidate: serve cached stop set now; refresh in background.
+    dest = cached.value.destination;
+    features = cached.value.features || null;
+    enrichCache = 'hit';
+    enrichMs = Date.now() - enrichStarted;
+    const seed = destination;
+    Promise.resolve()
+      .then(async () => {
+        const fresh = await enrichDestinationWithTrails(seed, nights, safePrefs);
+        await writeEnrichCache(seed, {
+          destination: fresh.destination,
+          features: fresh.features,
+        });
+      })
+      .catch((err) => console.warn('enrich SWR refresh failed', err?.message || err));
+  } else {
+    const guide = cityOutdoorGuide(destination.name);
+    // Race full enrich; if it won't finish under budget, return curated seeds (do not cache
+    // the thin seed payload — Netlify often kills post-response work, so the next cold
+    // retries full enrich instead of getting stuck on seeds).
+    const enrich = enrichDestinationWithTrails(dest, nights, safePrefs);
+    let timer;
+    const timed = await Promise.race([
+      enrich.then((v) => ({ ok: true, v })),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ ok: false }), enrichBudgetMs);
+      }),
+    ]);
+    clearTimeout(timer);
+    enrichMs = Date.now() - enrichStarted;
+    if (timed.ok) {
+      dest = timed.v.destination;
+      features = timed.v.features;
+      enrichCache = 'miss';
+      await writeEnrichCache(destination, {
+        destination: dest,
+        features,
+      });
+    } else if (guide?.mergeNetwork) {
+      enrichCache = 'swr';
+      console.warn('enrich timed out; serving seed pool without caching thin payload');
       try {
-        dest = applyBudgetTargetStays(dest, { ...safePrefs, nights });
+        const seeded = await applySeedPool(destination);
+        dest = seeded.destination;
+        features = seeded.features;
+      } catch (err) {
+        console.warn('seed pool fallback failed', err?.message || err);
+        try {
+          dest = applyBudgetTargetStays(destination, { ...safePrefs, nights });
+        } catch {
+          dest = applyLodgingRates(destination, { budget: safePrefs.budget, nights });
+        }
+      }
+      // Best-effort: finish the in-flight enrich into cache if the runtime keeps the isolate alive.
+      Promise.resolve(enrich)
+        .then(async (fresh) => {
+          await writeEnrichCache(destination, {
+            destination: fresh.destination,
+            features: fresh.features,
+          });
+        })
+        .catch((err) => console.warn('enrich late write failed', err?.message || err));
+    } else {
+      enrichCache = 'timeout';
+      console.warn('enrichDestinationWithTrails timed out; lodging rates only');
+      try {
+        dest = await enrichDestinationLodging(dest, safePrefs);
       } catch {
-        dest = applyLodgingRates(dest, { budget: safePrefs.budget, nights });
+        try {
+          dest = applyBudgetTargetStays(dest, { ...safePrefs, nights });
+        } catch {
+          dest = applyLodgingRates(dest, { budget: safePrefs.budget, nights });
+        }
       }
     }
   }
@@ -553,6 +720,9 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
   if (!dest.placePoints) {
     const points = knownPlacePoints(dest.name, dest);
     if (Object.keys(points).length) dest = { ...dest, placePoints: points };
+  }
+  if (!dest.arrivalAirport) {
+    airportPromise = resolveArrivalAirport(dest, { timeoutMs: 1500 }).catch(() => null);
   }
   const fastAirport = await airportPromise;
   if (features?.arrivalAirport && !dest.arrivalAirport) {
@@ -611,9 +781,8 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
     itinerary[0] = { ...itinerary[0], tips: (itinerary[0].tips || []).filter((x) => x !== dest.noVerifiedRouteNote) };
   }
 
-  // Total function target ~15s: skip polish if enrichment already ate the budget.
-  const TOTAL_BUDGET_MS = 15000;
-  const remainingMs = TOTAL_BUDGET_MS - (Date.now() - started);
+  // Prefer skipping polish over shrinking enrichment when the clock is tight.
+  const remainingMs = TOTAL_FUNCTION_BUDGET_MS - (Date.now() - started);
   let aiResult = {
     itinerary: null,
     error: null,
@@ -657,7 +826,10 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
         ? process.env.OPENAI_MODEL || 'gpt-4o-mini'
         : null;
 
+  // Deterministic stop set (pre-polish) for diagnostics / cache comparisons.
+  const deterministicDays = attachPolishIds(itinerary);
   const finalDays = attachPolishIds(aiDays || itinerary);
+  const hash = stopsHash(deterministicDays);
   const totalMs = Date.now() - started;
   const wantDebug =
     prefs.debug === true ||
@@ -685,6 +857,9 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
       polishKept: Boolean(aiResult?.polishKept || aiUsed),
       discardReason: aiUsed ? null : safeDiagReason(aiResult?.discardReason || aiResult?.error),
       totalMs,
+      enrichMs,
+      enrichCache,
+      stopsHash: hash,
     };
   }
 

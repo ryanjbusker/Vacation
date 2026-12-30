@@ -134,7 +134,8 @@ export async function enrichDestinationLodging(dest, prefs = {}) {
       lat: dest.lat,
       lon: dest.lon,
       nameHint: `${dest.name || ''} ${dest.region || ''}`,
-      timeoutMs: 9000,
+      // Trimmed so cold enrich stays under ~12s with parallel OSM/wiki.
+      timeoutMs: 5000,
     });
   } catch {
     osmHotels = [];
@@ -151,7 +152,7 @@ export async function enrichDestinationLodging(dest, prefs = {}) {
     gasPrice: prefs.gasPrice,
   });
 
-  await enrichHotelImages(withStays.stayOptions || [], dest.name, { limit: 8 });
+  await enrichHotelImages(withStays.stayOptions || [], dest.name, { limit: 4 });
 
   return withStays;
 }

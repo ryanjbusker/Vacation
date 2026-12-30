@@ -51,6 +51,13 @@ function metersBetween(dest, a, b) {
 export function finalDedupeItinerary(itinerary, dest = null, { thresholdM = 300 } = {}) {
   const seenKeys = [];
   const seenCoords = [];
+  /** Sunset / stargaze spots: at most twice (one deliberate return). Never ×3. */
+  const sunsetCounts = new Map();
+  const SUNSET_MAX = 2;
+
+  const isSunsetish = (bare, text = '') =>
+    !/\bsunset and dinner vibe at\b/i.test(text) &&
+    /\b(sunset|stargaz|night-?sky|sotol vista)\b/i.test(`${bare} ${text}`);
 
   const isDup = (bare) => {
     const key = placeCanonicalKey(bare);
@@ -83,14 +90,43 @@ export function finalDedupeItinerary(itinerary, dest = null, { thresholdM = 300 
       const text = typeof raw === 'string' ? raw : raw?.text || '';
       if (!text) continue;
       const bare = stripItemLabel(text);
-      // Soft / non-POI lines — allow repeats across days (dinner at same resort restaurant, yoga, etc.)
+      // Soft / non-POI lines — allow repeats across days (stay dinner, yoga, nightcap).
+      // Shirley Heights "sunset and dinner vibe" stays soft (intentional resort ritual).
+      // Other sunset / stargaze spots are capped (never Sotol×3 / Swiftcurrent×3).
       const soft =
-        /^(check in|check-out|check out|depart|flight|all meals|morning yoga|transfer|arrive|nightcap|easy morning|spa or cabana|continue exploring)/i.test(
+        /^(check in|check-out|check out|depart|flight|all meals|morning yoga|transfer|arrive|nightcap|easy morning|spa or cabana|continue exploring|continue |full day:)/i.test(
           bare,
         ) ||
+        /\bfull day:/i.test(text) ||
         /\b(dinner at|lunch at|breakfast at|nightcap|yoga or fitness|pool \/ beach|all meals)\b/i.test(bare) ||
-        // Shirley Heights sunset is an intentional evening add-on after a daytime visit/hike
         /\bsunset and dinner vibe at\b/i.test(text);
+      const sunset = isSunsetish(bare, text);
+      if (sunset) {
+        let sk = placeCanonicalKey(bare) || bare.toLowerCase();
+        for (const existing of sunsetCounts.keys()) {
+          if (placesAreSame(existing, bare) || placesAreSame(existing, sk)) {
+            sk = existing;
+            break;
+          }
+        }
+        // Also treat "Swiftcurrent Lake" / "Sunset along Swiftcurrent Lake" as one spot.
+        if (sk === (placeCanonicalKey(bare) || bare.toLowerCase())) {
+          for (const existing of sunsetCounts.keys()) {
+            const a = existing.replace(/\b(sunset|along|at|stargazing|night-?sky)\b/gi, '').trim();
+            const b = bare.replace(/\b(sunset|along|at|stargazing|night-?sky)\b/gi, '').trim();
+            if (a && b && placesAreSame(a, b)) {
+              sk = existing;
+              break;
+            }
+          }
+        }
+        const n = sunsetCounts.get(sk) || 0;
+        if (n >= SUNSET_MAX) continue;
+        sunsetCounts.set(sk, n + 1);
+        mark(bare);
+        out.push(raw);
+        continue;
+      }
       if (!soft && isDup(bare)) continue;
       if (
         soft &&
@@ -117,9 +153,11 @@ export function finalDedupeItinerary(itinerary, dest = null, { thresholdM = 300 
         const text = typeof raw === 'string' ? raw : raw?.text || '';
         const bare = stripItemLabel(text).toLowerCase();
         const soft =
-          /^(check in|check-out|check out|depart|flight|all meals|morning yoga|transfer|arrive|nightcap|easy morning)/i.test(
+          /^(check in|check-out|check out|depart|flight|all meals|morning yoga|transfer|arrive|nightcap|easy morning|full day:)/i.test(
             bare,
-          ) || /\b(dinner at|lunch at|breakfast at|nightcap)\b/i.test(bare);
+          ) ||
+          /\bfull day:/i.test(bare) ||
+          /\b(dinner at|lunch at|breakfast at|nightcap)\b/i.test(bare);
         if (soft && softSeen.has(bare)) continue;
         if (soft) softSeen.add(bare);
         out.push(raw);

@@ -462,9 +462,9 @@ export function orderByNearestNeighbor(items) {
   return [...ordered, ...without];
 }
 
+/** Base chips — resort is injected only when resort amenity cards exist. */
 export const EXPLORE_CATEGORIES = [
   { id: 'all', label: 'All' },
-  { id: 'resort', label: 'At your resort' },
   { id: 'beach', label: 'Beaches' },
   { id: 'trail', label: 'Trails' },
   { id: 'sight', label: 'Sights' },
@@ -474,3 +474,44 @@ export const EXPLORE_CATEGORIES = [
   { id: 'outdoors', label: 'Outdoors' },
   { id: 'water', label: 'Water' },
 ];
+
+/**
+ * Count cards per Explore chip (same filters as renderExplorePanel).
+ * @returns {{ id: string, label: string, count: number }[]}
+ */
+export function countCardsByExploreCategory(cards = [], { includeResort = false } = {}) {
+  const list = cards || [];
+  const resortCount = list.filter((c) => c.category === 'resort' || c.resortAmenity).length;
+  const nonResort = list.filter((c) => !(c.category === 'resort' || c.resortAmenity));
+  const rows = [];
+  for (const cat of EXPLORE_CATEGORIES) {
+    if (cat.id === 'all') {
+      rows.push({ id: 'all', label: cat.label, count: list.length });
+      continue;
+    }
+    rows.push({
+      id: cat.id,
+      label: cat.label,
+      count: filterCardsByCategory(nonResort, cat.id).length,
+    });
+  }
+  if (includeResort || resortCount > 0) {
+    // Insert after All — exactly once.
+    rows.splice(1, 0, { id: 'resort', label: 'At your resort', count: resortCount });
+  }
+  return rows;
+}
+
+/**
+ * Chips to render: hide empty categories (keep All). Resort only when count > 0.
+ * Labels include counts, e.g. "Tours (6)".
+ */
+export function exploreChipModel(cards = [], { includeResort = false, hideEmpty = true } = {}) {
+  return countCardsByExploreCategory(cards, { includeResort })
+    .filter((c) => c.id === 'all' || c.count > 0 || !hideEmpty)
+    .map((c) => ({
+      ...c,
+      label: c.id === 'all' ? `${c.label} (${c.count})` : `${c.label} (${c.count})`,
+      disabled: c.id !== 'all' && c.count === 0,
+    }));
+}
