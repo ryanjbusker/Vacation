@@ -956,14 +956,14 @@ function buildExcursionDayBlocks({
     });
   }
 
-  // Seed hike-labeled draft items before anchors so hiking weights survive stay-shaping
+  // Seed only real hike-looking draft items — never promote beach draft filler to a "hike"
   if (trailHeavy || amFocus === 'hiking' || amFocus === 'backpacking') {
     for (const it of day.items || []) {
       if (picks.length >= 2) break;
       const bare = stripItemLabel(it);
       if (!bare || /check in|resort day|all meals|yoga|nightcap|dinner/i.test(bare)) continue;
-      const looksHike = /\b(trail|hike|mi,|ft gain|moderate|difficult|easy)\b/i.test(it);
-      if (!looksHike && amFocus !== 'hiking' && amFocus !== 'backpacking') continue;
+      const looksHike = /\b(trail|hike|\d+(\.\d+)?\s*mi|ft gain|summit|peak)\b/i.test(it);
+      if (!looksHike) continue;
       if (nameAlreadyUsed(usedNames, bare)) continue;
       markUsedName(usedNames, bare);
       const distMatch = String(it).match(/([\d.]+)\s*mi/i);
@@ -981,15 +981,29 @@ function buildExcursionDayBlocks({
     }
   }
 
-  // Morning focus pick (when not already filled by a hike)
-  if (picks.length < 1 || (amFocus !== 'hiking' && !picks.some((p) => p.slot === 'morning'))) {
+  // Morning focus pick — always fill a hiking morning from the trail catalog when needed
+  const needMorningHike = amFocus === 'hiking' || amFocus === 'backpacking';
+  if (!picks.some((p) => p.slot === 'morning' && (p.isHike || !needMorningHike))) {
     const morningPick = nearbyExcursionIdeas(dest, hotel, {
       limit: 1,
       used: usedNames,
       weights: w,
       preferKinds: preferKindsForFocus(amFocus, w),
     })[0];
-    if (morningPick) picks.push({ ...morningPick, slot: 'morning' });
+    if (morningPick) {
+      if (needMorningHike && !morningPick.isHike) {
+        // Prefer a real trail over a mismatched first hit
+        const hike = nearbyExcursionIdeas(dest, hotel, {
+          limit: 1,
+          used: usedNames,
+          weights: w,
+          preferKinds: ['hiking', 'trail'],
+        })[0];
+        picks.push({ ...(hike || morningPick), slot: 'morning' });
+      } else {
+        picks.push({ ...morningPick, slot: 'morning' });
+      }
+    }
   }
 
   if (preferAnchors && amFocus !== 'hiking' && pmFocus !== 'hiking' && (w.sightseeing || 0) + (w.city || 0) >= 12) {

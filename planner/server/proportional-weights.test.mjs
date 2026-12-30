@@ -248,11 +248,28 @@ function departureHasLongHike(itinerary) {
   const hasSignal = /signal hill/i.test(blob);
   assert.ok(!(hasMount && hasSignal), `Mt Obama listed under two names: ${blob.slice(0, 400)}`);
 
+  // ≥15% hiking still gets a mid-trip trail morning (not only when hiking dominates)
+  const mixedB = buildItinerary(dest, {
+    nights: 5,
+    budget: 8000,
+    occasion: 'honeymoon',
+    weights: { sightseeing: 40, city: 20, beach: 20, hiking: 15, outdoors: 5, backpacking: 0 },
+    selectedHotel: hotel,
+    resortBalance: 'balanced',
+  });
+  const mixedHikes = hikeBlocks(mixedB);
+  assert.ok(
+    mixedHikes.total >= 1,
+    `hiking 15% needs a mid-trip hike block, got ${mixedHikes.total}: ${planTitles(mixedB).join(' | ')}`,
+  );
+  assert.ok(!departureHasLongHike(mixedB), '15% hiking must not land only on departure');
+
   console.log('ok: Gray Antigua mixed weights', {
     titles: planTitles(asPct),
     hike: h,
     beachOrResort: beachN,
     obamaHits,
+    mixedB: planTitles(mixedB),
   });
 }
 
