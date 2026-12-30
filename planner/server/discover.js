@@ -46,6 +46,8 @@ import { DEFAULT_HOME, withinMaxDriveHours } from '../src/lib/drive.js';
 import { dedupeByProximity } from '../src/lib/explore.js';
 import { enrichAttractionMedia } from './poiMedia.js';
 import { resolveArrivalAirport } from './airports.js';
+import { enrichDestinationLodging } from './lodging.js';
+import { applyLodgingRates } from '../src/lib/lodging.js';
 
 export { getAiStatus };
 
@@ -93,10 +95,12 @@ function dedupeByName(destinations) {
 /**
  * Attach real OSM/Wikipedia trails & attractions to a destination.
  */
-export async function enrichDestinationWithTrails(dest, nights = 4) {
+export async function enrichDestinationWithTrails(dest, nights = 4, prefs = {}) {
   if (!dest?.live) {
+    // Still attach budget-aware lodging rates + catalog stays for curated places.
+    const withStay = await enrichDestinationLodging(dest, { ...prefs, nights });
     return {
-      destination: dest,
+      destination: withStay,
       features: null,
       noVerifiedBackpacking: false,
     };
@@ -135,7 +139,7 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
     points: features.points || {},
   });
 
-  const enriched = {
+  let enriched = {
     ...dest,
     routes: grounded.routes,
     itineraryIdeas: ideas.itineraryIdeas,
@@ -151,8 +155,9 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
       trailCount: features.trails.length,
       campCount: features.camps.length,
       attractionCount: features.attractions.length,
-      trailNames: features.trails.slice(0, 8).map((t) => t.name),
-      attractionNames: features.attractions.slice(0, 8),
+      beachCount: Object.values(attractionMeta).filter((v) => v?.kind === 'beach').length,
+      trailNames: features.trails.slice(0, 12).map((t) => t.name),
+      attractionNames: features.attractions.slice(0, 12),
       dayThemes: ideas.dayThemes || null,
       placePoints: features.points || {},
       arrivalAirport: features.arrivalAirport || null,
@@ -161,6 +166,13 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
     noVerifiedBackpacking,
     noVerifiedRouteNote: note,
   };
+
+  try {
+    enriched = await enrichDestinationLodging(enriched, { ...prefs, nights });
+  } catch (err) {
+    console.warn('lodging enrich failed', err.message);
+    enriched = applyLodgingRates(enriched, { budget: prefs.budget, nights });
+  }
 
   return { destination: enriched, features: { ...features, attractionMeta }, noVerifiedBackpacking };
 }
@@ -547,7 +559,7 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
     // Without AI keys, spend more of the budget on OSM/Wikipedia so Explore cards populate.
     const hasAi = Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY);
     const enrichBudgetMs = hasAi ? 12000 : 22000;
-    const enrich = enrichDestinationWithTrails(dest, nights);
+    const enrich = enrichDestinationWithTrails(dest, nights, safePrefs);
     let timer;
     const timed = await Promise.race([
       enrich.then((v) => ({ ok: true, v })),
@@ -558,7 +570,18 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
       dest = timed.v.destination;
       features = timed.v.features;
     } else {
-      console.warn('enrichDestinationWithTrails timed out; using destination as-is');
+      console.warn('enrichDestinationWithTrails timed out; applying lodging rates only');
+      try {
+        dest = await enrichDestinationLodging(dest, safePrefs);
+      } catch {
+        dest = applyLodgingRates(dest, { budget: safePrefs.budget, nights });
+      }
+    }
+  } else {
+    try {
+      dest = await enrichDestinationLodging(dest, safePrefs);
+    } catch {
+      dest = applyLodgingRates(dest, { budget: safePrefs.budget, nights });
     }
   }
 

@@ -120,7 +120,7 @@ export function categoriesFromWeights(weights = {}) {
     cats.add('beach');
     cats.add('water');
   }
-  if ((w.hiking || 0) >= 15 || (w.outdoors || 0) >= 20) {
+  if ((w.hiking || 0) >= 10 || (w.outdoors || 0) >= 15 || (w.backpacking || 0) >= 10) {
     cats.add('trail');
     cats.add('outdoors');
   }

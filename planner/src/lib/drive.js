@@ -213,10 +213,23 @@ export function estimateDriveTripCost(dest, nights, opts = {}) {
   });
   const overnight = overnightStopsForHours(oneWay.durationHours);
   const overnightLodging = overnight.nights * 2 * (opts.overnightNightly || 110);
-  const lodging = (Number(dest.nightlyLodging) || 0) * Math.max(1, Number(nights) || 1);
-  const days = Math.max(1, Number(nights) || 1) + 1;
-  const food = (Number(dest.dailyFood) || 0) * days;
-  const activities = (Number(dest.dailyActivities) || 0) * Math.max(1, Number(nights) || 1);
+  const nightsSafe = Math.max(1, Number(nights) || 1);
+  const lodgingNightly =
+    opts.lodgingNightly != null
+      ? Number(opts.lodgingNightly)
+      : opts.selectedHotel?.nightly != null
+        ? Number(opts.selectedHotel.nightly)
+        : Number(dest.nightlyLodging) || 0;
+  const allInclusive = Boolean(opts.allInclusive || opts.selectedHotel?.allInclusive || dest.lodgingAllInclusive);
+  const foodDaily = allInclusive
+    ? 0
+    : opts.foodDaily != null
+      ? Number(opts.foodDaily)
+      : Number(dest.dailyFood) || 0;
+  const lodging = lodgingNightly * nightsSafe;
+  const days = nightsSafe + 1;
+  const food = foodDaily * days;
+  const activities = (Number(dest.dailyActivities) || 0) * nightsSafe;
   const localTransport = Number(dest.transportIn) || 0;
   const total = lodging + food + activities + localTransport + fuel.fuelCost + overnightLodging;
 
@@ -233,14 +246,20 @@ export function estimateDriveTripCost(dest, nights, opts = {}) {
     overnightStops: overnight.stops,
     overnightLodging,
     lodging,
+    lodgingNightly,
+    lodgingNights: nightsSafe,
+    lodgingHotel: opts.selectedHotel?.name || null,
+    lodgingAllInclusive: allInclusive,
     food,
+    foodDaily,
+    foodDays: days,
     activities,
     transport: localTransport,
     localTransport,
     flights: 0,
     driveFuel: fuel.fuelCost,
     total,
-    perNight: Math.round(total / Math.max(1, Number(nights) || 1)),
+    perNight: Math.round(total / nightsSafe),
     days,
     isEstimate: true,
     notDrivable: false,

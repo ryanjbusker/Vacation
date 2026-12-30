@@ -257,6 +257,20 @@ export function estimateTripCost(dest, nights, opts = {}) {
   const nightsSafe = Math.max(1, Number(nights) || 1);
   const travelMode = opts.travelMode || 'fly';
   const home = opts.home || DEFAULT_HOME;
+  const lodgingNightly =
+    opts.lodgingNightly != null
+      ? Number(opts.lodgingNightly)
+      : opts.selectedHotel?.nightly != null
+        ? Number(opts.selectedHotel.nightly)
+        : Number(dest.nightlyLodging) || 0;
+  const allInclusive = Boolean(
+    opts.selectedHotel?.allInclusive || dest.lodgingAllInclusive || opts.allInclusive,
+  );
+  const foodDaily = allInclusive
+    ? 0
+    : opts.foodDaily != null
+      ? Number(opts.foodDaily)
+      : Number(dest.dailyFood) || 0;
 
   if (travelMode === 'drive') {
     const check = isNotDrivable(dest, home);
@@ -284,12 +298,16 @@ export function estimateTripCost(dest, nights, opts = {}) {
       route,
       mpg: opts.mpg ?? DEFAULT_MPG,
       gasPrice: opts.gasPrice ?? DEFAULT_GAS_PRICE,
+      lodgingNightly,
+      foodDaily,
+      allInclusive,
+      selectedHotel: opts.selectedHotel || null,
     });
   }
 
   const days = tripDayCount(nightsSafe);
-  const lodging = (Number(dest.nightlyLodging) || 0) * nightsSafe;
-  const food = (Number(dest.dailyFood) || 0) * days;
+  const lodging = lodgingNightly * nightsSafe;
+  const food = foodDaily * days;
   const activities = (Number(dest.dailyActivities) || 0) * nightsSafe;
   const localTransport = Number(dest.transportIn) || 0;
   const homeAirport =
@@ -342,8 +360,16 @@ export function estimateTripCost(dest, nights, opts = {}) {
 
   return {
     lodging,
+    lodgingNightly,
+    lodgingNights: nightsSafe,
+    lodgingHotel: opts.selectedHotel?.name || dest.selectedHotelName || null,
+    lodgingTier: dest.lodgingTier || opts.lodgingTier || null,
+    lodgingAllInclusive: allInclusive,
     food,
+    foodDaily,
+    foodDays: days,
     activities,
+    activitiesNightly: Number(dest.dailyActivities) || 0,
     transport: localTransport,
     localTransport,
     flights: flight.flights,
