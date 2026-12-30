@@ -542,8 +542,8 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
   if (!key) return { itinerary: null, error: null, model: null };
 
   const useGroq = Boolean(process.env.GROQ_API_KEY);
-  // Stay under Netlify function budgets; fast model + compact prompt target <12s.
-  const aiTimeoutMs = Number(process.env.AI_TIMEOUT_MS) || 10000;
+  // Stay under Netlify function budgets; fast model first + compact prompt target <16s.
+  const aiTimeoutMs = Number(process.env.AI_TIMEOUT_MS) || 14000;
   const facts = buildAiFacts(dest, prefs, baseItinerary, features);
   // Primary call already uses the compact payload (was retry-only before).
   const compact = slimFactsPayload(facts);
@@ -573,7 +573,7 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       messages,
       simplifiedMessages,
       timeoutMs: aiTimeoutMs,
-      maxTokens: Number(process.env.AI_MAX_TOKENS) || 2200,
+      maxTokens: Number(process.env.AI_MAX_TOKENS) || 1600,
     });
     if (!result.ok) {
       return {
@@ -748,9 +748,9 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
     };
   }
 
-  const remainingMs = Math.max(3000, 20000 - (Date.now() - started));
+  const remainingMs = Math.max(4000, 26000 - (Date.now() - started));
   const prevTimeout = process.env.AI_TIMEOUT_MS;
-  if (!prevTimeout) process.env.AI_TIMEOUT_MS = String(Math.min(10000, remainingMs));
+  if (!prevTimeout) process.env.AI_TIMEOUT_MS = String(Math.min(14000, remainingMs));
 
   const wantsTrek = (safePrefs.weights.backpacking || 0) >= 15;
   const routeNote = wantsTrek ? dest.noVerifiedRouteNote || null : null;
