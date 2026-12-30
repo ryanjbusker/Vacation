@@ -827,13 +827,21 @@ export function attachMapStops(dest, itinerary) {
       push({ name: day.segment.end, lat: day.segment.lat, lon: day.segment.lon });
     } else {
       if (day.route?.lat != null) push({ name: day.route.name, lat: day.route.lat, lon: day.route.lon });
-      for (const item of day.items || []) {
-        if (/^(getting|trailhead transport)/i.test(String(item))) continue;
+      const texts = [
+        ...(day.items || []),
+        ...['morning', 'afternoon', 'evening'].flatMap((slot) =>
+          (day.blocks?.[slot] || []).map((e) => (typeof e === 'string' ? e : e?.text || '')),
+        ),
+      ];
+      for (const item of texts) {
+        if (/^(getting|trailhead transport|check in|check out|depart|nightcap|all meals)/i.test(String(item))) {
+          continue;
+        }
         const key = attractionKey(item);
         const exact = points.get(key);
         if (exact) push(exact);
         else {
-          const hit = entries.find(([k]) => key.includes(k));
+          const hit = entries.find(([k]) => key.includes(k) || k.includes(key.slice(0, 12)));
           if (hit) push(hit[1]);
         }
       }

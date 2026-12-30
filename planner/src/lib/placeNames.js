@@ -7,7 +7,7 @@
 export const PLACE_ALIAS_GROUPS = [
   ['nelsons dockyard', 'antigua naval dockyard', 'naval dockyard and related', 'english harbour dockyard'],
   ['shirley heights lookout', 'shirley heights'],
-  ['half moon bay', 'mill reef half moon bay', 'mill reef–half moon bay', 'mill reef-half moon bay'],
+  ['half moon bay', 'half moon bay beach', 'mill reef half moon bay', 'mill reef–half moon bay', 'mill reef-half moon bay'],
   ['devils bridge', 'devil bridge'],
   ['stingray city', 'sting ray city'],
 ];

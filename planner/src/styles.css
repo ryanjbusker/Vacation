@@ -939,6 +939,40 @@ button {
   line-height: 1.5;
 }
 
+.day-blocks {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.day-block-label {
+  margin: 0 0 0.35rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--sea-deep);
+}
+
+.day-block ul {
+  margin: 0;
+}
+
+.block-meta {
+  display: inline;
+  font-size: 0.82em;
+  color: var(--muted);
+}
+
+.day-block-morning .day-block-label {
+  color: #8a5a12;
+}
+.day-block-afternoon .day-block-label {
+  color: var(--sea-deep);
+}
+.day-block-evening .day-block-label {
+  color: #6b3a5c;
+}
+
 .route-box {
   margin-top: 0.85rem;
   padding: 0.85rem 1rem;

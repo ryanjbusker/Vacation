@@ -5,6 +5,15 @@
  */
 
 import { driveHaversineMi } from './drive.js';
+import { placeCanonicalKey, placesAreSame } from './placeNames.js';
+import {
+  blockEntry,
+  ensureItineraryBlocks,
+  finalDedupeItinerary,
+  flattenBlocksToItems,
+  formatBlockEntry,
+  stripItemLabel,
+} from './itineraryRefine.js';
 
 function tripDayCount(nights) {
   return Math.max(1, Number(nights) || 1) + 1;
@@ -318,7 +327,8 @@ export function isResortStay(hotel, amenities = null) {
 
 /**
  * How many mid-trip "Resort day" blocks to schedule.
- * Scales with occasion, beach weight, and optional UI balance.
+ * Balanced 5-night trips: at most 2 resort days so ~3 days stay off-property.
+ * more_resort / more_explore shift that balance.
  */
 export function countResortDays({
   nights = 4,
@@ -336,55 +346,135 @@ export function countResortDays({
   const beach = w.beach || 0;
 
   let n = 0;
-  if (occasion === 'honeymoon' && beach >= 25) n = Math.max(2, Math.ceil(mid * 0.5));
-  else if (occasion === 'honeymoon') n = Math.max(1, Math.round(mid * 0.4));
-  else if (beach >= 40) n = Math.max(2, Math.ceil(mid * 0.5));
-  else if (beach >= 25) n = Math.max(1, Math.round(mid * 0.4));
+  if (occasion === 'honeymoon' && beach >= 25) n = Math.max(1, Math.round(mid * 0.35));
+  else if (occasion === 'honeymoon') n = Math.max(1, Math.round(mid * 0.3));
+  else if (beach >= 40) n = Math.max(1, Math.round(mid * 0.35));
+  else if (beach >= 25) n = Math.max(1, Math.round(mid * 0.3));
   else if (beach >= 15) n = Math.max(1, Math.round(mid * 0.25));
-  else n = mid >= 3 ? 1 : 0;
+  else n = mid >= 4 ? 1 : 0;
 
-  if (resortBalance === 'more_resort') n = Math.min(mid, n + 1);
-  if (resortBalance === 'more_explore') n = Math.max(0, n - 1);
-
-  // Honeymoon + high beach: never drop below 2 when mid days allow
-  if (occasion === 'honeymoon' && beach >= 30 && mid >= 2) n = Math.max(2, n);
+  if (resortBalance === 'more_resort') {
+    // Up to 3 resort days on a 5-night trip; still leave room to explore
+    n = Math.min(mid, Math.max(n + 1, nights <= 5 ? 2 : n + 1));
+    if (nights <= 5) n = Math.min(2, Math.max(2, n));
+  } else if (resortBalance === 'more_explore') {
+    n = Math.max(0, Math.min(1, n - 1));
+    if (beach < 40) n = 0;
+  } else {
+    // Balanced: prefer ~3 off-property days on a 5-night trip → about 1 resort day (cap 2)
+    const excursionTarget = nights <= 5 ? 3 : Math.max(2, mid - 2);
+    const fromTarget = Math.max(0, mid - excursionTarget);
+    n = Math.min(nights <= 5 ? 2 : 3, Math.max(fromTarget, Math.min(n, 2)));
+    if (occasion === 'honeymoon' && beach >= 25) n = Math.max(1, n);
+  }
 
   return Math.min(mid, n);
 }
 
-function amenityItems(pack, { count = 4, used = new Set() } = {}) {
-  const out = [];
-  for (const a of pack.amenities || []) {
-    if (out.length >= count) break;
-    if (used.has(a.id)) continue;
-    used.add(a.id);
-    out.push(a.label);
-  }
-  return out;
+/** Destination must-see anchors that should survive beach-heavy weights. */
+const DEST_ANCHORS = [
+  {
+    match: /antigua/i,
+    /** Always keep these unless sightseeing weight is near zero. */
+    must: [
+      { name: "Nelson's Dockyard", kind: 'sightseeing', pairWith: 'Shirley Heights Lookout' },
+      { name: 'Shirley Heights Lookout', kind: 'sightseeing', evening: true },
+    ],
+    /** Preferred excursion fillers (used by preferAnchors after musts). */
+    anchors: [
+      { name: "Nelson's Dockyard", kind: 'sightseeing', pairWith: 'Shirley Heights Lookout' },
+      { name: 'Shirley Heights Lookout', kind: 'sightseeing', evening: true },
+      { name: "Devil's Bridge", kind: 'outdoors', pairWith: 'Half Moon Bay' },
+      { name: 'Stingray City', kind: 'tour' },
+    ],
+  },
+];
+
+const ANTIGUA_EVENINGS = [
+  "Catherine's Cafe",
+  'Sheer Rocks',
+  "Cecilia's High Point",
+  'Shirley Heights Lookout',
+  'Cove Restaurant',
+  'Sea Grape Restaurant',
+  'Gauguin Restaurant',
+];
+
+function destAnchorPack(dest) {
+  const blob = `${dest?.name || ''} ${dest?.region || ''} ${dest?.country || ''}`;
+  return DEST_ANCHORS.find((d) => d.match.test(blob)) || null;
 }
 
-function nearbyExcursionIdeas(dest, hotel, { limit = 3, used = new Set() } = {}) {
+function amenityByCategory(pack, categories, used = new Set()) {
+  for (const a of pack.amenities || []) {
+    if (used.has(a.id)) continue;
+    if (categories.includes(a.category)) {
+      used.add(a.id);
+      return a;
+    }
+  }
+  return null;
+}
+
+function travelNoteFor(dest, hotel, placeName) {
+  const origin = { lat: hotel?.lat ?? dest?.lat, lon: hotel?.lon ?? dest?.lon };
+  const pt = dest?.placePoints?.[placeName] || dest?.attractionMeta?.[placeName];
+  if (origin.lat == null || pt?.lat == null) {
+    return hotel?.name ? `from ${hotel.name}` : null;
+  }
+  const mi = driveHaversineMi(origin, pt);
+  if (mi == null) return hotel?.name ? `from ${hotel.name}` : null;
+  const dist = mi < 10 ? `${mi.toFixed(1)} mi` : `${Math.round(mi)} mi`;
+  return `${dist} from ${hotel?.name || 'your stay'}`;
+}
+
+function markUsedName(used, name) {
+  const bare = stripItemLabel(name);
+  const key = placeCanonicalKey(bare) || bare.toLowerCase();
+  if (key) used.add(key);
+  used.add(bare.toLowerCase());
+}
+
+function nameAlreadyUsed(used, name) {
+  const bare = stripItemLabel(name);
+  const key = placeCanonicalKey(bare) || bare.toLowerCase();
+  if (key && used.has(key)) return true;
+  if (used.has(bare.toLowerCase())) return true;
+  for (const u of used) {
+    if (placesAreSame(u, bare)) return true;
+  }
+  return false;
+}
+
+/**
+ * Collect unique nearby excursion POIs. Dedupes by canonical name while building
+ * the candidate list (root cause of Half Moon Bay ×3 was duplicate candidates).
+ */
+export function nearbyExcursionIdeas(dest, hotel, { limit = 3, used = new Set() } = {}) {
   const origin = {
     lat: hotel?.lat ?? dest?.lat,
     lon: hotel?.lon ?? dest?.lon,
   };
   const candidates = [];
+  const seenCand = new Set();
+
   const push = (name, kind) => {
-    if (!name || used.has(name.toLowerCase())) return;
-    const pt = dest.placePoints?.[name] || dest.attractionMeta?.[name];
-    const lat = pt?.lat ?? null;
-    const lon = pt?.lon ?? null;
+    if (!name) return;
+    const bare = stripItemLabel(name);
+    if (nameAlreadyUsed(used, bare) || nameAlreadyUsed(seenCand, bare)) return;
+    markUsedName(seenCand, bare);
+    const pt = dest.placePoints?.[bare] || dest.attractionMeta?.[bare];
     let mi = null;
-    if (origin.lat != null && lat != null) {
-      mi = driveHaversineMi(origin, { lat, lon });
+    if (origin.lat != null && pt?.lat != null) {
+      mi = driveHaversineMi(origin, { lat: pt.lat, lon: pt.lon });
     }
-    candidates.push({ name, kind, mi: mi ?? 999 });
+    candidates.push({ name: bare, kind, mi: mi ?? 999 });
   };
 
   for (const [name, p] of Object.entries(dest.attractionMeta || {})) {
     push(name, p.kind || p.category || 'sight');
   }
-  for (const key of ['beach', 'sightseeing', 'outdoors', 'city']) {
+  for (const key of ['sightseeing', 'outdoors', 'beach', 'city', 'tour']) {
     for (const name of dest.itineraryIdeas?.[key] || []) push(name, key);
   }
   for (const name of dest.highlights || []) push(name, 'sight');
@@ -393,38 +483,190 @@ function nearbyExcursionIdeas(dest, hotel, { limit = 3, used = new Set() } = {})
   const out = [];
   for (const c of candidates) {
     if (out.length >= limit) break;
-    // Prefer beaches/sights near the resort; skip pure food/nightlife for excursions
     if (/food|nightlife/.test(String(c.kind))) continue;
-    used.add(c.name.toLowerCase());
-    const drive =
-      c.mi != null && c.mi < 900
-        ? ` (~${c.mi < 10 ? c.mi.toFixed(1) : Math.round(c.mi)} mi from ${hotel?.name || 'your stay'})`
-        : ` (from ${hotel?.name || 'your stay'})`;
-    out.push(`${c.name}${drive}`);
+    if (nameAlreadyUsed(used, c.name)) continue;
+    markUsedName(used, c.name);
+    out.push({
+      name: c.name,
+      kind: c.kind,
+      mi: c.mi,
+      travelNote: travelNoteFor(dest, hotel, c.name),
+    });
   }
   return out;
 }
 
-function buildResortDay({ dayNum, totalDays, hotel, pack, usedAmenities, dest }) {
-  const items = amenityItems(pack, { count: 4, used: usedAmenities });
-  if (pack.allInclusiveTypical || hotel?.allInclusive) {
-    items.push(`All meals at ${hotel.name} (included in your stay)`);
-  } else if (pack.restaurants?.[0]) {
-    items.push(`Dinner at ${pack.restaurants[0]}`);
+function pickAnchorExcursions(dest, used, limit = 2) {
+  const pack = destAnchorPack(dest);
+  if (!pack) return [];
+  const out = [];
+  for (const a of pack.anchors) {
+    if (out.length >= limit) break;
+    if (nameAlreadyUsed(used, a.name)) continue;
+    markUsedName(used, a.name);
+    out.push(a);
+    if (a.pairWith && !nameAlreadyUsed(used, a.pairWith) && out.length < limit) {
+      markUsedName(used, a.pairWith);
+      // Keep pair as a daytime stop (evening flag is only for dedicated sunset anchors).
+      out.push({ name: a.pairWith, kind: 'sightseeing' });
+    }
   }
-  const tips = [
-    `Base the day at ${hotel.name}${hotel.area ? ` (${hotel.area})` : ''}.`,
-    hotel?.allInclusive || pack.allInclusiveTypical
-      ? 'All-inclusive: meals and many activities are on property — food cost stays $0.'
-      : 'Keep an open afternoon for pool or spa time.',
+  return out;
+}
+
+/** Force must-see anchors onto the trip when beach weight crowded them out. */
+function ensureDestinationAnchors(out, dest, hotel, pack, prefs = {}) {
+  const anchors = destAnchorPack(dest);
+  if (!anchors || !hotel) return out;
+  const w = normalizeWeights(prefs.weights || {});
+  // Don't force historic sights when sightseeing weight is near zero
+  if ((w.sightseeing || 0) < 5 && (w.city || 0) < 5) return out;
+
+  const blob = out.map((d) => (d.items || []).join(' ')).join(' | ');
+  const mustList = anchors.must || anchors.anchors.slice(0, 2);
+  const missing = mustList.filter((a) => {
+    if (new RegExp(a.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(blob)) return false;
+    const key = placeCanonicalKey(a.name);
+    return !key || !placeCanonicalKey(blob).includes(key);
+  });
+  if (!missing.length) return out;
+
+  // Prefer a mid-trip excursion day that is not already a strong must-see day.
+  let target = out.findIndex(
+    (d, i) =>
+      !d.resortDay &&
+      i > 0 &&
+      i < out.length - 1 &&
+      !/dockyard|shirley|nelson/i.test(`${d.title} ${(d.items || []).join(' ')}`),
+  );
+  if (target < 0) {
+    target = out.findIndex((d, i) => !d.resortDay && i > 0 && i < out.length - 1);
+  }
+  if (target < 0) return out;
+
+  const day = out[target];
+  const inject = missing.slice(0, 2);
+  const morning = inject[0]
+    ? [blockEntry(inject[0].name, { durationHours: 2.5, travelNote: travelNoteFor(dest, hotel, inject[0].name) })]
+    : day.blocks?.morning || [];
+  const afternoon = inject[1]
+    ? [blockEntry(inject[1].name, { durationHours: 2.5, travelNote: travelNoteFor(dest, hotel, inject[1].name) })]
+    : inject[0]
+      ? [
+          blockEntry(`Continue around ${inject[0].name}`, {
+            durationHours: 2,
+            travelNote: travelNoteFor(dest, hotel, inject[0].name),
+          }),
+        ]
+      : day.blocks?.afternoon || [];
+  const evening = day.blocks?.evening?.length
+    ? day.blocks.evening
+    : [
+        eveningForStay(hotel, pack, dest, new Set(), {
+          preferShirley: inject.some((x) => /shirley|dockyard/i.test(x.name)),
+        }),
+      ];
+  const blocks = { morning, afternoon, evening };
+  out[target] = {
+    ...day,
+    title: inject.map((x) => x.name).join(' + '),
+    focus: 'sightseeing',
+    blocks,
+    items: flattenBlocksToItems(blocks).map(formatBlockEntry),
+  };
+  return out;
+}
+
+function eveningForStay(hotel, pack, dest, usedNames, { preferShirley = false } = {}) {
+  if (preferShirley && !nameAlreadyUsed(usedNames, 'Shirley Heights Lookout')) {
+    markUsedName(usedNames, 'Shirley Heights Lookout');
+    return blockEntry('Sunset and dinner vibe at Shirley Heights Lookout', {
+      durationHours: 2.5,
+      travelNote: travelNoteFor(dest, hotel, 'Shirley Heights Lookout'),
+    });
+  }
+  const restaurant =
+    (pack.restaurants || []).find((r) => !nameAlreadyUsed(usedNames, r)) ||
+    ANTIGUA_EVENINGS.find((r) => !nameAlreadyUsed(usedNames, r) && destAnchorPack(dest));
+  if (restaurant) {
+    markUsedName(usedNames, restaurant);
+    return blockEntry(`Dinner at ${restaurant}`, {
+      durationHours: 2,
+      travelNote: /shirley|sheer rocks|catherine|cecilia/i.test(restaurant)
+        ? travelNoteFor(dest, hotel, restaurant)
+        : `at ${hotel.name}`,
+    });
+  }
+  const sunset = amenityByCategory(pack, ['nightlife', 'food'], new Set());
+  if (sunset) {
+    return blockEntry(sunset.label, { durationHours: sunset.durationHours || 1.5 });
+  }
+  return blockEntry(`Sunset dinner at ${hotel.name}`, { durationHours: 2 });
+}
+
+function buildResortDayBlocks({ dayNum, hotel, pack, usedAmenities, dest }) {
+  const morningA =
+    amenityByCategory(pack, ['water', 'beach'], usedAmenities) ||
+    amenityByCategory(pack, ['relax'], usedAmenities);
+  const morningB = amenityByCategory(pack, ['relax', 'outdoors'], usedAmenities);
+  const afternoonA =
+    amenityByCategory(pack, ['spa', 'relax'], usedAmenities) ||
+    amenityByCategory(pack, ['beach'], usedAmenities);
+  const afternoonB = amenityByCategory(pack, ['beach', 'water', 'outdoors'], usedAmenities);
+
+  const morning = [];
+  if (morningA) {
+    morning.push(blockEntry(morningA.label, { durationHours: morningA.durationHours || 2, travelNote: 'on property' }));
+  } else {
+    morning.push(blockEntry(`Morning snorkel or kayak from ${hotel.name}`, { durationHours: 2, travelNote: 'on property' }));
+  }
+  if (morningB && morning.length < 2) {
+    morning.push(blockEntry(morningB.label, { durationHours: morningB.durationHours || 1, travelNote: 'on property' }));
+  }
+
+  const afternoon = [];
+  if (afternoonA) {
+    afternoon.push(
+      blockEntry(afternoonA.label, { durationHours: afternoonA.durationHours || 2, travelNote: 'on property' }),
+    );
+  } else {
+    afternoon.push(blockEntry(`Spa or cabana / pool time at ${hotel.name}`, { durationHours: 2.5, travelNote: 'on property' }));
+  }
+  if (afternoonB && afternoon.length < 2) {
+    afternoon.push(
+      blockEntry(afternoonB.label, { durationHours: afternoonB.durationHours || 1.5, travelNote: 'on property' }),
+    );
+  }
+
+  // Rotate restaurants across resort days when the property lists more than one.
+  const diningOptions = pack.restaurants?.length
+    ? pack.restaurants
+    : [`${hotel.name} restaurant`];
+  const dinnerName = diningOptions[(dayNum - 1) % diningOptions.length];
+  const evening = [
+    blockEntry(
+      pack.allInclusiveTypical || hotel?.allInclusive
+        ? `Dinner at ${dinnerName} (included)`
+        : `Dinner at ${dinnerName}`,
+      { durationHours: 2, travelNote: 'on property' },
+    ),
+    blockEntry(`Nightcap or beach sunset at ${hotel.name}`, { durationHours: 1, travelNote: 'on property' }),
   ];
-  if (pack.sourceUrl) tips.push(`Amenities based on public resort info.`);
+
+  const blocks = { morning, afternoon, evening };
+  const tips = [
+    `Full resort day at ${hotel.name}${hotel.area ? ` (${hotel.area})` : ''}.`,
+    hotel?.allInclusive || pack.allInclusiveTypical
+      ? 'All-inclusive: meals and many activities stay on property.'
+      : 'Keep the afternoon unhurried — spa, cabana, or pool.',
+  ];
 
   return {
     day: dayNum,
-    title: dayNum === 1 ? `Arrive & settle at ${hotel.name}` : `Resort day at ${hotel.name}`,
+    title: `Resort day at ${hotel.name}`,
     focus: 'resort',
-    items: items.slice(0, 5),
+    blocks,
+    items: flattenBlocksToItems(blocks).map(formatBlockEntry),
     route: null,
     segment: null,
     routeMeta: null,
@@ -435,72 +677,246 @@ function buildResortDay({ dayNum, totalDays, hotel, pack, usedAmenities, dest })
   };
 }
 
-function lightHotelTouch(day, hotel, pack, { foodUsed = { value: false } } = {}) {
-  if (!hotel?.name || day.resortDay) return day;
-  const tips = [...(day.tips || [])];
-  const items = [...(day.items || [])];
-  const foodTouch = (pack.amenities || []).find((a) => a.category === 'food');
-  const relaxTouch = (pack.amenities || []).find((a) => a.category === 'relax' || a.category === 'nightlife');
-  // One signature dinner across the trip; other days get a lighter evening touch.
-  if (!foodUsed.value && foodTouch && items.length < 5 && day.pacing !== 'travel') {
-    items.push(foodTouch.label);
-    foodUsed.value = true;
-  } else if (relaxTouch && items.length < 5 && day.day === 1) {
-    items.push(relaxTouch.label);
+function buildArrivalDay({ hotel, pack, dest, usedNames, usedAmenities, seedItems = [] }) {
+  // IAH → ANU typically lands mid-afternoon — no morning block.
+  const settle =
+    amenityByCategory(pack, ['beach', 'relax'], usedAmenities) ||
+    amenityByCategory(pack, ['water'], usedAmenities);
+  const afternoon = [
+    blockEntry(`Check in at ${hotel.name}`, { durationHours: 1, travelNote: 'from ANU / resort transfer' }),
+  ];
+  if (settle) {
+    afternoon.push(
+      blockEntry(settle.label, { durationHours: settle.durationHours || 2, travelNote: 'on property' }),
+    );
+  } else {
+    afternoon.push(
+      blockEntry(`Beach stroll near ${hotel.name}`, { durationHours: 1.5, travelNote: 'on property' }),
+    );
   }
-  tips.unshift(`Start from ${hotel.name}${hotel.area ? ` · ${hotel.area}` : ''}.`);
+
+  // At most one nearby sight if seed had one — never flood with nearest-beach fills
+  for (const it of seedItems) {
+    if (afternoon.length >= 2) break;
+    const bare = stripItemLabel(it);
+    if (/check in|yoga|all meals/i.test(bare)) continue;
+    if (nameAlreadyUsed(usedNames, bare)) continue;
+    markUsedName(usedNames, bare);
+    afternoon.push(
+      blockEntry(bare, { durationHours: 1.5, travelNote: travelNoteFor(dest, hotel, bare) }),
+    );
+  }
+
+  const evening = [eveningForStay(hotel, pack, dest, usedNames)];
+  const blocks = { morning: [], afternoon, evening };
   return {
-    ...day,
-    items: items.slice(0, 5),
-    tips: tips.slice(0, 4),
+    title: `Arrival and settle at ${hotel.name}`,
+    focus: 'beach',
+    blocks,
+    items: flattenBlocksToItems(blocks).map(formatBlockEntry),
+    tips: [
+      'Typical IAH→ANU arrivals are mid-afternoon — plan a soft landing day.',
+      `Settle at ${hotel.name}${hotel.area ? ` (${hotel.area})` : ''}.`,
+    ],
+    pacing: 'travel',
+    arrivalPartial: true,
     stayName: hotel.name,
+    resortDay: false,
   };
 }
 
-function enrichExcursionDay(day, dest, hotel, pack, usedNames) {
-  if (day.resortDay || day.segment) return day;
-  const originLabel = hotel?.name || 'your stay';
-  const items = [];
-  // Keep some existing items but annotate with drive-from-hotel when we replace/add nearby
-  const nearby = nearbyExcursionIdeas(dest, hotel, { limit: 3, used: usedNames });
-  if (nearby.length) {
-    items.push(...nearby);
-    // Keep one original item if useful
-    for (const it of day.items || []) {
-      if (items.length >= 4) break;
-      const bare = String(it).replace(/\s*\(~?[\d.]+ mi.*$/, '');
-      if (usedNames.has(bare.toLowerCase())) continue;
-      if (/^resort day|all meals/i.test(it)) continue;
-      items.push(it);
-    }
-  } else {
-    items.push(...(day.items || []));
-  }
-  const tips = [
-    `Excursions run from ${originLabel} — closer sights first.`,
-    ...(day.tips || []).filter((t) => !/start from/i.test(t)),
+function buildDepartureDay({ hotel, pack, dest, usedNames, usedAmenities, seedItems = [] }) {
+  const morningAct =
+    amenityByCategory(pack, ['beach', 'relax', 'water'], usedAmenities) ||
+    amenityByCategory(pack, ['outdoors'], usedAmenities);
+  const morning = [
+    morningAct
+      ? blockEntry(morningAct.label, { durationHours: morningAct.durationHours || 1.5, travelNote: 'on property' })
+      : blockEntry(`Easy morning at ${hotel.name}`, { durationHours: 1.5, travelNote: 'on property' }),
   ];
-  let focus = day.focus;
-  const blob = items.join(' ').toLowerCase();
-  if (/\b(beach|snorkel|resort|spa|relax)\b/.test(blob)) focus = day.focus === 'resort' ? 'resort' : 'beach';
-  else if (/\b(trail|hike)\b/.test(blob)) focus = 'hiking';
-  else if (/\b(fort|dockyard|museum)\b/.test(blob)) focus = 'sightseeing';
+  for (const it of seedItems) {
+    if (morning.length >= 2) break;
+    const bare = stripItemLabel(it);
+    if (/depart|check out|flight/i.test(bare)) continue;
+    if (nameAlreadyUsed(usedNames, bare)) continue;
+    markUsedName(usedNames, bare);
+    morning.push(blockEntry(bare, { durationHours: 1.5, travelNote: travelNoteFor(dest, hotel, bare) }));
+  }
+  const afternoon = [
+    blockEntry(`Check out and transfer to the airport`, {
+      durationHours: 2,
+      travelNote: hotel?.name ? `from ${hotel.name}` : null,
+    }),
+  ];
+  const blocks = { morning, afternoon, evening: [] };
+  return {
+    title: `Departure from ${hotel.name}`,
+    focus: 'travel',
+    blocks,
+    items: flattenBlocksToItems(blocks).map(formatBlockEntry),
+    tips: [`Leave buffer for the ANU transfer from ${hotel.name}.`],
+    pacing: 'travel',
+    departurePartial: true,
+    stayName: hotel.name,
+    resortDay: false,
+  };
+}
 
+function buildExcursionDayBlocks({
+  day,
+  dest,
+  hotel,
+  pack,
+  usedNames,
+  preferAnchors = false,
+  dayIndex = 0,
+}) {
+  const picks = [];
+  if (preferAnchors) {
+    picks.push(...pickAnchorExcursions(dest, usedNames, 2));
+  }
+  if (picks.length < 2) {
+    const nearby = nearbyExcursionIdeas(dest, hotel, { limit: 3 - picks.length, used: usedNames });
+    for (const n of nearby) picks.push(n);
+  }
+  // Keep useful seed items that aren't duplicates
+  for (const it of day.items || []) {
+    if (picks.length >= 3) break;
+    const bare = stripItemLabel(it);
+    if (!bare || /check in|resort day|all meals|yoga/i.test(bare)) continue;
+    if (nameAlreadyUsed(usedNames, bare)) continue;
+    markUsedName(usedNames, bare);
+    picks.push({ name: bare, kind: day.focus || 'sight' });
+  }
+
+  if (!picks.length) {
+    const fallback = nearbyExcursionIdeas(dest, hotel, { limit: 2, used: usedNames });
+    picks.push(...fallback);
+  }
+
+  const morning = [];
+  const afternoon = [];
+  const daytime = picks.filter((p) => !p.evening);
+  const sunsetAnchor = picks.find((p) => p.evening);
+  const main = daytime[0] || picks[0];
+  const second = daytime[1] || daytime[0];
+
+  if (main) {
+    morning.push(
+      blockEntry(main.name, {
+        durationHours: 2.5,
+        travelNote: travelNoteFor(dest, hotel, main.name),
+      }),
+    );
+  }
+  if (second && second !== main) {
+    afternoon.push(
+      blockEntry(second.name, {
+        durationHours: 2.5,
+        travelNote: travelNoteFor(dest, hotel, second.name),
+      }),
+    );
+  } else if (main) {
+    afternoon.push(
+      blockEntry(`Continue exploring around ${main.name}`, {
+        durationHours: 2,
+        travelNote: travelNoteFor(dest, hotel, main.name),
+      }),
+    );
+  }
+
+  const wantShirley =
+    Boolean(sunsetAnchor) ||
+    preferAnchors ||
+    picks.some((p) => /dockyard|shirley/i.test(p.name));
+  const evening = [
+    eveningForStay(hotel, pack, dest, usedNames, {
+      preferShirley:
+        wantShirley && destAnchorPack(dest) && !nameAlreadyUsed(usedNames, 'Shirley Heights Lookout'),
+    }),
+  ];
+  evening.push(
+    blockEntry(`Nightcap back at ${hotel.name}`, { durationHours: 1, travelNote: 'on property' }),
+  );
+
+  const blocks = { morning, afternoon, evening };
+  const blob = flattenBlocksToItems(blocks).join(' ').toLowerCase();
+  let focus = day.focus || 'sightseeing';
+  if (/\b(dockyard|fort|museum|shirley)\b/.test(blob)) focus = 'sightseeing';
+  else if (/\b(beach|snorkel|stingray)\b/.test(blob)) focus = 'beach';
+  else if (/\b(trail|hike)\b/.test(blob)) focus = 'hiking';
+  else if (/\b(bridge|rainforest|zip|drive)\b/.test(blob)) focus = 'outdoors';
+
+  const titleBits = picks.slice(0, 2).map((p) => p.name);
   return {
     ...day,
-    items: items.slice(0, 5),
+    title: titleBits.length ? titleBits.join(' + ') : day.title || `Explore from ${hotel.name}`,
+    focus,
+    blocks,
+    items: flattenBlocksToItems(blocks).map(formatBlockEntry),
+    tips: [
+      `Excursions from ${hotel.name}${hotel.area ? ` · ${hotel.area}` : ''}.`,
+      ...(day.tips || []).filter((t) => !/start from|based at/i.test(t)),
+    ].slice(0, 4),
+    stayName: hotel.name,
+    resortDay: false,
+  };
+}
+
+function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false } } = {}) {
+  const arrivalPartial = day.pacing === 'travel' && day.day === 1;
+  const departurePartial = day.pacing === 'travel' && day.day > 1;
+  const isEveningish = (t) => /\b(dinner|evening|sunset|nightcap)\b/i.test(String(t));
+  const blocks = {
+    morning: [],
+    afternoon: [],
+    evening: [],
+  };
+  const raw = [...(day.items || [])];
+  const dinners = raw.filter(isEveningish);
+  const daytime = raw.filter((t) => !isEveningish(t));
+  if (!foodUsed.value && pack.restaurants?.[0] && day.pacing !== 'travel') {
+    if (!dinners.some((t) => new RegExp(pack.restaurants[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(t))) {
+      dinners.push(`Dinner at ${pack.restaurants[0]}`);
+    }
+    foodUsed.value = true;
+  }
+  const mid = Math.ceil(daytime.length / 2) || 1;
+  if (arrivalPartial) {
+    blocks.afternoon = daytime.map((t) => blockEntry(t, { durationHours: 2 }));
+    blocks.evening = (dinners.length ? dinners : pack.restaurants?.[0] ? [`Dinner at ${pack.restaurants[0]}`] : []).map(
+      (t) => blockEntry(t, { durationHours: 2 }),
+    );
+  } else if (departurePartial) {
+    blocks.morning = daytime.slice(0, 2).map((t) => blockEntry(t, { durationHours: 1.5 }));
+    blocks.afternoon = [blockEntry('Depart for home', { durationHours: 2 })];
+  } else {
+    blocks.morning = daytime.slice(0, Math.min(2, mid)).map((t) => blockEntry(t, { durationHours: 2.5 }));
+    blocks.afternoon = daytime.slice(mid, mid + 2).map((t) => blockEntry(t, { durationHours: 2.5 }));
+    if (!blocks.afternoon.length && daytime[1]) {
+      blocks.afternoon = [blockEntry(daytime[1], { durationHours: 2 })];
+    }
+    blocks.evening = (dinners.length ? dinners.slice(0, 2) : []).map((t) =>
+      blockEntry(t, { durationHours: 2 }),
+    );
+  }
+  const tips = [`Based at ${hotel.name}${hotel.area ? ` · ${hotel.area}` : ''}.`, ...(day.tips || [])];
+  return {
+    ...day,
+    blocks,
+    items: flattenBlocksToItems(blocks).map(formatBlockEntry),
     tips: tips.slice(0, 4),
     stayName: hotel.name,
-    focus,
   };
 }
 
 /**
  * Rebuild / adjust an itinerary around the chosen stay.
+ * Produces Morning / Afternoon / Evening blocks and a final cross-day dedupe.
  */
 export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = null) {
   if (!hotel?.name) {
-    return itinerary;
+    return finalDedupeItinerary(ensureItineraryBlocks(itinerary || []), dest);
   }
   const pack = resolveStayAmenities(hotel, { aiAmenities: prefs.aiAmenities || hotel.aiAmenities });
   const resort = isResortStay(hotel, pack);
@@ -517,36 +933,48 @@ export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = nul
 
   const usedAmenities = new Set();
   const usedNames = new Set();
-  let out = (itinerary || []).map((d) => ({ ...d, items: [...(d.items || [])], tips: [...(d.tips || [])] }));
+  let out = (itinerary || []).map((d) => ({
+    ...d,
+    items: [...(d.items || [])],
+    tips: [...(d.tips || [])],
+    blocks: d.blocks ? { ...d.blocks } : undefined,
+  }));
 
+  const resortPicks = new Set();
   if (resort && resortN > 0) {
-    // Pick mid-trip indices (avoid first/last when possible)
     const candidates = [];
     for (let i = 0; i < out.length; i++) {
-      const dayNum = i + 1;
-      if (out.length >= 3 && (dayNum === 1 || dayNum === out.length)) continue;
+      if (out.length >= 3 && (i === 0 || i === out.length - 1)) continue;
       candidates.push(i);
     }
     if (!candidates.length) {
       for (let i = 0; i < out.length; i++) candidates.push(i);
     }
-    // Spread resort days across candidates
-    const picks = [];
     const step = candidates.length / resortN;
     for (let r = 0; r < resortN; r++) {
       const idx = candidates[Math.min(candidates.length - 1, Math.floor(r * step + step / 2))];
-      if (!picks.includes(idx)) picks.push(idx);
+      resortPicks.add(idx);
     }
-    while (picks.length < resortN && picks.length < candidates.length) {
-      const next = candidates.find((c) => !picks.includes(c));
+    while (resortPicks.size < resortN && resortPicks.size < candidates.length) {
+      const next = candidates.find((c) => !resortPicks.has(c));
       if (next == null) break;
-      picks.push(next);
+      resortPicks.add(next);
     }
+  }
 
-    for (const idx of picks) {
-      out[idx] = buildResortDay({
-        dayNum: idx + 1,
-        totalDays: out.length,
+  // First pass: mark names already on resort / seed days we will keep
+  const foodUsed = { value: false };
+  const anchorIdx = [...Array(out.length).keys()].find(
+    (i) => i > 0 && i < out.length - 1 && !resortPicks.has(i),
+  );
+
+  out = out.map((day, i) => {
+    const isFirst = i === 0;
+    const isLast = i === out.length - 1;
+
+    if (resort && resortPicks.has(i)) {
+      return buildResortDayBlocks({
+        dayNum: i + 1,
         hotel,
         pack,
         usedAmenities,
@@ -554,33 +982,61 @@ export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = nul
       });
     }
 
-    // Arrival day: light resort settle if not already a resort day
-    if (out[0] && !out[0].resortDay) {
-      const settle = amenityItems(pack, { count: 2, used: usedAmenities });
-      out[0] = {
-        ...out[0],
-        items: [
-          `Check in at ${hotel.name}`,
-          ...settle,
-          ...(out[0].items || []).filter((x) => !/check in/i.test(x)).slice(0, 2),
-        ].slice(0, 5),
-        tips: [
-          `Settle at ${hotel.name}${hotel.area ? ` (${hotel.area})` : ''}.`,
-          ...(out[0].tips || []),
-        ].slice(0, 4),
-        stayName: hotel.name,
+    if (resort && isFirst) {
+      return {
+        ...day,
+        ...buildArrivalDay({
+          hotel,
+          pack,
+          dest,
+          usedNames,
+          usedAmenities,
+          seedItems: day.items || [],
+        }),
+        day: i + 1,
       };
     }
-  }
 
-  const foodUsed = { value: false };
-  out = out.map((day) => {
-    if (day.resortDay) return day;
-    if (resort) return enrichExcursionDay(day, dest, hotel, pack, usedNames);
-    return lightHotelTouch(day, hotel, pack, { foodUsed });
+    if (resort && isLast) {
+      return {
+        ...day,
+        ...buildDepartureDay({
+          hotel,
+          pack,
+          dest,
+          usedNames,
+          usedAmenities,
+          seedItems: day.items || [],
+        }),
+        day: i + 1,
+      };
+    }
+
+    if (resort) {
+      return buildExcursionDayBlocks({
+        day: { ...day, day: i + 1 },
+        dest,
+        hotel,
+        pack,
+        usedNames,
+        preferAnchors: i === anchorIdx || (destAnchorPack(dest) && i === (anchorIdx ?? 1) + 1),
+        dayIndex: i,
+      });
+    }
+
+    return lightHotelTouchBlocks({ ...day, day: i + 1 }, hotel, pack, { foodUsed });
   });
 
-  return out.map((d, i) => ({ ...d, day: i + 1 }));
+  out = ensureDestinationAnchors(out, dest, hotel, pack, prefs);
+
+  out = out.map((d, i) => ({ ...d, day: i + 1 }));
+  out = ensureItineraryBlocks(out, { nights: prefs.nights });
+  out = finalDedupeItinerary(out, dest, { thresholdM: 300 });
+  // Re-flatten items after dedupe
+  return out.map((d) => ({
+    ...d,
+    items: d.blocks ? flattenBlocksToItems(d.blocks).map(formatBlockEntry) : d.items,
+  }));
 }
 
 /**
@@ -605,4 +1061,4 @@ export function buildResortActivityCards(hotel) {
   }));
 }
 
-export { foldStayName };
+export { foldStayName, finalDedupeItinerary, ensureItineraryBlocks, flattenBlocksToItems };
