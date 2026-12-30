@@ -979,7 +979,6 @@ function buildArrivalDay({ hotel, pack, dest, usedNames, usedAmenities, seedItem
       'Typical IAH→ANU arrivals are mid-afternoon — plan a soft landing day.',
       `Settle at ${hotel.name}${hotel.area ? ` (${hotel.area})` : ''}.`,
     ],
-    pacing: 'travel',
     arrivalPartial: true,
     stayName: hotel.name,
     resortDay: false,
@@ -1521,6 +1520,8 @@ function parkEveningIdeas(dest, hotel, pack) {
   const out = [];
   for (const a of pack?.amenities || []) {
     if (/sunset|stargaz|night|lobby|lakeshore|porch|dining/i.test(`${a.id} ${a.label}`)) {
+      // Amenity labels that name a marquee hike are not evenings.
+      if (isTrailStopName(a.label) || isDestHikeName(dest, a.label)) continue;
       out.push(a.label);
     }
   }
@@ -1529,7 +1530,7 @@ function parkEveningIdeas(dest, hotel, pack) {
     ...(dest?.highlights || []),
   ];
   for (const n of ideas) {
-    if (isScenicDriveName(n) || isTrailStopName(n)) continue;
+    if (isScenicDriveName(n) || isTrailStopName(n) || isDestHikeName(dest, n)) continue;
     if (/\b(night-?sky|stargaz|sunset|sotol vista|hot springs|lakeshore|apgar)\b/i.test(n)) {
       out.push(n);
     }
@@ -2147,21 +2148,36 @@ export function scrubItineraryPlaceholders(itinerary, dest) {
     }
     // Non-departure evenings must not stay empty.
     // Stay dinners may repeat; sunset / stargaze spots stay globally unique (no Sotol×3).
+    // Never refill evenings with marquee hikes (Half Dome / Clouds Rest / etc.).
     if (blocks && !departure && !(blocks.evening || []).length) {
       const stayDinner = (n) => /\bdinner at\b/i.test(String(n || ''));
       const sunsetish = (n) =>
         /\b(sunset|stargaz|night-?sky|sotol vista)\b/i.test(String(n || '')) &&
         !/\bsunset and dinner vibe at\b/i.test(String(n || ''));
+      const okEvening = (n) => {
+        if (!n || isPlaceholderItem(n, { destName: dest?.name })) return false;
+        if (isDestHikeName(dest, n) || isTrailStopName(n)) return false;
+        if (isScenicDriveName(n)) return false;
+        return true;
+      };
       const eveIdeas = parkEveningIdeas(dest, day.stayName ? { name: day.stayName } : null, {
         restaurants: [],
         amenities: [],
       }).filter((n) => {
-        if (isPlaceholderItem(n, { destName: dest?.name })) return false;
+        if (!okEvening(n) && !stayDinner(n)) return false;
         if (stayDinner(n)) return true;
         if (sunsetish(n) && globalUsed.has(stripItemLabel(n).toLowerCase())) return false;
         return !globalUsed.has(stripItemLabel(n).toLowerCase()) || stayDinner(n);
       });
-      const repl = eveIdeas[0] || nextPoi(used);
+      let repl = eveIdeas[0] || null;
+      if (!repl) {
+        repl = nextPoi(used);
+        while (repl && !okEvening(repl)) repl = nextPoi(used);
+      }
+      if (!repl) {
+        const stayName = day.stayName || dest?.defaultHotel?.name;
+        repl = stayName ? `Dinner at ${stayName}` : 'Easy evening near the lodge';
+      }
       if (repl) {
         remember(repl);
         blocks.evening = [blockEntry(repl, { durationHours: 1.5 })];
