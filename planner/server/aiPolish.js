@@ -1,17 +1,42 @@
 /**
  * AI polish layer: wording only.
  * Deterministic itinerary is source of truth — AI may rewrite titles, tips,
- * travel notes, and short blurbs keyed by stable day/block ids.
+ * and travel notes keyed by stable day/slot ids.
  * Never reorder, add, drop, or repeat stops.
+ *
+ * Preferred model output: { rewrites: [{ dayIndex, slotId, text }] }
+ * Legacy { days: [...] } is accepted and merged per-day with the same stop rules.
  */
 
 import { flattenBlocksToItems, formatBlockEntry } from '../src/lib/itineraryRefine.js';
 
 const SLOTS = ['morning', 'afternoon', 'evening'];
 
+/** Bump when the polish prompt / merge contract changes (cache key). */
+export const POLISH_PROMPT_VERSION = 'rewrite-v1';
+
 function entryText(e) {
   if (typeof e === 'string') return e;
   return e?.text ? String(e.text) : '';
+}
+
+function tipSlotId(dayId, tipIndex) {
+  return `${dayId}-tip${tipIndex}`;
+}
+
+function stopCore(text) {
+  return String(text || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+function stopTextAllowed(locked, next) {
+  const lockedCore = stopCore(locked);
+  const nextCore = stopCore(next);
+  if (!lockedCore || !nextCore) return true;
+  if (lockedCore === nextCore) return true;
+  return nextCore.includes(lockedCore) || lockedCore.includes(nextCore);
 }
 
 /**
@@ -42,117 +67,103 @@ export function attachPolishIds(itinerary = []) {
 }
 
 /**
- * Compact draft sent to the model — locked stop texts + ids.
+ * Compact draft sent to the model — locked stop texts + exact slot ids.
  */
 export function buildPolishSkeleton(itinerary = []) {
   const withIds = attachPolishIds(itinerary);
-  return withIds.map((day) => {
+  return withIds.map((day, dayIndex) => {
+    const dayId = day.polishId;
+    const tips = (day.tips || []).slice(0, 4);
     const blocks = {};
+    const slotIds = [dayId]; // title slot
+    for (let ti = 0; ti < tips.length; ti++) {
+      slotIds.push(tipSlotId(dayId, ti));
+    }
     for (const slot of SLOTS) {
-      blocks[slot] = (day.blocks?.[slot] || []).map((e) => ({
-        id: e.polishId,
-        text: entryText(e),
-        durationHours: e.durationHours ?? null,
-        travelNote: e.travelNote || null,
-      }));
+      blocks[slot] = (day.blocks?.[slot] || []).map((e) => {
+        slotIds.push(e.polishId);
+        return {
+          id: e.polishId,
+          text: entryText(e),
+          durationHours: e.durationHours ?? null,
+          travelNote: e.travelNote || null,
+        };
+      });
     }
     return {
-      id: day.polishId,
+      dayIndex,
+      id: dayId,
       day: day.day,
       title: day.title || '',
+      titleSlotId: dayId,
       focus: day.focus || null,
       resortDay: Boolean(day.resortDay),
-      tips: (day.tips || []).slice(0, 4),
+      tips: tips.map((t, ti) => ({
+        slotId: tipSlotId(dayId, ti),
+        text: String(t || ''),
+      })),
       blocks,
+      slotIds,
     };
   });
 }
 
 export function polishSystemPrompt(dayCount) {
   return `You polish vacation itinerary wording only. Return ONLY valid JSON (no markdown).
+You receive exactly ${dayCount} days. Each day lists locked stop "text" values and exact slotIds.
+Return ONLY rewrites for wording — do not echo the full plan.
+
+Schema:
+{"rewrites":[{"dayIndex":0,"slotId":"day-1","text":"..."}]}
+
 Rules:
-- Keep every day id and every block entry id exactly as given — same count, same order.
-- Do NOT add, drop, reorder, or repeat stops. Do NOT change stop "text" place names.
-- You MAY rewrite: day title, tips[], and each entry's travelNote (short ASCII).
-- Optional: entry "blurb" (one short clause) — ignore if unsure.
-- Exactly ${dayCount} days. Preserve arrival/departure pacing and resortDay days.
-Schema: {"days":[{"id":"day-1","title":"","tips":[""],"blocks":{"morning":[{"id":"day-1-m0","travelNote":""}],"afternoon":[{"id":"day-1-a0","travelNote":""}],"evening":[{"id":"day-1-e0","travelNote":""}]}}]}`;
+- dayIndex is 0-based and must match the skeleton.
+- slotId is either the day id (title), day-N-tipK (a tip), or an entry id (travelNote only).
+- For entry slotIds: rewrite travelNote wording in "text". NEVER change, add, drop, or rename stops.
+- Omit slots you leave unchanged. Extra or unknown slotIds are ignored.
+- Keep short plain ASCII. Do not invent new days or stops.`;
 }
 
 /**
- * Validate AI polish payload against the locked skeleton.
+ * #19 per-day stop lock: same entry ids/order/counts; stop cores unchanged.
  * @returns {{ ok: true } | { ok: false, error: string }}
  */
-export function validateAiPolish(parsed, skeleton) {
-  if (!parsed || typeof parsed !== 'object') {
-    return { ok: false, error: 'polish_not_object' };
+export function validateDayStops(wantDay, gotDay) {
+  if (!gotDay || typeof gotDay !== 'object') {
+    return { ok: false, error: 'polish_day_missing' };
   }
-  if (!Array.isArray(parsed.days)) {
-    return { ok: false, error: 'polish_missing_days' };
-  }
-  if (parsed.days.length !== skeleton.length) {
-    return {
-      ok: false,
-      error: `polish_day_count (${parsed.days.length}≠${skeleton.length})`,
-    };
+  if (gotDay.id != null && wantDay.id != null && gotDay.id !== wantDay.id) {
+    return { ok: false, error: `polish_day_id (${gotDay.id}≠${wantDay.id})` };
   }
 
-  const seenDayIds = new Set();
+  const gotBlocks = gotDay.blocks && typeof gotDay.blocks === 'object' ? gotDay.blocks : {};
   const seenEntryIds = new Set();
 
-  for (let i = 0; i < skeleton.length; i++) {
-    const want = skeleton[i];
-    const got = parsed.days[i];
-    if (!got || typeof got !== 'object') {
-      return { ok: false, error: `polish_day_missing (${i})` };
+  for (const slot of SLOTS) {
+    const wantList = wantDay.blocks?.[slot] || [];
+    const gotList = Array.isArray(gotBlocks[slot]) ? gotBlocks[slot] : [];
+    if (gotList.length !== wantList.length) {
+      return {
+        ok: false,
+        error: `polish_block_count (${wantDay.id}.${slot} ${gotList.length}≠${wantList.length})`,
+      };
     }
-    if (got.id !== want.id) {
-      return { ok: false, error: `polish_day_id (${got.id}≠${want.id})` };
-    }
-    if (seenDayIds.has(got.id)) {
-      return { ok: false, error: `polish_duplicate_day_id (${got.id})` };
-    }
-    seenDayIds.add(got.id);
-
-    const gotBlocks = got.blocks && typeof got.blocks === 'object' ? got.blocks : {};
-    for (const slot of SLOTS) {
-      const wantList = want.blocks?.[slot] || [];
-      const gotList = Array.isArray(gotBlocks[slot]) ? gotBlocks[slot] : [];
-      if (gotList.length !== wantList.length) {
+    for (let j = 0; j < wantList.length; j++) {
+      const we = wantList[j];
+      const ge = gotList[j];
+      if (!ge || ge.id !== we.id) {
         return {
           ok: false,
-          error: `polish_block_count (${want.id}.${slot} ${gotList.length}≠${wantList.length})`,
+          error: `polish_entry_id (${wantDay.id}.${slot}[${j}])`,
         };
       }
-      for (let j = 0; j < wantList.length; j++) {
-        const we = wantList[j];
-        const ge = gotList[j];
-        if (!ge || ge.id !== we.id) {
-          return {
-            ok: false,
-            error: `polish_entry_id (${want.id}.${slot}[${j}])`,
-          };
-        }
-        if (seenEntryIds.has(ge.id)) {
-          return { ok: false, error: `polish_duplicate_entry_id (${ge.id})` };
-        }
-        seenEntryIds.add(ge.id);
-        // If the model rewrites stop text, require it still matches the locked stop
-        if (ge.text != null && String(ge.text).trim()) {
-          const locked = String(we.text || '').trim().toLowerCase();
-          const next = String(ge.text).trim().toLowerCase();
-          // Allow only trivial whitespace / punctuation polish — place core must match
-          if (locked && next && locked !== next) {
-            // Reject reorder/replace attempts that change the stop
-            const lockedCore = locked.replace(/[^a-z0-9]+/g, '');
-            const nextCore = next.replace(/[^a-z0-9]+/g, '');
-            if (lockedCore !== nextCore && !nextCore.includes(lockedCore) && !lockedCore.includes(nextCore)) {
-              return {
-                ok: false,
-                error: `polish_stop_changed (${ge.id})`,
-              };
-            }
-          }
+      if (seenEntryIds.has(ge.id)) {
+        return { ok: false, error: `polish_duplicate_entry_id (${ge.id})` };
+      }
+      seenEntryIds.add(ge.id);
+      if (ge.text != null && String(ge.text).trim()) {
+        if (!stopTextAllowed(we.text, ge.text)) {
+          return { ok: false, error: `polish_stop_changed (${ge.id})` };
         }
       }
     }
@@ -162,40 +173,222 @@ export function validateAiPolish(parsed, skeleton) {
 }
 
 /**
- * Apply validated polish onto the deterministic itinerary (wording only).
+ * Soft top-level check. Day-count mismatches are OK — merge ignores extras/gaps.
+ * Hard stop rules run per day in applyAiPolish / collectDayWording.
+ */
+export function validateAiPolish(parsed, skeleton) {
+  if (!parsed || typeof parsed !== 'object') {
+    return { ok: false, error: 'polish_not_object' };
+  }
+  if (Array.isArray(parsed.rewrites)) {
+    return { ok: true };
+  }
+  if (Array.isArray(parsed.days)) {
+    // Legacy full-day payload: accept any length; per-day stops checked on apply.
+    return { ok: true };
+  }
+  return { ok: false, error: 'polish_missing_rewrites' };
+}
+
+function indexSkeleton(skeleton) {
+  const byIndex = new Map();
+  const byId = new Map();
+  const entryById = new Map();
+  for (const day of skeleton || []) {
+    byIndex.set(day.dayIndex, day);
+    byId.set(day.id, day);
+    for (const slot of SLOTS) {
+      for (const e of day.blocks?.[slot] || []) {
+        entryById.set(e.id, { day, slot, entry: e });
+      }
+    }
+  }
+  return { byIndex, byId, entryById };
+}
+
+/**
+ * Build per-day wording patches from rewrites or legacy days.
+ * Invalid days (stop change / add / drop) are omitted.
+ * @returns {{ byDayIndex: Map<number, object>, applied: number, discarded: string[] }}
+ */
+export function collectDayWording(parsed, skeleton) {
+  const { byIndex, byId, entryById } = indexSkeleton(skeleton);
+  const byDayIndex = new Map();
+  const discarded = [];
+
+  const ensureDay = (dayIndex) => {
+    if (!byDayIndex.has(dayIndex)) {
+      byDayIndex.set(dayIndex, {
+        title: null,
+        tips: new Map(),
+        travelNotes: new Map(),
+      });
+    }
+    return byDayIndex.get(dayIndex);
+  };
+
+  if (Array.isArray(parsed?.rewrites)) {
+    const dirtyDays = new Set();
+    for (const row of parsed.rewrites) {
+      if (!row || typeof row !== 'object') continue;
+      const dayIndex = Number(row.dayIndex);
+      const slotId = String(row.slotId || '').trim();
+      const text = typeof row.text === 'string' ? row.text.trim() : '';
+      if (!Number.isInteger(dayIndex) || dayIndex < 0 || !slotId || !text) continue;
+      const want = byIndex.get(dayIndex);
+      if (!want) continue; // extra day — ignore
+
+      // Title
+      if (slotId === want.id || slotId === want.titleSlotId) {
+        ensureDay(dayIndex).title = text.slice(0, 120);
+        continue;
+      }
+
+      // Tip
+      const tipMatch = /^(.+)-tip(\d+)$/.exec(slotId);
+      if (tipMatch && tipMatch[1] === want.id) {
+        const tipIndex = Number(tipMatch[2]);
+        if (Number.isInteger(tipIndex) && tipIndex >= 0 && tipIndex < 4) {
+          ensureDay(dayIndex).tips.set(tipIndex, text.slice(0, 160));
+        }
+        continue;
+      }
+
+      // Entry travelNote — never treat rewrite text as a new stop
+      const hit = entryById.get(slotId);
+      if (hit && hit.day.dayIndex === dayIndex) {
+        // If the model pasted a different place name as "text", treat as stop change for that day
+        const locked = hit.entry.text;
+        if (
+          text.length > 48 &&
+          stopCore(text) &&
+          !stopTextAllowed(locked, text) &&
+          !/^\d+\s*mi\b|from stay|drive|transfer|near /i.test(text)
+        ) {
+          dirtyDays.add(dayIndex);
+          discarded.push(`polish_stop_changed (${slotId})`);
+          continue;
+        }
+        ensureDay(dayIndex).travelNotes.set(slotId, text.slice(0, 80));
+        continue;
+      }
+      // unknown slot — ignore
+    }
+
+    for (const di of dirtyDays) {
+      byDayIndex.delete(di);
+    }
+    return { byDayIndex, applied: byDayIndex.size, discarded };
+  }
+
+  // Legacy days[] — validate stops per day; keep wording only when locks hold
+  if (Array.isArray(parsed?.days)) {
+    const seenDayIds = new Set();
+    for (let i = 0; i < parsed.days.length; i++) {
+      const got = parsed.days[i];
+      if (!got || typeof got !== 'object') continue;
+
+      let want = null;
+      let dayIndex = -1;
+      if (got.id && byId.has(got.id)) {
+        want = byId.get(got.id);
+        dayIndex = want.dayIndex;
+      } else if (i < skeleton.length) {
+        // Fall back to positional only when ids absent
+        want = skeleton[i];
+        dayIndex = want.dayIndex;
+      } else {
+        continue; // extra day — ignore
+      }
+
+      if (got.id && seenDayIds.has(got.id)) {
+        discarded.push(`polish_duplicate_day_id (${got.id})`);
+        byDayIndex.delete(dayIndex);
+        continue;
+      }
+      if (got.id) seenDayIds.add(got.id);
+
+      const check = validateDayStops(want, { ...got, id: want.id });
+      if (!check.ok) {
+        discarded.push(check.error);
+        continue;
+      }
+
+      const patch = ensureDay(dayIndex);
+      if (typeof got.title === 'string' && got.title.trim()) {
+        patch.title = got.title.trim().slice(0, 120);
+      }
+      if (Array.isArray(got.tips)) {
+        got.tips.forEach((t, ti) => {
+          const s = String(t || '').trim();
+          if (s && ti < 4) patch.tips.set(ti, s.slice(0, 160));
+        });
+      }
+      const gotBlocks = got.blocks && typeof got.blocks === 'object' ? got.blocks : {};
+      for (const slot of SLOTS) {
+        const wantList = want.blocks?.[slot] || [];
+        const gotList = Array.isArray(gotBlocks[slot]) ? gotBlocks[slot] : [];
+        for (let j = 0; j < wantList.length; j++) {
+          const ge = gotList[j];
+          const note =
+            typeof ge?.travelNote === 'string' && ge.travelNote.trim()
+              ? ge.travelNote.trim().slice(0, 80)
+              : null;
+          if (note) patch.travelNotes.set(wantList[j].id, note);
+        }
+      }
+    }
+    return { byDayIndex, applied: byDayIndex.size, discarded };
+  }
+
+  return { byDayIndex, applied: 0, discarded: ['polish_missing_rewrites'] };
+}
+
+/**
+ * Apply polish onto the deterministic itinerary (wording only).
+ * Days that fail the stop lock keep their plain deterministic wording.
+ * @returns {{ itinerary: object[], appliedDays: number, discarded: string[] }}
  */
 export function applyAiPolish(baseItinerary, parsed) {
   const withIds = attachPolishIds(baseItinerary);
-  return withIds.map((day, i) => {
-    const polish = parsed.days[i];
+  const skeleton = buildPolishSkeleton(withIds);
+  const { byDayIndex, applied, discarded } = collectDayWording(parsed, skeleton);
+
+  const itinerary = withIds.map((day, i) => {
+    const patch = byDayIndex.get(i);
+    if (!patch) {
+      return {
+        ...day,
+        focus: day.focus,
+        resortDay: Boolean(day.resortDay),
+        segment: day.segment || null,
+        route: day.route || null,
+      };
+    }
+
     const title =
-      typeof polish.title === 'string' && polish.title.trim()
-        ? polish.title.trim().slice(0, 120)
+      typeof patch.title === 'string' && patch.title.trim()
+        ? patch.title.trim().slice(0, 120)
         : day.title;
-    const tips = Array.isArray(polish.tips)
-      ? polish.tips
-          .map((t) => String(t || '').trim())
-          .filter(Boolean)
-          .slice(0, 4)
-      : day.tips || [];
+
+    const baseTips = Array.isArray(day.tips) ? [...day.tips] : [];
+    if (patch.tips.size) {
+      for (const [ti, text] of patch.tips) {
+        while (baseTips.length <= ti) baseTips.push('');
+        baseTips[ti] = text;
+      }
+    }
+    const tips = baseTips.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 4);
 
     const blocks = {};
     for (const slot of SLOTS) {
       const baseList = day.blocks?.[slot] || [];
-      const polishList = Array.isArray(polish.blocks?.[slot]) ? polish.blocks[slot] : [];
-      blocks[slot] = baseList.map((e, j) => {
-        const p = polishList[j] || {};
+      blocks[slot] = baseList.map((e) => {
         const text = entryText(e); // locked
-        const travelNote =
-          typeof p.travelNote === 'string' && p.travelNote.trim()
-            ? p.travelNote.trim().slice(0, 80)
-            : e.travelNote || null;
-        const durationHours =
-          e.durationHours != null
-            ? e.durationHours
-            : p.durationHours != null
-              ? Number(p.durationHours)
-              : null;
+        const travelNote = patch.travelNotes.has(e.polishId)
+          ? patch.travelNotes.get(e.polishId)
+          : e.travelNote || null;
+        const durationHours = e.durationHours != null ? e.durationHours : null;
         const out = { text, polishId: e.polishId };
         if (durationHours != null && !Number.isNaN(durationHours)) out.durationHours = durationHours;
         if (travelNote) out.travelNote = travelNote;
@@ -216,11 +409,32 @@ export function applyAiPolish(baseItinerary, parsed) {
       tips,
       blocks: hasBlocks ? blocks : day.blocks,
       items,
-      // Never let polish flip focus / resort / route
       focus: day.focus,
       resortDay: Boolean(day.resortDay),
       segment: day.segment || null,
       route: day.route || null,
     };
   });
+
+  return { itinerary, appliedDays: applied, discarded };
+}
+
+/** Compact rewrites suitable for Blobs cache. */
+export function extractCachedRewrites(parsed, skeleton) {
+  const { byDayIndex } = collectDayWording(parsed, skeleton);
+  const rewrites = [];
+  for (const [dayIndex, patch] of byDayIndex) {
+    const want = skeleton[dayIndex];
+    if (!want) continue;
+    if (patch.title) {
+      rewrites.push({ dayIndex, slotId: want.id, text: patch.title });
+    }
+    for (const [ti, text] of patch.tips) {
+      rewrites.push({ dayIndex, slotId: tipSlotId(want.id, ti), text });
+    }
+    for (const [slotId, text] of patch.travelNotes) {
+      rewrites.push({ dayIndex, slotId, text });
+    }
+  }
+  return rewrites;
 }
