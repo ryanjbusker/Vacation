@@ -9,6 +9,7 @@ import {
   resetGroqCaches,
   GROQ_POLISH_MODEL,
   GROQ_FAST_MODELS,
+  GROQ_POLISH_TIMEOUT_MS,
   isSlowGroqModel,
   resolvePolishModel,
   isJsonValidationError,
@@ -19,9 +20,20 @@ import {
 import {
   buildPolishSkeleton,
   validateAiPolish,
+  validateDayStops,
   applyAiPolish,
   attachPolishIds,
+  collectDayWording,
+  POLISH_PROMPT_VERSION,
 } from './aiPolish.js';
+import {
+  polishCacheKey,
+  polishCacheVersion,
+  readPolishCache,
+  writePolishCache,
+  clearPolishMemoryCache,
+} from './polishCache.js';
+import { stopsHash } from './enrichCache.js';
 import { tripDayCount, buildItinerary } from '../src/lib/scoring.js';
 import { placesAreSame, placeCanonicalKey } from '../src/lib/placeNames.js';
 
@@ -102,11 +114,13 @@ async function withMockFetch(handler, fn) {
   const prev = globalThis.fetch;
   globalThis.fetch = handler;
   resetGroqCaches();
+  clearPolishMemoryCache();
   try {
     return await fn();
   } finally {
     globalThis.fetch = prev;
     resetGroqCaches();
+    clearPolishMemoryCache();
   }
 }
 
@@ -143,7 +157,27 @@ function httpErr(status, message) {
   };
 }
 
-function validPolishFromDraft(titlePrefix = 'Polished') {
+function validRewritesFromDraft(titlePrefix = 'Polished') {
+  const skeleton = buildPolishSkeleton(draft);
+  const rewrites = [];
+  for (const d of skeleton) {
+    rewrites.push({ dayIndex: d.dayIndex, slotId: d.id, text: `${titlePrefix}: ${d.title}` });
+    rewrites.push({ dayIndex: d.dayIndex, slotId: `${d.id}-tip0`, text: `Tip for ${d.id}` });
+    for (const slot of ['morning', 'afternoon', 'evening']) {
+      for (const e of d.blocks[slot] || []) {
+        rewrites.push({
+          dayIndex: d.dayIndex,
+          slotId: e.id,
+          text: e.travelNote ? `near ${d.id}` : 'from stay',
+        });
+      }
+    }
+  }
+  return { rewrites };
+}
+
+/** Legacy days-shaped polish that still passes per-day stop locks. */
+function validLegacyDaysFromDraft(titlePrefix = 'Polished') {
   const skeleton = buildPolishSkeleton(draft);
   return {
     days: skeleton.map((d) => ({
@@ -167,12 +201,17 @@ function validPolishFromDraft(titlePrefix = 'Polished') {
 {
   assert.deepEqual(extractFirstJsonObject('{"a":1}'), { a: 1 });
   assert.deepEqual(
-    extractFirstJsonObject('Sure:\n```json\n{"days":[{"id":"day-1"}]}\n```'),
-    { days: [{ id: 'day-1' }] },
+    extractFirstJsonObject('Sure:\n```json\n{"rewrites":[{"dayIndex":0}]}\n```'),
+    { rewrites: [{ dayIndex: 0 }] },
   );
   assert.equal(extractFirstJsonObject('no json here'), null);
+  // Tolerant: take first object when trailing junk exists
+  assert.deepEqual(extractFirstJsonObject('{"rewrites":[]} trailing'), { rewrites: [] });
   console.log('ok: extractFirstJsonObject');
 }
+
+assert.ok(GROQ_POLISH_TIMEOUT_MS <= 8000, 'polish budget must keep warm ≤~8s');
+console.log('ok: polish timeout cap', GROQ_POLISH_TIMEOUT_MS);
 
 // --- N nights → N+1 days ---
 {
@@ -237,39 +276,126 @@ function validPolishFromDraft(titlePrefix = 'Polished') {
   console.log('ok: N nights → N+1 days (arrival + mid + departure)');
 }
 
-// --- validate rejects reorder / duplicate / stop change ---
+// --- validateDayStops (#19 rule) ---
 {
   const skeleton = buildPolishSkeleton(draft);
-  assert.equal(validateAiPolish(validPolishFromDraft(), skeleton).ok, true);
+  const good = validLegacyDaysFromDraft().days[1];
+  assert.equal(validateDayStops(skeleton[1], good).ok, true);
 
-  const dupDay = validPolishFromDraft();
-  dupDay.days[1] = { ...dupDay.days[0] };
-  assert.match(validateAiPolish(dupDay, skeleton).error, /day_id|duplicate/);
+  const changed = structuredClone(good);
+  changed.blocks.morning[0].text = 'Completely Different Fake Trail';
+  assert.match(validateDayStops(skeleton[1], changed).error, /stop_changed/);
 
-  const badCount = validPolishFromDraft();
-  badCount.days = badCount.days.slice(0, 2);
-  assert.match(validateAiPolish(badCount, skeleton).error, /day_count/);
+  const dropped = structuredClone(good);
+  dropped.blocks.evening = [];
+  assert.match(validateDayStops(skeleton[1], dropped).error, /block_count/);
 
-  const stopChange = validPolishFromDraft();
-  const am = stopChange.days[1].blocks.morning[0];
-  am.text = 'Completely Different Fake Trail';
-  assert.match(validateAiPolish(stopChange, skeleton).error, /stop_changed/);
+  const added = structuredClone(good);
+  added.blocks.morning.push({ id: 'day-2-m99', text: 'Extra Fake Stop' });
+  assert.match(validateDayStops(skeleton[1], added).error, /block_count/);
 
-  const reorder = validPolishFromDraft();
-  const m = reorder.days[1].blocks.morning;
-  const a = reorder.days[1].blocks.afternoon;
-  reorder.days[1].blocks.morning = a;
-  reorder.days[1].blocks.afternoon = m;
-  assert.equal(validateAiPolish(reorder, skeleton).ok, false);
+  console.log('ok: validateDayStops change/add/drop');
+}
 
-  console.log('ok: validateAiPolish rejects bad shapes');
+// --- soft top-level validate + per-day merge ---
+{
+  const skeleton = buildPolishSkeleton(draft);
+  assert.equal(validateAiPolish(validRewritesFromDraft(), skeleton).ok, true);
+  assert.equal(validateAiPolish(validLegacyDaysFromDraft(), skeleton).ok, true);
+
+  // Extra / missing days do not fail the whole polish
+  const extraDays = validLegacyDaysFromDraft();
+  extraDays.days.push({ id: 'day-99', title: 'Ghost', tips: [], blocks: {} });
+  assert.equal(validateAiPolish(extraDays, skeleton).ok, true);
+
+  const shortDays = validLegacyDaysFromDraft();
+  shortDays.days = shortDays.days.slice(0, 2);
+  assert.equal(validateAiPolish(shortDays, skeleton).ok, true);
+
+  assert.equal(validateAiPolish({}, skeleton).ok, false);
+  console.log('ok: validateAiPolish soft on day count');
+}
+
+// Per-day: stop change on one day keeps others
+{
+  const skeleton = buildPolishSkeleton(draft);
+  const legacy = validLegacyDaysFromDraft('Nice');
+  legacy.days[1].blocks.morning[0].text = 'Completely Different Fake Trail';
+  const applied = applyAiPolish(draft, legacy);
+  assert.ok(applied.appliedDays >= 3, `expected other days kept, got ${applied.appliedDays}`);
+  assert.match(applied.itinerary[0].title, /^Nice:/);
+  assert.equal(applied.itinerary[1].title, draft[1].title, 'bad day keeps plain title');
+  assert.equal(
+    applied.itinerary[1].blocks.morning[0].text,
+    draft[1].blocks.morning[0].text,
+  );
+  assert.match(applied.itinerary[2].title, /^Nice:/);
+  console.log('ok: stop change discards that day only');
+}
+
+// Per-day: drop stops on one day
+{
+  const legacy = validLegacyDaysFromDraft('Keep');
+  legacy.days[2].blocks.afternoon = [];
+  const applied = applyAiPolish(draft, legacy);
+  assert.equal(applied.itinerary[2].title, draft[2].title);
+  assert.match(applied.itinerary[0].title, /^Keep:/);
+  console.log('ok: dropped stops discard that day only');
+}
+
+// Per-day: add stops on one day
+{
+  const legacy = validLegacyDaysFromDraft('Keep');
+  legacy.days[3].blocks.morning.push({ id: 'day-4-m9', text: 'Invented Ruin' });
+  const applied = applyAiPolish(draft, legacy);
+  assert.equal(applied.itinerary[3].title, draft[3].title);
+  assert.match(applied.itinerary[1].title, /^Keep:/);
+  console.log('ok: added stops discard that day only');
+}
+
+// Extra / missing days ignored on merge
+{
+  const skeleton = buildPolishSkeleton(draft);
+  const legacy = validLegacyDaysFromDraft('Partial');
+  legacy.days = legacy.days.slice(0, 2);
+  legacy.days.push({
+    id: 'day-99',
+    title: 'Extra Day',
+    tips: [],
+    blocks: { morning: [], afternoon: [], evening: [] },
+  });
+  const wording = collectDayWording(legacy, skeleton);
+  assert.equal(wording.byDayIndex.has(0), true);
+  assert.equal(wording.byDayIndex.has(1), true);
+  assert.equal(wording.byDayIndex.has(99), false);
+  assert.equal(wording.byDayIndex.has(2), false);
+  console.log('ok: extra/missing days ignored');
+}
+
+// Rewrite format applies; unknown slots ignored
+{
+  const skeleton = buildPolishSkeleton(draft);
+  const payload = {
+    rewrites: [
+      { dayIndex: 0, slotId: skeleton[0].id, text: 'Soft arrival' },
+      { dayIndex: 0, slotId: 'day-1-a0', text: '5 min walk' },
+      { dayIndex: 9, slotId: 'day-99', text: 'ghost' },
+      { dayIndex: 1, slotId: 'not-a-real-slot', text: 'noop' },
+    ],
+  };
+  const applied = applyAiPolish(draft, payload);
+  assert.equal(applied.itinerary[0].title, 'Soft arrival');
+  assert.equal(applied.itinerary[0].blocks.afternoon[0].travelNote, '5 min walk');
+  assert.equal(applied.itinerary[0].blocks.afternoon[0].text, draft[0].blocks.afternoon[0].text);
+  assert.equal(applied.itinerary[1].title, draft[1].title);
+  console.log('ok: rewrite merge; extras ignored; stops locked');
 }
 
 // 1) Valid polish applied — titles/tips change, stops locked
 {
   process.env.GROQ_API_KEY = 'test-key-not-real';
   delete process.env.GROQ_MODEL;
-  const polish = validPolishFromDraft('Nice');
+  const polish = validRewritesFromDraft('Nice');
   const result = await withMockFetch(async (url) => {
     if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
     return chatOk(polish);
@@ -287,12 +413,45 @@ function validPolishFromDraft(titlePrefix = 'Polished') {
   console.log('ok: valid polish applied; stops locked');
 }
 
-// 2) Invalid reorder/duplicate → discard (itinerary null)
+// 1b) Legacy days with wrong global count still merges valid days
 {
   process.env.GROQ_API_KEY = 'test-key-not-real';
-  const bad = validPolishFromDraft();
-  // Swap two day ids → validation fail
-  bad.days[1].id = draft[2].polishId || 'day-3';
+  const polish = validLegacyDaysFromDraft('Legacy');
+  // Model returns 9 days for a 4-day plan — extras ignored, valid kept
+  while (polish.days.length < 9) {
+    polish.days.push({
+      id: `day-x${polish.days.length}`,
+      title: 'Padding',
+      tips: [],
+      blocks: { morning: [], afternoon: [], evening: [] },
+    });
+  }
+  const result = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
+    return chatOk(polish);
+  }, () => maybeAiEnrichItinerary(dest, { nights: 5 }, draft));
+
+  assert.ok(result.itinerary, result.error);
+  assert.match(result.itinerary[0].title, /^Legacy:/);
+  assert.equal(result.itinerary.length, draft.length);
+  console.log('ok: polish_day_count mismatch merges by id (no total discard)');
+}
+
+// 2) All days invalid → discard (itinerary null)
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  const bad = {
+    days: draft.map((d, i) => ({
+      id: d.polishId || `day-${i + 1}`,
+      title: 'Hike',
+      tips: [],
+      blocks: {
+        morning: [{ id: 'x', text: 'Fake Trail Only' }],
+        afternoon: [],
+        evening: [],
+      },
+    })),
+  };
   const result = await withMockFetch(async (url) => {
     if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
     return chatOk(bad);
@@ -300,7 +459,7 @@ function validPolishFromDraft(titlePrefix = 'Polished') {
 
   assert.equal(result.itinerary, null);
   assert.match(result.error || '', /polish_/);
-  console.log('ok: invalid polish discarded');
+  console.log('ok: all-invalid polish discarded');
 }
 
 // 3) Timeout → fall back
@@ -331,25 +490,49 @@ function validPolishFromDraft(titlePrefix = 'Polished') {
   console.log('ok: timeout → discard (deterministic fallback)');
 }
 
-// 4) 429 → fall back (no cascade to another model)
+// 4) 429 → one quick retry then discard; no multi-model cascade
 {
   process.env.GROQ_API_KEY = 'test-key-not-real';
   delete process.env.GROQ_MODEL;
+  process.env.AI_TIMEOUT_MS = '2000';
   assert.equal(isRateLimitError(429, 'Rate limit reached'), true);
   const chatModels = [];
+  let chatCalls = 0;
   const result = await withMockFetch(async (url, opts) => {
     if (String(url).includes('/models')) {
       return modelsList([GROQ_POLISH_MODEL, 'llama-3.1-8b-instant']);
     }
     const body = JSON.parse(opts.body);
     chatModels.push(body.model);
+    chatCalls += 1;
     return httpErr(429, 'Rate limit reached for model');
   }, () => maybeAiEnrichItinerary(dest, { nights: 5 }, draft));
 
   assert.equal(result.itinerary, null);
   assert.match(result.error, /rate_limit|429/i);
+  assert.equal(chatCalls, 2, 'one 429 retry expected');
   assert.deepEqual([...new Set(chatModels)], [GROQ_POLISH_MODEL]);
-  console.log('ok: 429 → discard; no multi-model cascade');
+  delete process.env.AI_TIMEOUT_MS;
+  console.log('ok: 429 → one retry then discard; no multi-model cascade');
+}
+
+// 4b) 429 then success on retry
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  process.env.AI_TIMEOUT_MS = '3000';
+  let chatCalls = 0;
+  const result = await withMockFetch(async (url, opts) => {
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
+    chatCalls += 1;
+    if (chatCalls === 1) return httpErr(429, 'Rate limit reached for model');
+    return chatOk(validRewritesFromDraft('Retry'));
+  }, () => maybeAiEnrichItinerary(dest, { nights: 5 }, draft));
+
+  assert.ok(result.itinerary, result.error);
+  assert.match(result.itinerary[0].title, /^Retry:/);
+  assert.equal(chatCalls, 2);
+  delete process.env.AI_TIMEOUT_MS;
+  console.log('ok: 429 retry can succeed');
 }
 
 // 5) Slow GROQ_MODEL ignored — polish uses reliable default
@@ -367,13 +550,14 @@ function validPolishFromDraft(titlePrefix = 'Polished') {
     }
     const body = JSON.parse(opts.body);
     chatModels.push(body.model);
-    return chatOk(validPolishFromDraft());
+    assert.equal(body.response_format?.type, 'json_object', 'json mode on first pass');
+    return chatOk(validRewritesFromDraft());
   }, () => maybeAiEnrichItinerary(dest, { nights: 5 }, draft));
 
   assert.equal(chatModels[0], GROQ_POLISH_MODEL);
   assert.ok(result.itinerary);
   delete process.env.GROQ_MODEL;
-  console.log('ok: slow GROQ_MODEL ignored; polish model fixed');
+  console.log('ok: slow GROQ_MODEL ignored; polish model fixed; json mode used');
 }
 
 // 6) buildGroundedItinerary silent fallback on AI failure
@@ -383,7 +567,6 @@ function validPolishFromDraft(titlePrefix = 'Polished') {
   process.env.AI_TIMEOUT_MS = '30';
   const out = await withMockFetch((url, opts = {}) => {
     if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
-    // Overpass / wiki noise → empty ok
     if (!String(url).includes('chat/completions')) {
       return { ok: true, status: 200, async text() { return '[]'; }, async json() { return []; } };
     }
@@ -488,11 +671,97 @@ function validPolishFromDraft(titlePrefix = 'Polished') {
 
 // 8) applyAiPolish keeps stop texts
 {
-  const polished = applyAiPolish(draft, validPolishFromDraft('X'));
-  assert.equal(polished[1].blocks.morning[0].text, draft[1].blocks.morning[0].text);
-  assert.equal(polished[3].blocks.afternoon[0].text, "Betty's Hope");
-  assert.match(polished[0].title, /^X:/);
+  const polished = applyAiPolish(draft, validRewritesFromDraft('X'));
+  assert.equal(polished.itinerary[1].blocks.morning[0].text, draft[1].blocks.morning[0].text);
+  assert.equal(polished.itinerary[3].blocks.afternoon[0].text, "Betty's Hope");
+  assert.match(polished.itinerary[0].title, /^X:/);
   console.log('ok: applyAiPolish wording only');
+}
+
+// 9) Polish cache keyed by stopsHash + prompt/model version
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  clearPolishMemoryCache();
+  const hash = stopsHash(draft);
+  const version = polishCacheVersion(GROQ_POLISH_MODEL);
+  assert.match(version, new RegExp(POLISH_PROMPT_VERSION));
+  assert.match(polishCacheKey(dest, hash, version), new RegExp(hash));
+
+  let chatCalls = 0;
+  const first = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
+    chatCalls += 1;
+    return chatOk(validRewritesFromDraft('Cached'));
+  }, () => maybeAiEnrichItinerary(dest, { nights: 5 }, draft));
+
+  assert.ok(first.itinerary);
+  assert.equal(chatCalls, 1);
+  assert.match(first.itinerary[0].title, /^Cached:/);
+
+  // Same plan → cache hit, no Groq
+  chatCalls = 0;
+  const second = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
+    chatCalls += 1;
+    return chatOk(validRewritesFromDraft('ShouldNotRun'));
+  }, async () => {
+    // Seed from first write (memory cleared by withMockFetch) — write explicitly
+    await writePolishCache(dest, hash, version, {
+      rewrites: [
+        { dayIndex: 0, slotId: 'day-1', text: 'From cache title' },
+        { dayIndex: 1, slotId: 'day-2', text: 'From cache day 2' },
+      ],
+    });
+    return maybeAiEnrichItinerary(dest, { nights: 5 }, draft);
+  });
+
+  assert.equal(chatCalls, 0, 'cache hit must skip Groq');
+  assert.equal(second.itinerary[0].title, 'From cache title');
+  assert.equal(second.error, 'polish_cache_hit');
+
+  // Changed plan (different stopsHash) must not reuse old wording
+  const altered = attachPolishIds(
+    draft.map((d, i) =>
+      i === 1
+        ? {
+            ...d,
+            blocks: {
+              ...d.blocks,
+              morning: [{ text: 'South Loop Trail — 5 mi — Moderate', durationHours: 3 }],
+            },
+          }
+        : d,
+    ),
+  );
+  const alteredHash = stopsHash(altered);
+  assert.notEqual(alteredHash, hash);
+  chatCalls = 0;
+  const third = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
+    chatCalls += 1;
+    return chatOk({
+      rewrites: [{ dayIndex: 0, slotId: 'day-1', text: 'Fresh for new plan' }],
+    });
+  }, async () => {
+    // Old cache still present under old hash
+    await writePolishCache(dest, hash, version, {
+      rewrites: [{ dayIndex: 0, slotId: 'day-1', text: 'STALE WORDING' }],
+    });
+    return maybeAiEnrichItinerary(dest, { nights: 5 }, altered);
+  });
+
+  assert.equal(chatCalls, 1, 'new stopsHash must miss cache');
+  assert.equal(third.itinerary[0].title, 'Fresh for new plan');
+  assert.notEqual(third.itinerary[0].title, 'STALE WORDING');
+
+  // Version bump also misses
+  const otherVersion = polishCacheVersion('other-model');
+  assert.notEqual(otherVersion, version);
+  await writePolishCache(dest, hash, version, { rewrites: [{ dayIndex: 0, slotId: 'day-1', text: 'v1' }] });
+  assert.equal((await readPolishCache(dest, hash, version)).status, 'hit');
+  assert.equal((await readPolishCache(dest, hash, otherVersion)).status, 'miss');
+  clearPolishMemoryCache();
+  console.log('ok: polish cache keyed by stopsHash + version; plan change misses');
 }
 
 {

@@ -20,8 +20,11 @@ export const GROQ_FAST_MODELS = ['openai/gpt-oss-20b', 'llama-3.1-8b-instant'];
 /** Default polish model — reliably available and fast enough for Netlify. */
 export const GROQ_POLISH_MODEL = 'openai/gpt-oss-20b';
 
-/** Hard AI budget (ms). Override with AI_TIMEOUT_MS only if smaller. */
-export const GROQ_POLISH_TIMEOUT_MS = 11000;
+/**
+ * Hard AI budget (ms). Keep short so warm Explore stays ~≤8s when polish runs.
+ * Override with AI_TIMEOUT_MS only if smaller.
+ */
+export const GROQ_POLISH_TIMEOUT_MS = 7000;
 
 export function isSlowGroqModel(id) {
   const s = String(id || '').toLowerCase();
@@ -226,8 +229,8 @@ export function factsPayloadChars(facts) {
 /** @deprecated polish uses polishSystemPrompt; kept for older tests. */
 export function simplifiedItinerarySystemPrompt(dayCount) {
   return `Return ONLY valid JSON for a ${dayCount}-day itinerary polish. No markdown.
-Schema: {"days":[{"id":"day-1","title":"","tips":[""],"blocks":{}}]}
-Keep every id; do not change stop texts; tips are short plain ASCII.`;
+Schema: {"rewrites":[{"dayIndex":0,"slotId":"day-1","text":""}]}
+Keep every slotId; do not change stop texts; tips are short plain ASCII.`;
 }
 
 export function extractFirstJsonObject(text) {
@@ -296,24 +299,46 @@ async function postChatCompletion({ key, model, messages, useJsonMode, signal, m
   return { res, rawText };
 }
 
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      reject(err);
+      return;
+    }
+    const t = setTimeout(resolve, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Single-model JSON chat with a hard AbortController budget.
- * No multi-model cascade — on 429 / timeout / error, return failure for deterministic fallback.
+ * Uses response_format json_object when supported, then plain + tolerant parse.
+ * One short 429 retry when remaining budget allows; no multi-model cascade.
  */
 export async function groqChatJson({
   messages,
   timeoutMs = GROQ_POLISH_TIMEOUT_MS,
-  maxTokens = 1200,
+  maxTokens = 900,
   model: modelOverride = null,
 } = {}) {
   const key = groqKey();
   if (!key) return { ok: false, error: 'groq_key_missing', model: null };
 
   const model = modelOverride || resolvePolishModel();
-  const budget = Math.max(1000, Math.min(Number(timeoutMs) || GROQ_POLISH_TIMEOUT_MS, 12000));
+  const budget = Math.max(1000, Math.min(Number(timeoutMs) || GROQ_POLISH_TIMEOUT_MS, 8000));
+  const started = Date.now();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), budget);
   let lastError = null;
+  let rateLimitRetried = false;
 
   try {
     // At most two passes on the SAME model: json_object, then plain parse
@@ -322,7 +347,8 @@ export async function groqChatJson({
       { useJsonMode: false, tag: 'json_mode_fallback' },
     ];
 
-    for (const pass of passes) {
+    for (let pi = 0; pi < passes.length; pi++) {
+      const pass = passes[pi];
       let res;
       let rawText;
       try {
@@ -364,6 +390,20 @@ export async function groqChatJson({
         }
 
         if (isRateLimitError(res.status, detail)) {
+          const remaining = budget - (Date.now() - started);
+          if (!rateLimitRetried && remaining >= 700 && !ctrl.signal.aborted) {
+            rateLimitRetried = true;
+            const backoff = Math.min(280, Math.max(120, remaining - 450));
+            try {
+              await sleep(backoff, ctrl.signal);
+            } catch (err) {
+              if (err?.name === 'AbortError') {
+                return { ok: false, error: `groq_timeout (${budget}ms)`, model };
+              }
+            }
+            pi -= 1; // retry the same pass once
+            continue;
+          }
           return { ok: false, error: `groq_rate_limited (${model}): ${detail}`, model };
         }
 
@@ -394,7 +434,7 @@ export async function groqChatJson({
         ok: true,
         model,
         parsed,
-        note: pass.tag || null,
+        note: pass.tag || (rateLimitRetried ? 'rate_limit_retry' : null),
       };
     }
 

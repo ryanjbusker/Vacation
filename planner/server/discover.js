@@ -35,6 +35,7 @@ import {
   resolvePolishModel,
   slimFactsPayload,
   factsPayloadChars,
+  extractFirstJsonObject,
   GROQ_POLISH_TIMEOUT_MS,
 } from './groq.js';
 import {
@@ -43,6 +44,8 @@ import {
   validateAiPolish,
   applyAiPolish,
   attachPolishIds,
+  extractCachedRewrites,
+  POLISH_PROMPT_VERSION,
 } from './aiPolish.js';
 import { filterVisitableNames } from './poiFilter.js';
 import { discoverDriveCandidates } from './nearby.js';
@@ -58,8 +61,13 @@ import {
   writeEnrichCache,
   stopsHash,
 } from './enrichCache.js';
+import {
+  polishCacheVersion,
+  readPolishCache,
+  writePolishCache,
+} from './polishCache.js';
 
-export { getAiStatus, slimFactsPayload, factsPayloadChars, stopsHash };
+export { getAiStatus, slimFactsPayload, factsPayloadChars, stopsHash, POLISH_PROMPT_VERSION };
 
 function normalizeWeights(weights = {}) {
   const entries = Object.entries(weights);
@@ -416,6 +424,8 @@ function safeDiagReason(err) {
  * When GROQ_API_KEY (or OPENAI_API_KEY) is set, AI polishes wording only.
  * Deterministic plan is source of truth — invalid / timed-out / rate-limited
  * output is discarded (itinerary: null) so the caller keeps the base plan.
+ * Slot-keyed rewrites merge per day; stop-lock failures drop that day only.
+ * Successful wording is cached by stopsHash + prompt/model version.
  *
  * Returns { itinerary, error, model, aiMs, polishKept, discardReason }.
  * error / discardReason are safe (never secrets); callers should not surface
@@ -443,6 +453,12 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
   );
 
   const skeleton = buildPolishSkeleton(baseItinerary);
+  const planHash = stopsHash(attachPolishIds(baseItinerary));
+  const modelForCache = useGroq
+    ? resolvePolishModel()
+    : process.env.OPENAI_MODEL || 'gpt-4o-mini';
+  const cacheVersion = polishCacheVersion(modelForCache);
+
   const facts = {
     ...buildAiFacts(dest, prefs, baseItinerary, features),
     skeleton,
@@ -457,6 +473,12 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
         occasion: compact.occasion,
         userWeights: compact.userWeights,
         selectedStay: compact.selectedStay,
+        dayCount: skeleton.length,
+        slotIds: skeleton.map((d) => ({
+          dayIndex: d.dayIndex,
+          id: d.id,
+          slotIds: d.slotIds,
+        })),
         skeleton: compact.skeleton || skeleton,
       }),
     },
@@ -471,7 +493,7 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
     aiAttempted: true,
   });
 
-  const applyParsed = (parsed, model, note = null) => {
+  const applyParsed = async (parsed, model, note = null, { skipCacheWrite = false } = {}) => {
     const check = validateAiPolish(parsed, skeleton);
     if (!check.ok) {
       return finish({
@@ -481,19 +503,52 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
         promptChars: factsPayloadChars(compact),
       });
     }
+    const applied = applyAiPolish(baseItinerary, parsed);
+    if (!applied.appliedDays) {
+      return finish({
+        itinerary: null,
+        error: applied.discarded?.[0] || 'polish_no_valid_days',
+        model,
+        promptChars: factsPayloadChars(compact),
+      });
+    }
+    if (!skipCacheWrite) {
+      const rewrites = extractCachedRewrites(parsed, skeleton);
+      if (rewrites.length) {
+        await writePolishCache(dest, planHash, polishCacheVersion(model || modelForCache), {
+          rewrites,
+        });
+      }
+    }
     return finish({
-      itinerary: applyAiPolish(baseItinerary, parsed),
+      itinerary: applied.itinerary,
       error: note || null,
       model,
       promptChars: factsPayloadChars(compact),
+      polishCache: skipCacheWrite ? 'hit' : 'write',
     });
   };
+
+  // Warm path: reuse wording for the same stop set + prompt/model version.
+  try {
+    const cached = await readPolishCache(dest, planHash, cacheVersion);
+    if (cached.status === 'hit' && Array.isArray(cached.value?.rewrites)) {
+      return applyParsed(
+        { rewrites: cached.value.rewrites },
+        modelForCache,
+        'polish_cache_hit',
+        { skipCacheWrite: true },
+      );
+    }
+  } catch {
+    /* ignore cache errors — fall through to live polish */
+  }
 
   if (useGroq) {
     const result = await groqChatJson({
       messages,
       timeoutMs: aiTimeoutMs,
-      maxTokens: Number(process.env.AI_MAX_TOKENS) || 1200,
+      maxTokens: Number(process.env.AI_MAX_TOKENS) || 900,
     });
     if (!result.ok) {
       return finish({
@@ -521,7 +576,7 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       body: JSON.stringify({
         model,
         temperature: 0.2,
-        max_tokens: Number(process.env.AI_MAX_TOKENS) || 1200,
+        max_tokens: Number(process.env.AI_MAX_TOKENS) || 900,
         response_format: { type: 'json_object' },
         messages,
       }),
@@ -551,10 +606,8 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
     }
     const text = data.choices?.[0]?.message?.content || '';
     if (!text) return finish({ itinerary: null, error: 'openai_empty_content', model });
-    let parsed;
-    try {
-      parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim());
-    } catch {
+    const parsed = extractFirstJsonObject(text);
+    if (!parsed || typeof parsed !== 'object') {
       return finish({ itinerary: null, error: 'openai_content_json_parse_failed', model });
     }
     return applyParsed(parsed, model);

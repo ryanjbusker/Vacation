@@ -207,7 +207,7 @@ const cityWeights = { city: 50, sightseeing: 40, outdoors: 5, hiking: 5, backpac
     const facts = JSON.parse(sent.messages[1].content);
     assert.equal(Math.round(facts.userWeights.city), 50);
     assert.ok(facts.skeleton, 'expects polish skeleton');
-    assert.match(sent.messages[0].content, /polish|wording|id/i);
+    assert.match(sent.messages[0].content, /polish|wording|rewrites|slotId/i);
     assert.equal(ai.itinerary, null, 'injecting hikes must discard AI output');
   } finally {
     globalThis.fetch = prevFetch;
