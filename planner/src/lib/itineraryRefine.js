@@ -105,18 +105,35 @@ export function finalDedupeItinerary(itinerary, dest = null, { thresholdM = 300 
 
   return (itinerary || []).map((day) => {
     const next = { ...day };
+    // Soft labels (e.g. same dinner) must not repeat across blocks on one day
+    const softSeen = new Set();
+    const scrubDayList = (list) => {
+      const out = [];
+      for (const raw of scrubList(list)) {
+        const text = typeof raw === 'string' ? raw : raw?.text || '';
+        const bare = stripItemLabel(text).toLowerCase();
+        const soft =
+          /^(check in|check-out|check out|depart|flight|all meals|morning yoga|transfer|arrive|nightcap|easy morning)/i.test(
+            bare,
+          ) || /\b(dinner at|lunch at|breakfast at|nightcap)\b/i.test(bare);
+        if (soft && softSeen.has(bare)) continue;
+        if (soft) softSeen.add(bare);
+        out.push(raw);
+      }
+      return out;
+    };
     if (day.blocks) {
       const blocks = {};
       for (const slot of BLOCK_ORDER) {
         const entries = (day.blocks[slot] || []).map((e) =>
           typeof e === 'string' ? { text: e } : { ...e },
         );
-        blocks[slot] = scrubList(entries).map((e) => (typeof e === 'string' ? { text: e } : e));
+        blocks[slot] = scrubDayList(entries).map((e) => (typeof e === 'string' ? { text: e } : e));
       }
       next.blocks = blocks;
       next.items = flattenBlocksToItems(blocks);
     } else {
-      next.items = scrubList(day.items || []).map((x) => (typeof x === 'string' ? x : x.text));
+      next.items = scrubDayList(day.items || []).map((x) => (typeof x === 'string' ? x : x.text));
     }
     return next;
   });

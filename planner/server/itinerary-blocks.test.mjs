@@ -296,6 +296,16 @@ const antigua = {
   });
   assert.ok(itinerary.every((d) => d.blocks), 'Big Bend days need blocks');
   assert.equal(itinerary.filter((d) => d.resortDay).length, 0);
+  // Dinner touches belong in evening only — not duplicated into afternoon
+  for (const d of itinerary) {
+    const aft = (d.blocks.afternoon || []).map((e) => e.text || e).join(' ');
+    const eve = (d.blocks.evening || []).map((e) => e.text || e).join(' ');
+    if (/dinner at 12 gage/i.test(eve)) {
+      assert.ok(!/dinner at 12 gage/i.test(aft), `day ${d.day} dinner should not also be in afternoon`);
+    }
+    const dinners = (d.items || []).filter((i) => /dinner at 12 gage/i.test(i));
+    assert.ok(dinners.length <= 1, `day ${d.day} should list 12 Gage dinner at most once`);
+  }
   console.log('ok: Big Bend M/A/E', itinerary.map((d) => ({ title: d.title, blocks: Object.keys(d.blocks || {}) })));
 }
 

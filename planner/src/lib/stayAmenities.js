@@ -866,35 +866,39 @@ function buildExcursionDayBlocks({
 function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false } } = {}) {
   const arrivalPartial = day.pacing === 'travel' && day.day === 1;
   const departurePartial = day.pacing === 'travel' && day.day > 1;
+  const isEveningish = (t) => /\b(dinner|evening|sunset|nightcap)\b/i.test(String(t));
   const blocks = {
     morning: [],
     afternoon: [],
     evening: [],
   };
-  const items = [...(day.items || [])];
+  const raw = [...(day.items || [])];
+  const dinners = raw.filter(isEveningish);
+  const daytime = raw.filter((t) => !isEveningish(t));
   if (!foodUsed.value && pack.restaurants?.[0] && day.pacing !== 'travel') {
-    items.push(`Dinner at ${pack.restaurants[0]}`);
+    if (!dinners.some((t) => new RegExp(pack.restaurants[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(t))) {
+      dinners.push(`Dinner at ${pack.restaurants[0]}`);
+    }
     foodUsed.value = true;
   }
-  const mid = Math.ceil(items.length / 2) || 1;
+  const mid = Math.ceil(daytime.length / 2) || 1;
   if (arrivalPartial) {
-    blocks.afternoon = items.map((t) => blockEntry(t, { durationHours: 2 }));
-    if (pack.restaurants?.[0]) {
-      blocks.evening = [blockEntry(`Dinner at ${pack.restaurants[0]}`, { durationHours: 2 })];
-    }
+    blocks.afternoon = daytime.map((t) => blockEntry(t, { durationHours: 2 }));
+    blocks.evening = (dinners.length ? dinners : pack.restaurants?.[0] ? [`Dinner at ${pack.restaurants[0]}`] : []).map(
+      (t) => blockEntry(t, { durationHours: 2 }),
+    );
   } else if (departurePartial) {
-    blocks.morning = items.slice(0, 2).map((t) => blockEntry(t, { durationHours: 1.5 }));
+    blocks.morning = daytime.slice(0, 2).map((t) => blockEntry(t, { durationHours: 1.5 }));
     blocks.afternoon = [blockEntry('Depart for home', { durationHours: 2 })];
   } else {
-    blocks.morning = items.slice(0, Math.min(2, mid)).map((t) => blockEntry(t, { durationHours: 2.5 }));
-    blocks.afternoon = items.slice(mid, mid + 2).map((t) => blockEntry(t, { durationHours: 2.5 }));
-    const eve = items.filter((t) => /dinner|evening|sunset/i.test(t));
-    blocks.evening = (eve.length ? eve : items.slice(-1)).map((t) =>
+    blocks.morning = daytime.slice(0, Math.min(2, mid)).map((t) => blockEntry(t, { durationHours: 2.5 }));
+    blocks.afternoon = daytime.slice(mid, mid + 2).map((t) => blockEntry(t, { durationHours: 2.5 }));
+    if (!blocks.afternoon.length && daytime[1]) {
+      blocks.afternoon = [blockEntry(daytime[1], { durationHours: 2 })];
+    }
+    blocks.evening = (dinners.length ? dinners.slice(0, 2) : []).map((t) =>
       blockEntry(t, { durationHours: 2 }),
     );
-    if (!blocks.afternoon.length && items[1]) {
-      blocks.afternoon = [blockEntry(items[1], { durationHours: 2 })];
-    }
   }
   const tips = [`Based at ${hotel.name}${hotel.area ? ` · ${hotel.area}` : ''}.`, ...(day.tips || [])];
   return {
