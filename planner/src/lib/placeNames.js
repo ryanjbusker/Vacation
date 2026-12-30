@@ -21,6 +21,15 @@ export const PLACE_ALIAS_GROUPS = [
     'boggy peak',
     'boggy peak trail',
   ],
+  // Glacier: Swiftcurrent Lake and the Many Glacier lodge lakeshore are one stop.
+  [
+    'swiftcurrent lake',
+    'lakeshore walk along swiftcurrent lake',
+    'sunset along swiftcurrent lake',
+    'swiftcurrent lake shoreline stroll',
+    'many glacier hotel lakeshore',
+    'many glacier lakeshore',
+  ],
 ];
 
 export function attractionKey(name) {

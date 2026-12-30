@@ -2023,17 +2023,36 @@ export function scrubItineraryPlaceholders(itinerary, dest) {
   const nextPoi = (used) => {
     while (poolIdx < pool.length) {
       const n = pool[poolIdx++];
-      const key = n.toLowerCase();
-      if (!used.has(key) && !globalUsed.has(key)) return n;
+      const key = placeCanonicalKey(n) || n.toLowerCase();
+      const aliasUsed = [...globalUsed, ...used].some(
+        (u) => u === key || placesAreSame(u, n) || placesAreSame(u, key),
+      );
+      if (!used.has(key) && !globalUsed.has(key) && !aliasUsed) return n;
     }
     return null;
   };
+  const alreadyPlaced = (n) => {
+    const bare = stripItemLabel(n);
+    if (!bare) return false;
+    const key = placeCanonicalKey(bare) || bare.toLowerCase();
+    if (globalUsed.has(key) || globalUsed.has(bare.toLowerCase())) return true;
+    for (const u of globalUsed) {
+      if (placesAreSame(u, bare) || placesAreSame(u, key)) return true;
+    }
+    return false;
+  };
   const remember = (text) => {
-    const bare = stripItemLabel(text).toLowerCase();
-    if (bare) globalUsed.add(bare);
+    const bare = stripItemLabel(text);
+    const key = placeCanonicalKey(bare) || bare.toLowerCase();
+    if (key) globalUsed.add(key);
+    if (bare) globalUsed.add(bare.toLowerCase());
     // Also remember bare trail names inside Full day: labels
     const full = String(text || '').match(/^Full day:\s*([^(]+)/i);
-    if (full?.[1]) globalUsed.add(full[1].trim().toLowerCase());
+    if (full?.[1]) {
+      const fk = placeCanonicalKey(full[1].trim()) || full[1].trim().toLowerCase();
+      globalUsed.add(fk);
+      globalUsed.add(full[1].trim().toLowerCase());
+    }
   };
   return (itinerary || []).map((day, i) => {
     const departure = i === (itinerary?.length || 0) - 1 && (itinerary?.length || 0) >= 2;
@@ -2052,7 +2071,7 @@ export function scrubItineraryPlaceholders(itinerary, dest) {
           }
           continue;
         }
-        used.add(stripItemLabel(text).toLowerCase());
+        used.add(placeCanonicalKey(stripItemLabel(text)) || stripItemLabel(text).toLowerCase());
         remember(text);
         out.push(entry);
       }
@@ -2111,7 +2130,7 @@ export function scrubItineraryPlaceholders(itinerary, dest) {
         repl =
           parkCompanions.find((n) => {
             if (!n || placesAreSame(n, morningBare)) return false;
-            if (used.has(n.toLowerCase()) || globalUsed.has(n.toLowerCase())) return false;
+            if (alreadyPlaced(n) || used.has(placeCanonicalKey(n) || n.toLowerCase())) return false;
             if (isDestHikeName(dest, n) && !/view trail|overlook|shoreline|lakeshore/i.test(n)) {
               return false;
             }
@@ -2136,7 +2155,7 @@ export function scrubItineraryPlaceholders(itinerary, dest) {
         repl &&
         (isScenicDriveName(repl) ||
           isPlaceholderItem(repl, { destName: dest?.name }) ||
-          globalUsed.has(stripItemLabel(repl).toLowerCase()))
+          alreadyPlaced(repl))
       ) {
         repl = nextPoi(used);
       }
@@ -2166,8 +2185,8 @@ export function scrubItineraryPlaceholders(itinerary, dest) {
       }).filter((n) => {
         if (!okEvening(n) && !stayDinner(n)) return false;
         if (stayDinner(n)) return true;
-        if (sunsetish(n) && globalUsed.has(stripItemLabel(n).toLowerCase())) return false;
-        return !globalUsed.has(stripItemLabel(n).toLowerCase()) || stayDinner(n);
+        if (alreadyPlaced(n)) return false;
+        return true;
       });
       let repl = eveIdeas[0] || null;
       if (!repl) {

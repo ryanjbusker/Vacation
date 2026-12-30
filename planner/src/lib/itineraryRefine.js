@@ -102,22 +102,19 @@ export function finalDedupeItinerary(itinerary, dest = null, { thresholdM = 300 
         /\bsunset and dinner vibe at\b/i.test(text);
       const sunset = isSunsetish(bare, text);
       if (sunset) {
+        // Aliases of a lakeshore already used as a POI count as the same place.
+        if (isDup(bare)) {
+          const sk0 = placeCanonicalKey(bare) || bare.toLowerCase();
+          const priorSunset = [...sunsetCounts.keys()].some(
+            (k) => k === sk0 || placesAreSame(k, bare) || placesAreSame(k, sk0),
+          );
+          if (!priorSunset) continue;
+        }
         let sk = placeCanonicalKey(bare) || bare.toLowerCase();
         for (const existing of sunsetCounts.keys()) {
           if (placesAreSame(existing, bare) || placesAreSame(existing, sk)) {
             sk = existing;
             break;
-          }
-        }
-        // Also treat "Swiftcurrent Lake" / "Sunset along Swiftcurrent Lake" as one spot.
-        if (sk === (placeCanonicalKey(bare) || bare.toLowerCase())) {
-          for (const existing of sunsetCounts.keys()) {
-            const a = existing.replace(/\b(sunset|along|at|stargazing|night-?sky)\b/gi, '').trim();
-            const b = bare.replace(/\b(sunset|along|at|stargazing|night-?sky)\b/gi, '').trim();
-            if (a && b && placesAreSame(a, b)) {
-              sk = existing;
-              break;
-            }
           }
         }
         const n = sunsetCounts.get(sk) || 0;
