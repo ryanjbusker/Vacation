@@ -610,9 +610,14 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
 
   for (const a of osmTourism.attractions || []) pushAttr(a, { osmTags: a.osmTags, source: 'osm' });
   for (const a of wdAttractions) pushAttr(a, { source: 'wikidata' });
-  for (const n of voyage.see || []) pushAttr(n, { source: 'wikivoyage' });
+  for (const n of voyage.see || []) {
+    const label = typeof n === 'string' ? n : n?.name;
+    const beachish = /\b(beach|bay|cove)\b/i.test(label || '');
+    pushAttr(n, { source: 'wikivoyage', kind: beachish ? 'beach' : undefined });
+  }
   for (const x of wikiMentions.filter((m) => m.kind === 'attraction')) {
-    pushAttr(x.name, { source: 'wikipedia' });
+    const beachish = /\b(beach|bay|cove)\b/i.test(x.name || '');
+    pushAttr(x.name, { source: 'wikipedia', kind: beachish ? 'beach' : undefined });
   }
 
   const preferMainIsland =
@@ -664,8 +669,34 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
     return score(b) - score(a);
   });
 
-  const attractions = deduped.slice(0, coastal ? 20 : 16).map((a) => a.name);
-  const attractionMeta = Object.fromEntries(deduped.slice(0, 24).map((a) => [a.name, a]));
+  // Keep many beaches + a broad POI mix for Explore (10–20+ per category when available).
+  const beaches = deduped.filter((a) => a.kind === 'beach' || /\bbeach|bay\b/i.test(a.name));
+  const nonBeach = deduped.filter((a) => !(a.kind === 'beach' || /\bbeach\b/i.test(a.name)));
+  const mixed = [...beaches.slice(0, 24), ...nonBeach].slice(0, coastal ? 48 : 36);
+  const attractions = mixed.map((a) => a.name);
+
+  // Fold hiking routes into attractionMeta so Explore Trails chip is populated.
+  const trailMetaEntries = trails.slice(0, 20).map((t) => [
+    t.name,
+    {
+      name: t.name,
+      kind: 'trail',
+      category: 'trail',
+      lat: t.lat ?? null,
+      lon: t.lon ?? null,
+      description:
+        t.distanceMi != null
+          ? `Hiking route ~${t.distanceMi} mi${t.difficulty ? ` · ${t.difficulty}` : ''}.`
+          : `Trail / path near ${name}.`,
+      source: t.source || 'osm',
+      distanceMi: t.distanceMi ?? null,
+    },
+  ]);
+
+  const attractionMeta = {
+    ...Object.fromEntries(mixed.map((a) => [a.name, a])),
+    ...Object.fromEntries(trailMetaEntries),
+  };
 
   const transport =
     classicTransportBlurb(name, dest) ||
@@ -675,16 +706,16 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
   const points = {
     ...(osmTourism.points || {}),
     ...Object.fromEntries(
-      [...trails, ...(osm.trailheads || []), ...(osm.camps || []), ...deduped]
+      [...trails, ...(osm.trailheads || []), ...(osm.camps || []), ...mixed]
         .filter((f) => f.name && f.lat != null && f.lon != null)
-        .map((f) => [f.name, { lat: f.lat, lon: f.lon }]),
+        .map((f) => [f.name, { lat: f.lat, lon: f.lon, kind: f.kind || 'attraction' }]),
     ),
   };
 
   return {
-    trails: trails.slice(0, 12),
-    trailheads: (osm.trailheads || []).filter((t) => nearDestination(t, dest, 25)),
-    camps: (osm.camps || []).filter((c) => nearDestination(c, dest, 25)),
+    trails: trails.slice(0, 20),
+    trailheads: (osm.trailheads || []).filter((t) => nearDestination(t, dest, 30)),
+    camps: (osm.camps || []).filter((c) => nearDestination(c, dest, 30)),
     attractions,
     attractionMeta,
     transport,

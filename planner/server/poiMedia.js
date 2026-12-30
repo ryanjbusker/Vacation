@@ -118,19 +118,32 @@ export async function enrichAttractionMedia(attractionMeta = {}, { placeName = '
   const titles = entries.map(([name]) => name);
   // Prefer "Name, Place" for disambiguation on Wikipedia
   const titled = titles.map((n) => (placeName ? `${n}, ${placeName.split(/&|,/)[0].trim()}` : n));
-  const mediaByTitle = await fetchWikipediaMedia([...titles, ...titled].slice(0, 24));
+  // Prefer beaches + trails for media fetch so Explore chips stay rich under title caps.
+  const rankedEntries = [...entries].sort(([nameA, infoA], [nameB, infoB]) => {
+    const score = (name, info) => {
+      const k = String(info?.kind || info?.category || '');
+      if (k === 'beach' || /\bbeach\b/i.test(name)) return 0;
+      if (k === 'trail' || k === 'path') return 1;
+      return 2;
+    };
+    return score(nameA, infoA) - score(nameB, infoB);
+  });
+  const mediaTitles = rankedEntries.map(([name]) => name);
+  const mediaByTitle = await fetchWikipediaMedia(
+    [...mediaTitles, ...mediaTitles.map((n) => (placeName ? `${n}, ${placeName.split(/&|,/)[0].trim()}` : n))].slice(0, 36),
+  );
   const placeShort = placeName.split(/&|,/)[0].trim();
 
   // Parallelize geocode + commons fallbacks (bounded) so Netlify stays under the enrich budget.
-  const needGeo = entries
+  const needGeo = rankedEntries
     .filter(([name, info]) => (info.lat ?? points[name]?.lat) == null || (info.lon ?? points[name]?.lon) == null)
-    .slice(0, 6);
-  const needCommons = entries
+    .slice(0, 8);
+  const needCommons = rankedEntries
     .filter(([name, info]) => {
       const media = mediaByTitle[name] || mediaByTitle[`${name}, ${placeShort}`] || {};
       return !(info.image || media.image);
     })
-    .slice(0, 8);
+    .slice(0, 12);
 
   const geoResults = await Promise.all(
     needGeo.map(async ([name]) => {

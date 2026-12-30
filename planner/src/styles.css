@@ -1971,3 +1971,80 @@ button {
     display: block;
   }
 }
+
+/* Where to stay */
+.stay-section {
+  margin: 1.25rem 0 1.75rem;
+}
+
+.stay-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 1rem;
+  margin-top: 0.75rem;
+}
+
+.stay-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--panel, #fff);
+  display: flex;
+  flex-direction: column;
+}
+
+.stay-card.is-selected {
+  border-color: var(--sea-deep, #0a4f52);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sea-deep, #0a4f52) 25%, transparent);
+}
+
+.stay-card-img,
+.stay-card-ph {
+  width: 100%;
+  height: 140px;
+  object-fit: cover;
+  background: linear-gradient(135deg, #d8e6e4, #f0ebe3);
+}
+
+.stay-card-body {
+  padding: 0.85rem 1rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  flex: 1;
+}
+
+.stay-card-body h4 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.stay-tier {
+  display: inline-block;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted, #667);
+  font-weight: 700;
+}
+
+.stay-area {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--muted, #667);
+}
+
+.stay-price {
+  margin: 0.25rem 0 0.5rem;
+  font-size: 0.92rem;
+}
+
+.stay-card .btn {
+  margin-top: auto;
+  align-self: stretch;
+}
+
+.cost-breakdown .summary-item .label {
+  font-size: 0.78rem;
+  line-height: 1.25;
+}

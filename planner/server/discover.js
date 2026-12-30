@@ -46,6 +46,8 @@ import { DEFAULT_HOME, withinMaxDriveHours } from '../src/lib/drive.js';
 import { dedupeByProximity } from '../src/lib/explore.js';
 import { enrichAttractionMedia } from './poiMedia.js';
 import { resolveArrivalAirport } from './airports.js';
+import { enrichDestinationLodging } from './lodging.js';
+import { applyLodgingRates } from '../src/lib/lodging.js';
 
 export { getAiStatus };
 
@@ -93,15 +95,8 @@ function dedupeByName(destinations) {
 /**
  * Attach real OSM/Wikipedia trails & attractions to a destination.
  */
-export async function enrichDestinationWithTrails(dest, nights = 4) {
-  if (!dest?.live) {
-    return {
-      destination: dest,
-      features: null,
-      noVerifiedBackpacking: false,
-    };
-  }
-
+export async function enrichDestinationWithTrails(dest, nights = 4, prefs = {}) {
+  // Curated seeds still get trails/POIs (classic corridors + OSM) so Explore isn't empty.
   const features = await gatherPlaceFeatures(dest);
   const grounded = buildGroundedRoutes(dest, features, nights);
   const ideas = buildGroundedIdeas(dest, features, grounded.routes);
@@ -130,12 +125,47 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
       rawMeta[name] = typeof a === 'string' ? { name } : { ...a };
     }
   }
+  // Fold hiking routes / trail features into Explore Trails (classic corridors included).
+  for (const t of features.trails || []) {
+    if (!t?.name || rawMeta[t.name]) continue;
+    rawMeta[t.name] = {
+      name: t.name,
+      kind: 'trail',
+      lat: t.lat ?? null,
+      lon: t.lon ?? null,
+      description:
+        t.distanceMi != null ? `Hiking route ~${t.distanceMi} mi.` : `Trail near ${dest.name}.`,
+      source: t.source || 'trail',
+    };
+  }
+  for (const route of grounded.routes || []) {
+    if (route?.name && !rawMeta[route.name] && /trail|hike|loop|path/i.test(route.name)) {
+      rawMeta[route.name] = {
+        name: route.name,
+        kind: 'trail',
+        description: route.summary || route.name,
+        source: 'route',
+      };
+    }
+    for (const stop of route.stops || []) {
+      if (!stop?.name || rawMeta[stop.name]) continue;
+      if (!/trail|hike|peak|pass|overlook|lookout|camp/i.test(`${stop.name} ${stop.type || ''}`)) continue;
+      rawMeta[stop.name] = {
+        name: stop.name,
+        kind: stop.type === 'trailhead' ? 'trail' : 'trail',
+        lat: stop.lat ?? null,
+        lon: stop.lon ?? null,
+        description: stop.tip || `Stop on ${route.name || 'trail'}`,
+        source: 'route',
+      };
+    }
+  }
   const attractionMeta = await enrichAttractionMedia(rawMeta, {
     placeName: dest.name,
     points: features.points || {},
   });
 
-  const enriched = {
+  let enriched = {
     ...dest,
     routes: grounded.routes,
     itineraryIdeas: ideas.itineraryIdeas,
@@ -151,8 +181,9 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
       trailCount: features.trails.length,
       campCount: features.camps.length,
       attractionCount: features.attractions.length,
-      trailNames: features.trails.slice(0, 8).map((t) => t.name),
-      attractionNames: features.attractions.slice(0, 8),
+      beachCount: Object.values(attractionMeta).filter((v) => v?.kind === 'beach').length,
+      trailNames: features.trails.slice(0, 12).map((t) => t.name),
+      attractionNames: features.attractions.slice(0, 12),
       dayThemes: ideas.dayThemes || null,
       placePoints: features.points || {},
       arrivalAirport: features.arrivalAirport || null,
@@ -161,6 +192,13 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
     noVerifiedBackpacking,
     noVerifiedRouteNote: note,
   };
+
+  try {
+    enriched = await enrichDestinationLodging(enriched, { ...prefs, nights });
+  } catch (err) {
+    console.warn('lodging enrich failed', err.message);
+    enriched = applyLodgingRates(enriched, { budget: prefs.budget, nights });
+  }
 
   return { destination: enriched, features: { ...features, attractionMeta }, noVerifiedBackpacking };
 }
@@ -538,27 +576,29 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
   let features = null;
 
   // Airport resolve is curated/fast — always race it so Explore/flight tips survive slow OSM.
-  const airportPromise = dest?.live
-    ? resolveArrivalAirport(dest, { timeoutMs: 5000 }).catch(() => null)
-    : Promise.resolve(null);
+  const airportPromise = resolveArrivalAirport(dest, { timeoutMs: 5000 }).catch(() => null);
 
-  if (dest?.live) {
-    // Cap enrichment so Groq still has budget inside Netlify's ~26–30s limit.
-    // Without AI keys, spend more of the budget on OSM/Wikipedia so Explore cards populate.
-    const hasAi = Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY);
-    const enrichBudgetMs = hasAi ? 12000 : 22000;
-    const enrich = enrichDestinationWithTrails(dest, nights);
-    let timer;
-    const timed = await Promise.race([
-      enrich.then((v) => ({ ok: true, v })),
-      new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false }), enrichBudgetMs); }),
-    ]);
-    clearTimeout(timer);
-    if (timed.ok) {
-      dest = timed.v.destination;
-      features = timed.v.features;
-    } else {
-      console.warn('enrichDestinationWithTrails timed out; using destination as-is');
+  // Cap enrichment so Groq still has budget inside Netlify's ~26–30s limit.
+  // Without AI keys, spend more of the budget on OSM/Wikipedia so Explore cards populate.
+  // Curated seeds also run enrichment (classic corridors + OSM) for trails/beaches/stays.
+  const hasAi = Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY);
+  const enrichBudgetMs = hasAi ? 12000 : 22000;
+  const enrich = enrichDestinationWithTrails(dest, nights, safePrefs);
+  let timer;
+  const timed = await Promise.race([
+    enrich.then((v) => ({ ok: true, v })),
+    new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false }), enrichBudgetMs); }),
+  ]);
+  clearTimeout(timer);
+  if (timed.ok) {
+    dest = timed.v.destination;
+    features = timed.v.features;
+  } else {
+    console.warn('enrichDestinationWithTrails timed out; applying lodging rates only');
+    try {
+      dest = await enrichDestinationLodging(dest, safePrefs);
+    } catch {
+      dest = applyLodgingRates(dest, { budget: safePrefs.budget, nights });
     }
   }
 

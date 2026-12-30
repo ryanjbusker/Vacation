@@ -42,6 +42,13 @@ import {
   filterCardsByCategory,
   EXPLORE_CATEGORIES,
 } from './lib/explore.js';
+import {
+  applyLodgingRates,
+  buildStayOptions,
+  pickDefaultHotel,
+  lodgingTierFromBudget,
+  inferLodgingMarket,
+} from './lib/lodging.js';
 
 const state = {
   step: 'home', // home | prefs | results | itinerary | loading | lookup | trips
@@ -91,6 +98,7 @@ const state = {
   planTab: 'itinerary', // itinerary | explore
   driveRoute: null,
   driveWarning: null,
+  selectedHotel: null,
 };
 
 const FEATURED = ['banff', 'zion', 'big-bend', 'barcelona', 'asheville'];
@@ -179,6 +187,8 @@ function render() {
       mountTripMap('#trip-map', {
         dest: state.selected.dest,
         itinerary: state.itinerary,
+        hotels: state.selected.dest.stayOptions || [],
+        selectedHotelId: state.selectedHotel?.id || null,
       });
     });
   }
@@ -639,7 +649,26 @@ function renderLookup() {
   `;
 }
 
+function ensureStayOptions(dest) {
+  if (!dest) return dest;
+  if (dest.stayOptions?.length) return dest;
+  const market = inferLodgingMarket(dest);
+  const tier = lodgingTierFromBudget(state.prefs.budget, state.prefs.nights, market);
+  const rated = applyLodgingRates(dest, {
+    budget: state.prefs.budget,
+    nights: state.prefs.nights,
+    tier,
+  });
+  const stay = buildStayOptions(rated, {
+    budget: state.prefs.budget,
+    nights: state.prefs.nights,
+    tier,
+  });
+  return { ...rated, stayOptions: stay.hotels, lodgingTier: stay.tier, lodgingMarket: stay.market };
+}
+
 function costOptsFromPrefs() {
+  const hotel = state.selectedHotel;
   return {
     homeAirport: state.prefs.homeAirport || 'IAH',
     travelMode: state.prefs.travelMode || 'fly',
@@ -647,7 +676,47 @@ function costOptsFromPrefs() {
     mpg: state.prefs.mpg,
     gasPrice: state.prefs.gasPrice,
     driveRoute: state.driveRoute,
+    selectedHotel: hotel,
+    lodgingNightly: hotel?.nightly,
+    allInclusive: Boolean(hotel?.allInclusive),
+    foodDaily: hotel?.allInclusive ? 0 : undefined,
+    lodgingTier: state.selected?.dest?.lodgingTier,
   };
+}
+
+function renderStaySection(dest) {
+  const hotels = dest.stayOptions || [];
+  if (!hotels.length) return '';
+  const selectedId = state.selectedHotel?.id || null;
+  return `
+    <section class="stay-section print-hide" aria-label="Where to stay">
+      <h3 class="cost-heading">Where to stay</h3>
+      <p class="estimate-note">Options matched to your ~${formatMoney(state.prefs.budget)} budget (${escapeHtml(dest.lodgingTier || 'mid')} tier). Pick one to lock lodging into the trip total.${dest.lodgingAllInclusive ? ' Luxury Caribbean stays are often all-inclusive (food folded into the room rate).' : ''}</p>
+      <div class="stay-grid">
+        ${hotels
+          .map((h) => {
+            const active = selectedId === h.id;
+            const range =
+              h.nightlyMin && h.nightlyMax
+                ? `${formatMoney(h.nightlyMin)}–${formatMoney(h.nightlyMax)}/night`
+                : `${formatMoney(h.nightly)}/night`;
+            return `
+          <article class="stay-card ${active ? 'is-selected' : ''}">
+            ${h.image ? `<img class="stay-card-img" src="${escapeAttr(h.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : '<div class="stay-card-ph" aria-hidden="true"></div>'}
+            <div class="stay-card-body">
+              <span class="stay-tier">${escapeHtml(h.tier || 'mid')}${h.allInclusive ? ' · all-inclusive' : ''}</span>
+              <h4>${escapeHtml(h.name)}</h4>
+              <p class="stay-area">${escapeHtml(h.area || dest.name || '')}</p>
+              <p>${escapeHtml((h.description || '').slice(0, 140))}</p>
+              <p class="stay-price"><strong>${escapeHtml(range)}</strong> · est. ${formatMoney(h.nightly)}/night</p>
+              <button type="button" class="btn ${active ? 'btn-secondary' : 'btn-primary'}" data-action="select-hotel" data-id="${escapeAttr(h.id)}">${active ? 'Selected' : 'Stay here'}</button>
+            </div>
+          </article>`;
+          })
+          .join('')}
+      </div>
+    </section>
+  `;
 }
 
 function driveWarningHtml(dest) {
@@ -804,7 +873,15 @@ function renderDestCard(item, index) {
 }
 
 function renderItinerary() {
-  const { dest, match, cost: rawCost } = state.selected;
+  let { dest, match, cost: rawCost } = state.selected;
+  dest = ensureStayOptions(dest);
+  if (state.selected?.dest) state.selected.dest = dest;
+  if (!state.selectedHotel && dest.stayOptions?.length) {
+    state.selectedHotel = pickDefaultHotel(
+      { hotels: dest.stayOptions },
+      dest.lodgingTier || 'mid',
+    );
+  }
   const days = state.itinerary;
   const prefs = state.prefs;
   const dayCount = days.length || tripDayCount(prefs.nights);
@@ -838,16 +915,18 @@ function renderItinerary() {
         <div class="summary-item"><div class="label">Est. total</div><div class="value">${formatMoney(cost.total)}</div></div>
         ${
           isDrive
-            ? `<div class="summary-item"><div class="label">Drive fuel (RT)</div><div class="value">${formatMoney(cost.driveFuel || 0)}</div></div>
-               <div class="summary-item"><div class="label">One-way</div><div class="value">${escapeHtml(String(cost.oneWayMi || '?'))} mi · ${escapeHtml(cost.durationText || '?')}</div></div>
-               ${cost.overnightLodging ? `<div class="summary-item"><div class="label">Road overnights</div><div class="value">${formatMoney(cost.overnightLodging)}</div></div>` : ''}`
-            : `<div class="summary-item"><div class="label">Flights (${escapeHtml(cost.homeAirport || 'IAH')})</div><div class="value">${formatMoney(cost.flights || 0)}</div></div>`
+            ? `<div class="summary-item"><div class="label">Drive fuel (round trip)</div><div class="value">${formatMoney(cost.driveFuel || 0)}</div></div>
+               <div class="summary-item"><div class="label">One-way drive</div><div class="value">${escapeHtml(String(cost.oneWayMi || '?'))} mi · ${escapeHtml(cost.durationText || '?')}</div></div>
+               ${cost.overnightLodging ? `<div class="summary-item"><div class="label">Road overnight lodging</div><div class="value">${formatMoney(cost.overnightLodging)}</div></div>` : ''}`
+            : `<div class="summary-item"><div class="label">Flights (RT from ${escapeHtml(cost.homeAirport || 'IAH')})</div><div class="value">${formatMoney(cost.flights || 0)}</div></div>`
         }
-        <div class="summary-item"><div class="label">Lodging (${prefs.nights}n)</div><div class="value">${formatMoney(cost.lodging)}</div></div>
-        <div class="summary-item"><div class="label">Food</div><div class="value">${formatMoney(cost.food)}</div></div>
+        <div class="summary-item"><div class="label">Lodging (${formatMoney(cost.lodgingNightly || Math.round((cost.lodging || 0) / Math.max(1, prefs.nights)))} × ${prefs.nights} nights)</div><div class="value">${formatMoney(cost.lodging)}</div></div>
+        <div class="summary-item"><div class="label">Food${cost.lodgingAllInclusive ? ' (incl. in lodging)' : ` (${formatMoney(cost.foodDaily || 0)} × ${cost.foodDays || dayCount} days)`}</div><div class="value">${formatMoney(cost.food)}</div></div>
         <div class="summary-item"><div class="label">Activities</div><div class="value">${formatMoney(cost.activities)}</div></div>
         <div class="summary-item"><div class="label">Local transit</div><div class="value">${formatMoney(cost.transport || cost.localTransport || 0)}</div></div>
       </div>
+      ${cost.lodgingHotel ? `<p class="estimate-note">Lodging based on <strong>${escapeHtml(cost.lodgingHotel)}</strong>${cost.lodgingAllInclusive ? ' (all-inclusive — meals included in the nightly rate)' : ''}.</p>` : ''}
+      ${renderStaySection(dest)}
       ${
         isDrive
           ? `<div class="drive-details print-hide">
@@ -863,10 +942,10 @@ function renderItinerary() {
       }
       <p class="budget-banner budget-${cmp.status}" role="status">${escapeHtml(cmp.label)} · your budget ${formatMoney(prefs.budget)}${cmp.pct != null ? ` · ${cmp.pct}% used` : ''}</p>
 
-      ${hasMapData(dest, days) ? `<div class="map-block print-hide">
+      ${hasMapData(dest, days, dest.stayOptions || []) ? `<div class="map-block print-hide">
         <h2 class="map-title">Trip map</h2>
         <div id="trip-map" class="trip-map" role="region" aria-label="Map of itinerary stops"></div>
-        <p class="estimate-note">${mapped ? (days.some((d) => d.segment) ? 'Numbered pins mark each day’s stops. Orange lines show trekking segments.' : 'Numbered pins mark each day’s stops.') : 'Showing the destination area. Individual stops for this trip have no mapped coordinates.'}</p>
+        <p class="estimate-note">${mapped ? (days.some((d) => d.segment) ? 'Numbered pins mark each day’s stops. Orange lines show trekking segments.' : 'Numbered pins mark each day’s stops.') : 'Showing the destination area.'} Stay options appear as brown pins when coordinates are known.</p>
       </div>` : ''}
 
       <div class="section-head plan-tabs-head">
@@ -940,6 +1019,7 @@ function renderExplorePanel(dest) {
     features,
     weights: state.prefs.weights,
     attractionMeta: meta,
+    filterByWeights: false,
   });
   const pickedIds = new Set(state.myPlan.map((p) => p.id));
   const remaining = allCards.filter((c) => !pickedIds.has(c.id));
@@ -1276,6 +1356,7 @@ async function buildItineraryForItem(item) {
   state.myPlan = [];
   state.planTab = 'itinerary';
   state.exploreCategory = 'all';
+  state.selectedHotel = null;
   state.loadingKind = 'itinerary';
   state.loading = true;
   state.loadingMessage = item.dest.live
@@ -1341,6 +1422,14 @@ async function buildItineraryForItem(item) {
   } catch (err) {
     console.warn('Grounded itinerary failed, using local draft', err);
     state.error = `We couldn’t reach the itinerary service (${err.message}). Showing a draft plan.`;
+  }
+
+  state.selected.dest = ensureStayOptions(state.selected.dest);
+  if (!state.selectedHotel) {
+    state.selectedHotel = pickDefaultHotel(
+      { hotels: state.selected.dest.stayOptions || [] },
+      state.selected.dest.lodgingTier || 'mid',
+    );
   }
 
   const cost = estimateTripCost(state.selected.dest, state.prefs.nights, costOptsFromPrefs());
@@ -1719,6 +1808,23 @@ const actions = {
   },
   'explore-cat': (el) => {
     state.exploreCategory = el.dataset.cat || 'all';
+    render();
+  },
+  'select-hotel': (el) => {
+    const id = el.dataset.id;
+    const hotels = state.selected?.dest?.stayOptions || [];
+    const hotel = hotels.find((h) => h.id === id);
+    if (!hotel) return;
+    state.selectedHotel = hotel;
+    if (state.selected?.dest) {
+      state.selected.dest = {
+        ...state.selected.dest,
+        nightlyLodging: hotel.nightly,
+        lodgingAllInclusive: Boolean(hotel.allInclusive),
+        dailyFood: hotel.allInclusive ? 0 : state.selected.dest.dailyFood,
+        selectedHotelName: hotel.name,
+      };
+    }
     render();
   },
   'add-to-plan': (el) => {

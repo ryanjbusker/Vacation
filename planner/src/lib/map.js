@@ -27,14 +27,18 @@ export function destroyTripMap() {
   }
 }
 
-export function hasMapData(dest, itinerary = []) {
-  return hasCoords(dest) || itinerary.some((d) => (d.stops || []).some(hasCoords));
+export function hasMapData(dest, itinerary = [], hotels = []) {
+  return (
+    hasCoords(dest) ||
+    itinerary.some((d) => (d.stops || []).some(hasCoords)) ||
+    (hotels || []).some(hasCoords)
+  );
 }
 
-export function mountTripMap(el, { dest, itinerary = [] } = {}) {
+export function mountTripMap(el, { dest, itinerary = [], hotels = [], selectedHotelId = null } = {}) {
   destroyTripMap();
   const node = typeof el === 'string' ? document.querySelector(el) : el;
-  if (!node || !hasMapData(dest, itinerary)) return null;
+  if (!node || !hasMapData(dest, itinerary, hotels)) return null;
 
   const map = L.map(node, { scrollWheelZoom: false });
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -78,8 +82,24 @@ export function mountTripMap(el, { dest, itinerary = [] } = {}) {
     bounds.push(ll);
   }
 
+  for (const h of hotels || []) {
+    if (!hasCoords(h)) continue;
+    const ll = [Number(h.lat), Number(h.lon)];
+    bounds.push(ll);
+    const selected = selectedHotelId && h.id === selectedHotelId;
+    L.circleMarker(ll, {
+      radius: selected ? 10 : 7,
+      color: selected ? '#8b4513' : '#5c4033',
+      fillColor: selected ? '#c45c26' : '#a67c52',
+      fillOpacity: 0.9,
+      weight: selected ? 3 : 1,
+    })
+      .bindPopup(popup(h.name, `${h.area || 'Stay'} · ~$${h.nightly}/night`))
+      .addTo(map);
+  }
+
   if (bounds.length > 1) map.fitBounds(bounds, { padding: [30, 30], maxZoom: 14 });
-  else map.setView(bounds[0], 11);
+  else if (bounds.length) map.setView(bounds[0], 11);
 
   setTimeout(() => activeMap === map && map.invalidateSize(), 60);
   activeMap = map;

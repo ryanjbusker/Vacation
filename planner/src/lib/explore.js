@@ -120,7 +120,7 @@ export function categoriesFromWeights(weights = {}) {
     cats.add('beach');
     cats.add('water');
   }
-  if ((w.hiking || 0) >= 15 || (w.outdoors || 0) >= 20) {
+  if ((w.hiking || 0) >= 10 || (w.outdoors || 0) >= 15 || (w.backpacking || 0) >= 10) {
     cats.add('trail');
     cats.add('outdoors');
   }
@@ -170,7 +170,10 @@ export function filterCardsByCategory(cards, category = 'all') {
 /**
  * Build activity cards from destination ideas, routes, attractionMeta, and features.
  */
-export function buildActivityCards(dest, { features = [], weights = {}, attractionMeta = null } = {}) {
+export function buildActivityCards(
+  dest,
+  { features = [], weights = {}, attractionMeta = null, filterByWeights = true } = {},
+) {
   const cards = [];
   const push = (card) => {
     if (!card?.name) return;
@@ -285,7 +288,8 @@ export function buildActivityCards(dest, { features = [], weights = {}, attracti
   let deduped = dedupeByProximity(cards, { thresholdM: 300 });
   // Merge better descriptions/images onto name duplicates already handled by proximity
   deduped = scoreAndSortCards(deduped, weights);
-  return filterCardsByWeights(deduped, weights);
+  // Explore chips need full category coverage — weight filter only for ranking-sensitive flows.
+  return filterByWeights ? filterCardsByWeights(deduped, weights) : deduped;
 }
 
 export function scoreAndSortCards(cards, weights = {}) {
