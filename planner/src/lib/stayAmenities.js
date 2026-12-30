@@ -435,17 +435,18 @@ function buildResortDay({ dayNum, totalDays, hotel, pack, usedAmenities, dest })
   };
 }
 
-function lightHotelTouch(day, hotel, pack) {
+function lightHotelTouch(day, hotel, pack, { foodUsed = { value: false } } = {}) {
   if (!hotel?.name || day.resortDay) return day;
   const tips = [...(day.tips || [])];
   const items = [...(day.items || [])];
-  const touch = (pack.amenities || []).find((a) => a.category === 'food') ||
-    (pack.amenities || [])[0];
-  if (touch && items.length < 5 && !items.some((i) => i.includes(hotel.name))) {
-    // Prefer dinner touch on non-travel evenings
-    if (day.pacing !== 'travel' || day.day === 1) {
-      items.push(touch.label);
-    }
+  const foodTouch = (pack.amenities || []).find((a) => a.category === 'food');
+  const relaxTouch = (pack.amenities || []).find((a) => a.category === 'relax' || a.category === 'nightlife');
+  // One signature dinner across the trip; other days get a lighter evening touch.
+  if (!foodUsed.value && foodTouch && items.length < 5 && day.pacing !== 'travel') {
+    items.push(foodTouch.label);
+    foodUsed.value = true;
+  } else if (relaxTouch && items.length < 5 && day.day === 1) {
+    items.push(relaxTouch.label);
   }
   tips.unshift(`Start from ${hotel.name}${hotel.area ? ` · ${hotel.area}` : ''}.`);
   return {
@@ -572,10 +573,11 @@ export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = nul
     }
   }
 
+  const foodUsed = { value: false };
   out = out.map((day) => {
     if (day.resortDay) return day;
     if (resort) return enrichExcursionDay(day, dest, hotel, pack, usedNames);
-    return lightHotelTouch(day, hotel, pack);
+    return lightHotelTouch(day, hotel, pack, { foodUsed });
   });
 
   return out.map((d, i) => ({ ...d, day: i + 1 }));
