@@ -27,6 +27,9 @@ import {
   inferLodgingMarket,
 } from './lodging.js';
 import { applyStayAwareItinerary } from './stayAmenities.js';
+import { allocateInterestSlots } from './weightAlloc.js';
+
+export { allocateInterestSlots };
 
 const ACTIVITY_IDS = ['sightseeing', 'hiking', 'outdoors', 'city', 'backpacking', 'beach'];
 
@@ -722,37 +725,9 @@ export function pickBackpackingRoute(dest, nights) {
  * Assign each day a focus in proportion to the user's weights.
  * A 5% interest on a 5-day trip gets no day; a 60% interest gets about three.
  */
+/** Day-focus list via largest-remainder (+ min slot for interests ≥15%). */
 export function allocateDayFocus(weights, count) {
-  const entries = Object.entries(normalizeWeights(weights)).filter(([, w]) => w > 0);
-  const total = entries.reduce((a, [, w]) => a + w, 0);
-  const quotas = entries.map(([key, w]) => {
-    const exact = (w / total) * count;
-    return { key, w, exact, n: Math.floor(exact) };
-  });
-  let left = count - quotas.reduce((a, q) => a + q.n, 0);
-  const byRemainder = [...quotas].sort(
-    (a, b) => b.exact - b.n - (a.exact - a.n) || b.w - a.w,
-  );
-  for (const q of byRemainder) {
-    if (left <= 0) break;
-    q.n += 1;
-    left -= 1;
-  }
-  // Interleave so the same focus is spread across the trip.
-  const placed = Object.fromEntries(quotas.map((q) => [q.key, 0]));
-  const out = [];
-  for (let i = 0; i < count; i++) {
-    const candidates = quotas.filter((q) => placed[q.key] < q.n);
-    candidates.sort((a, b) => {
-      const da = ((i + 1) * a.n) / count - placed[a.key];
-      const db = ((i + 1) * b.n) / count - placed[b.key];
-      return db - da || b.w - a.w;
-    });
-    const pick = candidates[0]?.key || 'sightseeing';
-    placed[pick] = (placed[pick] || 0) + 1;
-    out.push(pick);
-  }
-  return out;
+  return allocateInterestSlots(weights, count, { minPct: 15 });
 }
 
 function makePlanState(dest, routes, weights) {
@@ -1201,7 +1176,13 @@ export function inferDayFocus(items = [], fallback = 'sightseeing') {
   if (fallback === 'backpacking' || /\bbackpacking\b/.test(text)) {
     return 'backpacking';
   }
-  // Historic harbour/dockyard/fort first — not "beach" just because a harbour is on the coast.
+  const hasHike = /\b(\d+(\.\d+)?\s*mi|trail|hike|trek|summit|peak)\b/.test(text);
+  // Keep allocated hiking days as hiking even when a dockyard/beach filler is present.
+  if (fallback === 'hiking' && hasHike) return 'hiking';
+  if (hasHike && !/\bsnorkel|beach day\b/.test(text)) {
+    return 'hiking';
+  }
+  // Historic harbour/dockyard/fort — not "beach" just because a harbour is on the coast.
   if (/\b(fort|dockyard|ruins|heritage|landmark|castle|monument|plantation|windmill|naval)\b/.test(text)) {
     return 'sightseeing';
   }
@@ -1210,10 +1191,6 @@ export function inferDayFocus(items = [], fallback = 'sightseeing') {
   }
   if (/\b(beach|snorkel(?:ing)?|reef|catamaran|sail(?:ing)?|swim(?:ming)?|stingray|resort|spa|relax)\b/.test(text)) {
     return 'beach';
-  }
-  // Sunset lookout alone is outdoors unless paired with a beach word above.
-  if (/\b(\d+(\.\d+)?\s*mi|trail|hike|trek)\b/.test(text) && !/\bsnorkel|beach day\b/.test(text)) {
-    return 'hiking';
   }
   if (/\b(museum|gallery|cathedral|temple|old town|market|neighborhood|district|nightlife|dinner|food)\b/.test(text)) {
     return 'city';

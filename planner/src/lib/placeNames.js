@@ -10,6 +10,17 @@ export const PLACE_ALIAS_GROUPS = [
   ['half moon bay', 'half moon bay beach', 'mill reef half moon bay', 'mill reef–half moon bay', 'mill reef-half moon bay'],
   ['devils bridge', 'devil bridge'],
   ['stingray city', 'sting ray city'],
+  // Same Antigua summit under several OSM / local names
+  [
+    'signal hill / mt obama',
+    'signal hill',
+    'mount obama trail',
+    'mt obama trail',
+    'mount obama',
+    'mt obama',
+    'boggy peak',
+    'boggy peak trail',
+  ],
 ];
 
 export function attractionKey(name) {

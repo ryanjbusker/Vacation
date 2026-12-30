@@ -6,6 +6,7 @@
 
 import { driveHaversineMi } from './drive.js';
 import { placeCanonicalKey, placesAreSame } from './placeNames.js';
+import { allocateInterestSlots } from './weightAlloc.js';
 import {
   blockEntry,
   ensureItineraryBlocks,
@@ -14,6 +15,8 @@ import {
   formatBlockEntry,
   stripItemLabel,
 } from './itineraryRefine.js';
+
+export { allocateInterestSlots };
 
 function tripDayCount(nights) {
   return Math.max(1, Number(nights) || 1) + 1;
@@ -327,7 +330,7 @@ export function isResortStay(hotel, amenities = null) {
 
 /**
  * How many mid-trip "Resort day" blocks to schedule.
- * Responds to beach vs trail/city weights and the More resort / More exploring toggle.
+ * Proportional to beach weight share — occasion softens tone, it does not override sliders.
  */
 export function countResortDays({
   nights = 4,
@@ -346,40 +349,25 @@ export function countResortDays({
   const trail = (w.hiking || 0) + (w.outdoors || 0) + (w.backpacking || 0);
   const urban = (w.sightseeing || 0) + (w.city || 0);
 
-  let n = 0;
-  if (occasion === 'honeymoon' && beach >= 25) n = Math.max(1, Math.round(mid * 0.35));
-  else if (occasion === 'honeymoon') n = Math.max(1, Math.round(mid * 0.3));
-  else if (beach >= 40) n = Math.max(1, Math.round(mid * 0.35));
-  else if (beach >= 25) n = Math.max(1, Math.round(mid * 0.3));
-  else if (beach >= 15) n = Math.max(1, Math.round(mid * 0.25));
-  else n = mid >= 4 ? 1 : 0;
+  // Beach share of mid days (24% of 4 ≈ 1). Occasion never forces above this.
+  let n = Math.round((beach / 100) * mid);
+  if (beach >= 15 && n < 1) n = 1;
+  if (beach < 12) n = 0;
 
-  // Trail- or city-heavy trips should not fill mid-days with resort templates
-  if (trail >= 40 && beach < 20) n = Math.min(n, 0);
-  else if (trail >= 30 && beach < 25) n = Math.min(n, 1);
-  if (urban >= 35 && beach < 20) n = Math.min(n, beach >= 15 ? 1 : 0);
-  // Honeymoon should not force a resort day when beach weight is low
-  if (occasion === 'honeymoon' && beach < 15) n = Math.min(n, urban >= 30 || trail >= 30 ? 0 : n);
+  // Soft occasion nudge only when beach already owns a clear share
+  if (occasion === 'honeymoon' && beach >= 35 && n < 1) n = 1;
+
+  if (trail >= 40 && beach < 20) n = 0;
+  else if (trail >= beach && trail >= 25 && beach < 30) n = Math.min(n, beach >= 20 ? 1 : 0);
+  if (urban >= 40 && beach < 20) n = Math.min(n, beach >= 15 ? 1 : 0);
 
   if (resortBalance === 'more_resort') {
-    n = Math.min(mid, Math.max(n + 1, nights <= 5 ? 2 : n + 1));
-    if (nights <= 5) n = Math.min(2, Math.max(n, beach >= 15 ? 2 : 1));
+    n = Math.min(mid, Math.max(n + 1, beach >= 15 ? Math.min(2, n + 1) : n));
   } else if (resortBalance === 'more_explore') {
-    n = Math.max(0, Math.min(1, n - 1));
-    if (beach < 40 || trail >= 30) n = 0;
+    n = Math.max(0, n - 1);
+    if (beach < 35) n = 0;
   } else {
-    // Prefer ~3 off-property days, but never re-inflate resort days we already
-    // suppressed for trail/city-heavy weights.
-    const excursionTarget = nights <= 5 ? 3 : Math.max(2, mid - 2);
-    const fromTarget = Math.max(0, mid - excursionTarget);
-    if (beach >= 20 && trail < 30 && urban < 35) {
-      n = Math.min(nights <= 5 ? 2 : 3, Math.max(fromTarget, Math.min(n, 2)));
-    } else {
-      n = Math.min(nights <= 5 ? 2 : 3, n);
-    }
-    if (occasion === 'honeymoon' && beach >= 25 && trail < 35 && urban < 40) n = Math.max(1, n);
-    if (trail >= beach && trail >= 30) n = Math.min(n, beach >= 20 ? 1 : 0);
-    if (urban >= 35 && beach < 15) n = 0;
+    n = Math.min(nights <= 5 ? 2 : 3, n);
   }
 
   return Math.min(mid, n);
@@ -562,7 +550,7 @@ export function nearbyExcursionIdeas(
   }
 
   const w = normalizeWeights(weights);
-  const trailHeavy = (w.hiking || 0) + (w.outdoors || 0) >= 35;
+  const trailHeavy = (w.hiking || 0) >= 15 || (w.hiking || 0) + (w.outdoors || 0) >= 30;
   const urbanHeavy = (w.city || 0) + (w.sightseeing || 0) >= 35 && (w.beach || 0) < 20;
   const beachHeavy = (w.beach || 0) >= 35 && (w.hiking || 0) < 15;
 
@@ -866,10 +854,26 @@ function buildDepartureDay({ hotel, pack, dest, usedNames, usedAmenities, seedIt
       ? blockEntry(morningAct.label, { durationHours: morningAct.durationHours || 1.5, travelNote: 'on property' })
       : blockEntry(`Easy morning at ${hotel.name}`, { durationHours: 1.5, travelNote: 'on property' }),
   ];
+  const origin = { lat: hotel?.lat ?? dest?.lat, lon: hotel?.lon ?? dest?.lon };
   for (const it of seedItems) {
     if (morning.length >= 2) break;
     const bare = stripItemLabel(it);
     if (/depart|check out|flight/i.test(bare)) continue;
+    // Keep hikes off departure mornings unless short + close to the stay
+    const looksHike = /\b(trail|hike|mi\b|summit|peak|obama|signal hill|boggy)\b/i.test(bare);
+    if (looksHike) {
+      const distMatch = String(it).match(/([\d.]+)\s*mi/i);
+      const catalog = ANTIGUA_HIKE_CATALOG.find((h) => placesAreSame(h.name, bare));
+      const distMi = distMatch ? Number(distMatch[1]) : catalog?.distanceMi;
+      const pt = dest?.placePoints?.[bare] || dest?.attractionMeta?.[bare];
+      let driveMi = null;
+      if (origin.lat != null && pt?.lat != null) {
+        driveMi = driveHaversineMi(origin, { lat: pt.lat, lon: pt.lon });
+      }
+      if ((distMi != null && distMi > 2.5) || (driveMi != null && driveMi > 6) || (distMi == null && driveMi == null)) {
+        continue;
+      }
+    }
     if (nameAlreadyUsed(usedNames, bare)) continue;
     markUsedName(usedNames, bare);
     morning.push(blockEntry(bare, { durationHours: 1.5, travelNote: travelNoteFor(dest, hotel, bare) }));
@@ -915,15 +919,27 @@ function buildExcursionDayBlocks({
   preferAnchors = false,
   dayIndex = 0,
   weights = {},
+  morningFocus = null,
+  afternoonFocus = null,
 }) {
   const w = normalizeWeights(weights);
-  const focus = day.focus || 'sightseeing';
-  const trailHeavy = (w.hiking || 0) + (w.outdoors || 0) >= 35 || focus === 'hiking' || focus === 'backpacking';
+  const focus = day.focus || morningFocus || afternoonFocus || 'sightseeing';
+  const amFocus = morningFocus || focus;
+  const pmFocus = afternoonFocus || focus;
+  // Meaningful hiking share (≥15%) or an allocated hiking block must keep trails
+  const wantsHikes =
+    amFocus === 'hiking' ||
+    amFocus === 'backpacking' ||
+    pmFocus === 'hiking' ||
+    pmFocus === 'backpacking' ||
+    (w.hiking || 0) >= 15;
+  const trailHeavy =
+    wantsHikes || (w.hiking || 0) + (w.outdoors || 0) >= 30 || focus === 'hiking' || focus === 'backpacking';
   const picks = [];
 
-  // Preserve a draft hike / route only when trail weights (or hiking focus) ask for it
+  // Preserve a draft hike / route when this day (or hiking weight) asks for it
   if (
-    trailHeavy &&
+    (trailHeavy || amFocus === 'hiking') &&
     day.route?.name &&
     !nameAlreadyUsed(usedNames, day.route.name)
   ) {
@@ -936,17 +952,18 @@ function buildExcursionDayBlocks({
       difficulty: day.route.difficulty,
       durationHours: Math.max(2, (day.route.distanceMi || 2) * 0.75),
       travelNote: travelNoteFor(dest, hotel, day.route.name),
+      slot: 'morning',
     });
   }
 
   // Seed hike-labeled draft items before anchors so hiking weights survive stay-shaping
-  if (trailHeavy || focus === 'hiking' || focus === 'backpacking') {
+  if (trailHeavy || amFocus === 'hiking' || amFocus === 'backpacking') {
     for (const it of day.items || []) {
       if (picks.length >= 2) break;
       const bare = stripItemLabel(it);
       if (!bare || /check in|resort day|all meals|yoga|nightcap|dinner/i.test(bare)) continue;
       const looksHike = /\b(trail|hike|mi,|ft gain|moderate|difficult|easy)\b/i.test(it);
-      if (!looksHike && focus !== 'hiking' && focus !== 'backpacking') continue;
+      if (!looksHike && amFocus !== 'hiking' && amFocus !== 'backpacking') continue;
       if (nameAlreadyUsed(usedNames, bare)) continue;
       markUsedName(usedNames, bare);
       const distMatch = String(it).match(/([\d.]+)\s*mi/i);
@@ -959,23 +976,43 @@ function buildExcursionDayBlocks({
         difficulty: diffMatch ? diffMatch[1] : null,
         durationHours: 3,
         travelNote: travelNoteFor(dest, hotel, bare.split('—')[0].trim()),
+        slot: 'morning',
       });
     }
   }
 
-  if (preferAnchors && !trailHeavy && (w.sightseeing || 0) + (w.city || 0) >= 12) {
-    picks.push(...pickAnchorExcursions(dest, usedNames, Math.max(1, 2 - picks.length)));
+  // Morning focus pick (when not already filled by a hike)
+  if (picks.length < 1 || (amFocus !== 'hiking' && !picks.some((p) => p.slot === 'morning'))) {
+    const morningPick = nearbyExcursionIdeas(dest, hotel, {
+      limit: 1,
+      used: usedNames,
+      weights: w,
+      preferKinds: preferKindsForFocus(amFocus, w),
+    })[0];
+    if (morningPick) picks.push({ ...morningPick, slot: 'morning' });
+  }
+
+  if (preferAnchors && amFocus !== 'hiking' && pmFocus !== 'hiking' && (w.sightseeing || 0) + (w.city || 0) >= 12) {
+    const stillNeed = Math.max(0, 2 - picks.length);
+    if (stillNeed > 0) {
+      picks.push(
+        ...pickAnchorExcursions(dest, usedNames, stillNeed).map((p) => ({
+          ...p,
+          slot: picks.some((x) => x.slot === 'morning') ? 'afternoon' : 'morning',
+        })),
+      );
+    }
   }
 
   if (picks.length < 2) {
-    const preferKinds = preferKindsForFocus(focus, w);
+    const preferKinds = preferKindsForFocus(pmFocus || focus, w);
     const nearby = nearbyExcursionIdeas(dest, hotel, {
       limit: 3 - picks.length,
       used: usedNames,
       weights: w,
       preferKinds,
     });
-    for (const n of nearby) picks.push(n);
+    for (const n of nearby) picks.push({ ...n, slot: picks.some((p) => p.slot === 'morning') ? 'afternoon' : 'morning' });
   }
 
   const urbanShare = (w.city || 0) + (w.sightseeing || 0);
@@ -986,16 +1023,14 @@ function buildExcursionDayBlocks({
     if (
       urbanShare >= 35 &&
       (w.beach || 0) < 20 &&
-      /beach|snorkel|stingray|cabana|half moon|hawksbill|deep bay|darkwood|trail|hike|mi,|signal hill|mt obama|pillars|rendezvous/i.test(
-        bare,
-      )
+      /beach|snorkel|stingray|cabana|half moon|hawksbill|deep bay|darkwood/i.test(bare)
     ) {
       continue;
     }
-    if (!trailHeavy && (w.hiking || 0) < 15 && /\b(trail|hike|mi,|ft gain)\b/i.test(bare)) continue;
+    if (!wantsHikes && (w.hiking || 0) < 15 && /\b(trail|hike|mi,|ft gain)\b/i.test(bare)) continue;
     if (nameAlreadyUsed(usedNames, bare)) continue;
     markUsedName(usedNames, bare);
-    picks.push({ name: bare, kind: focus || 'sight' });
+    picks.push({ name: bare, kind: pmFocus || focus || 'sight', slot: 'afternoon' });
   }
 
   if (!picks.length) {
@@ -1005,11 +1040,11 @@ function buildExcursionDayBlocks({
       weights: w,
       preferKinds: preferKindsForFocus(focus, w),
     });
-    picks.push(...fallback);
+    picks.push(...fallback.map((n, i) => ({ ...n, slot: i === 0 ? 'morning' : 'afternoon' })));
   }
 
-  // Put hikes in the morning to avoid heat (only when we want trail days)
-  if (trailHeavy) {
+  // Hikes in the morning to avoid heat
+  if (wantsHikes || trailHeavy) {
     picks.sort((a, b) => Number(Boolean(b.isHike)) - Number(Boolean(a.isHike)));
   }
 
@@ -1158,7 +1193,8 @@ function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false } }
 
 /**
  * Rebuild / adjust an itinerary around the chosen stay.
- * Produces Morning / Afternoon / Evening blocks and a final cross-day dedupe.
+ * Mid-trip mornings/afternoons are allocated by weight share (largest-remainder).
+ * Occasion softens tone; it does not override the sliders.
  */
 export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = null) {
   if (!hotel?.name) {
@@ -1186,25 +1222,34 @@ export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = nul
     blocks: d.blocks ? { ...d.blocks } : undefined,
   }));
 
+  const midIdx = [];
+  for (let i = 0; i < out.length; i++) {
+    if (out.length >= 3 && (i === 0 || i === out.length - 1)) continue;
+    midIdx.push(i);
+  }
+  // Half-day slots (morning + afternoon) across mid days — proportional to weights
+  const halfSlots = allocateInterestSlots(prefs.weights || {}, Math.max(0, midIdx.length * 2), {
+    minPct: 15,
+  });
+  const daySlots = midIdx.map((dayIndex, k) => ({
+    dayIndex,
+    morning: halfSlots[k * 2] || 'sightseeing',
+    afternoon: halfSlots[k * 2 + 1] || halfSlots[k * 2] || 'sightseeing',
+  }));
+
+  // Resort days consume a beach-paired mid day (never a hiking morning)
   const resortPicks = new Set();
   if (resort && resortN > 0) {
-    const candidates = [];
-    for (let i = 0; i < out.length; i++) {
-      if (out.length >= 3 && (i === 0 || i === out.length - 1)) continue;
-      candidates.push(i);
-    }
-    if (!candidates.length) {
-      for (let i = 0; i < out.length; i++) candidates.push(i);
-    }
-    const step = candidates.length / resortN;
-    for (let r = 0; r < resortN; r++) {
-      const idx = candidates[Math.min(candidates.length - 1, Math.floor(r * step + step / 2))];
-      resortPicks.add(idx);
-    }
-    while (resortPicks.size < resortN && resortPicks.size < candidates.length) {
-      const next = candidates.find((c) => !resortPicks.has(c));
-      if (next == null) break;
-      resortPicks.add(next);
+    const beachDays = daySlots.filter(
+      (s) =>
+        (s.morning === 'beach' || s.afternoon === 'beach') &&
+        s.morning !== 'hiking' &&
+        s.afternoon !== 'hiking',
+    );
+    const pool = beachDays.length ? beachDays : daySlots.filter((s) => s.morning !== 'hiking');
+    for (let r = 0; r < resortN && r < pool.length; r++) {
+      const pick = pool[Math.min(pool.length - 1, Math.floor(((r + 0.5) * pool.length) / resortN))];
+      resortPicks.add(pick.dayIndex);
     }
   }
 
@@ -1212,16 +1257,18 @@ export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = nul
   const w = normalizeWeights(prefs.weights || {});
   const sightScore = (w.sightseeing || 0) + (w.city || 0) * 0.5;
   const wantAnchors = Boolean(destAnchorPack(dest)) && sightScore >= 12;
-  // Prefer an already-sightseeing draft day for anchors when possible
+  const slotByDay = new Map(daySlots.map((s) => [s.dayIndex, s]));
   const anchorIdx = wantAnchors
-    ? [...Array(out.length).keys()].find(
-        (i) =>
-          i > 0 &&
-          i < out.length - 1 &&
-          !resortPicks.has(i) &&
-          (out[i].focus === 'sightseeing' || out[i].focus === 'city'),
-      ) ??
-      [...Array(out.length).keys()].find((i) => i > 0 && i < out.length - 1 && !resortPicks.has(i))
+    ? daySlots.find(
+        (s) =>
+          !resortPicks.has(s.dayIndex) &&
+          (s.morning === 'sightseeing' ||
+            s.morning === 'city' ||
+            s.afternoon === 'sightseeing' ||
+            s.afternoon === 'city'),
+      )?.dayIndex ??
+      daySlots.find((s) => !resortPicks.has(s.dayIndex) && s.morning !== 'hiking')?.dayIndex ??
+      -1
     : -1;
 
   out = out.map((day, i) => {
@@ -1269,8 +1316,15 @@ export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = nul
     }
 
     if (resort) {
+      const slots = slotByDay.get(i) || { morning: day.focus, afternoon: day.focus };
+      const primary =
+        slots.morning === slots.afternoon
+          ? slots.morning
+          : slots.morning === 'hiking' || slots.afternoon === 'hiking'
+            ? 'hiking'
+            : slots.morning;
       return buildExcursionDayBlocks({
-        day: { ...day, day: i + 1 },
+        day: { ...day, day: i + 1, focus: primary },
         dest,
         hotel,
         pack,
@@ -1278,6 +1332,8 @@ export function applyStayAwareItinerary(itinerary, dest, prefs = {}, hotel = nul
         preferAnchors: wantAnchors && i === anchorIdx,
         dayIndex: i,
         weights: prefs.weights || {},
+        morningFocus: slots.morning,
+        afternoonFocus: slots.afternoon,
       });
     }
 

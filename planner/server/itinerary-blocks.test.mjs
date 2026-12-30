@@ -187,7 +187,17 @@ const antigua = {
     resortBalance: 'balanced',
     isResort: true,
   });
-  assert.equal(n, 1, `balanced honeymoon 5n should be 1 resort day (≈3 excursions), got ${n}`);
+  // beach ~50% of 4 mid days → ~2 resort days (proportional; occasion does not force extra)
+  assert.equal(n, 2, `balanced beach~50% → 2 resort days, got ${n}`);
+
+  const gray = countResortDays({
+    nights: 5,
+    occasion: 'honeymoon',
+    weights: { sightseeing: 29, hiking: 29, outdoors: 5, city: 14, backpacking: 0, beach: 24 },
+    resortBalance: 'balanced',
+    isResort: true,
+  });
+  assert.equal(gray, 1, `Gray beach 24% → 1 resort day, got ${gray}`);
 
   const more = countResortDays({
     nights: 5,
@@ -206,7 +216,7 @@ const antigua = {
     isResort: true,
   });
   assert.ok(explore <= 1, `more_explore should be <=1, got ${explore}`);
-  console.log('ok: resort balance counts', { balanced: n, more, explore });
+  console.log('ok: resort balance counts', { balanced: n, gray, more, explore });
 }
 
 {

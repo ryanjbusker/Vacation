@@ -21,6 +21,17 @@ export const GROQ_MODEL_PREFERENCE = [
   'meta-llama/llama-4-maverick-17b-128e-instruct',
 ];
 
+/** Models known to finish itinerary JSON inside a ~12–16s Netlify budget. */
+export const GROQ_FAST_MODELS = ['llama-3.1-8b-instant', 'openai/gpt-oss-20b'];
+
+/** Slow / large models must not lead — GROQ_MODEL=120b was burning the whole timeout. */
+export function isSlowGroqModel(id) {
+  const s = String(id || '').toLowerCase();
+  if (!s) return false;
+  if (GROQ_FAST_MODELS.some((f) => f.toLowerCase() === s)) return false;
+  return /120b|70b|32b|27b|kimi|maverick|scout|405b|versatile/i.test(s);
+}
+
 const NON_CHAT_RE =
   /whisper|tts|guard|prompt-guard|orpheus|safeguard|compound/i;
 
@@ -94,7 +105,11 @@ export async function listGroqModelIds({ force = false } = {}) {
 }
 
 /**
- * Ordered candidates: GROQ_MODEL (if set) first, then preference ∩ available, then preference alone.
+ * Ordered candidates for itinerary refine.
+ * Fast models always lead so a slow GROQ_MODEL env (e.g. gpt-oss-120b) cannot
+ * burn the whole Netlify timeout before we try an instant model.
+ * GROQ_MODEL is a soft preference: first among fast models if it is fast,
+ * otherwise appended after the fast tier.
  */
 export async function resolveGroqModelCandidates() {
   const preferred = process.env.GROQ_MODEL?.trim() || null;
@@ -112,17 +127,25 @@ export async function resolveGroqModelCandidates() {
 
   const push = (id) => {
     if (!id || seen.has(id)) return;
+    if (available.length && !availableSet.has(id) && id !== preferred) return;
     seen.add(id);
     ordered.push(id);
   };
 
-  if (preferred) push(preferred);
+  // 1) Fast preferred env model, else all fast models
+  if (preferred && !isSlowGroqModel(preferred)) push(preferred);
+  for (const id of GROQ_FAST_MODELS) {
+    if (!available.length || availableSet.has(id)) push(id);
+  }
 
+  // 2) Slow GROQ_MODEL after the fast tier (soft preference only)
+  if (preferred && isSlowGroqModel(preferred)) push(preferred);
+
+  // 3) Rest of preference list, then any other available chat ids
   if (available.length) {
     for (const id of GROQ_MODEL_PREFERENCE) {
       if (availableSet.has(id)) push(id);
     }
-    // Any other chat models Groq returned, after preferences
     for (const id of available) push(id);
   } else {
     for (const id of GROQ_MODEL_PREFERENCE) push(id);
@@ -217,12 +240,12 @@ export function slimFactsPayload(facts) {
         }
       : null,
     /** Top-N candidates only — not full catalogs. */
-    allowedPlaces: (facts.allowedPlaces || []).slice(0, 14),
+    allowedPlaces: (facts.allowedPlaces || []).slice(0, 12),
     dayHikes: (facts.dayHikes || []).slice(0, 4),
     ideasByFocus: Object.fromEntries(
       Object.entries(ideas)
         .slice(0, 4)
-        .map(([k, v]) => [k, (Array.isArray(v) ? v : []).slice(0, 4)]),
+        .map(([k, v]) => [k, (Array.isArray(v) ? v : []).slice(0, 3)]),
     ),
     draft: (facts.draft || []).map((d) => ({
       day: d.day,
@@ -230,7 +253,7 @@ export function slimFactsPayload(facts) {
       focus: d.focus,
       pacing: d.pacing,
       resortDay: Boolean(d.resortDay),
-      items: (d.items || []).slice(0, 3),
+      items: (d.items || []).slice(0, 2),
       segment: d.segment
         ? {
             start: d.segment.start,
@@ -337,10 +360,10 @@ async function postChatCompletion({ key, model, messages, useJsonMode, signal, m
  */
 export async function groqChatJson({
   messages,
-  timeoutMs = 10000,
+  timeoutMs = 14000,
   /** Optional alternate messages used after a JSON-validation 400. */
   simplifiedMessages = null,
-  maxTokens = 2200,
+  maxTokens = 1600,
 } = {}) {
   const key = groqKey();
   if (!key) return { ok: false, error: 'groq_key_missing', model: null };

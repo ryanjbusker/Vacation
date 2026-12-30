@@ -8,6 +8,9 @@ import {
   extractFirstJsonObject,
   resetGroqCaches,
   GROQ_MODEL_PREFERENCE,
+  GROQ_FAST_MODELS,
+  isSlowGroqModel,
+  resolveGroqModelCandidates,
   isJsonValidationError,
   isRateLimitError,
   slimFactsPayload,
@@ -236,24 +239,24 @@ function httpErr(status, message) {
   console.log('ok: available-model auto-pick prefers gpt-oss-20b');
 }
 
-// 3b) Explicit bad GROQ_MODEL 404 → retry next preferred
+// 3b) Slow GROQ_MODEL (120b / 70b) must NOT lead — fast model first
 {
   process.env.GROQ_API_KEY = 'test-key-not-real';
-  process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+  process.env.GROQ_MODEL = 'openai/gpt-oss-120b';
+  assert.equal(isSlowGroqModel('openai/gpt-oss-120b'), true);
+  assert.equal(isSlowGroqModel('llama-3.1-8b-instant'), false);
+
   const chatCalls = [];
   const result = await withMockFetch(async (url, opts) => {
     if (String(url).includes('/models')) {
-      return modelsList(['llama-3.3-70b-versatile', 'openai/gpt-oss-20b']);
+      return modelsList(['openai/gpt-oss-120b', 'llama-3.1-8b-instant', 'openai/gpt-oss-20b']);
     }
     const body = JSON.parse(opts.body);
     chatCalls.push(body.model);
-    if (body.model === 'llama-3.3-70b-versatile') {
-      return httpErr(404, 'The model `llama-3.3-70b-versatile` does not exist or you do not have access to it.');
-    }
     return chatOk(
       draft.map((d, i) => ({
         day: i + 1,
-        title: `Fallback ${i + 1}`,
+        title: `Fast ${i + 1}`,
         focus: d.focus,
         items: d.items,
         tips: [],
@@ -262,12 +265,25 @@ function httpErr(status, message) {
     );
   }, () => maybeAiEnrichItinerary(dest, { nights: 3 }, draft));
 
-  assert.equal(chatCalls[0], 'llama-3.3-70b-versatile');
-  assert.equal(chatCalls[1], 'openai/gpt-oss-20b');
-  assert.equal(result.model, 'openai/gpt-oss-20b');
+  assert.ok(
+    GROQ_FAST_MODELS.includes(chatCalls[0]),
+    `fast model should lead despite GROQ_MODEL=120b, got ${chatCalls[0]}`,
+  );
+  assert.notEqual(chatCalls[0], 'openai/gpt-oss-120b');
+  assert.equal(result.model, chatCalls[0]);
   assert.ok(result.itinerary);
+
+  resetGroqCaches();
+  const { candidates } = await resolveGroqModelCandidates();
+  assert.ok(GROQ_FAST_MODELS.includes(candidates[0]), `candidates[0]=${candidates[0]}`);
+  assert.ok(candidates.includes('openai/gpt-oss-120b'), 'slow preferred still in list');
+  assert.ok(
+    candidates.indexOf('openai/gpt-oss-120b') > candidates.indexOf(candidates[0]),
+    '120b after fast tier',
+  );
+
   delete process.env.GROQ_MODEL;
-  console.log('ok: 404 on GROQ_MODEL → retry next');
+  console.log('ok: slow GROQ_MODEL does not lead; fast model first');
 }
 
 // 4) JSON mode unsupported → prompt-only + parse first object
@@ -439,7 +455,7 @@ function httpErr(status, message) {
       assert.notEqual(d.focus, 'beach', `day ${d.day}: ${d.items.join('; ')}`);
     }
   }
-  assert.equal(slimFactsPayload({ destination: 'X', ideasByFocus: { beach: [1, 2, 3, 4, 5, 6, 7] } }).ideasByFocus.beach.length, 4);
+  assert.equal(slimFactsPayload({ destination: 'X', ideasByFocus: { beach: [1, 2, 3, 4, 5, 6, 7] } }).ideasByFocus.beach.length, 3);
   assert.match(simplifiedItinerarySystemPrompt(6), /valid JSON/);
   console.log('ok: place alias dedupe and stop-based day focus');
 }
