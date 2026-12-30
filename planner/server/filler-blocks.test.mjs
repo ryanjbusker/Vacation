@@ -214,10 +214,14 @@ if (/lake mcdonald|apgar/i.test(glD1Aft)) {
   assert.doesNotMatch(glD1Eve, /swiftcurrent|many glacier hotel dining|historic lobby/i);
   assert.match(glD1Eve, /lake mcdonald|apgar/i);
 }
-const swiftEve = glPlan
-  .flatMap((d) => d.blocks?.evening || [])
-  .filter((e) => /swiftcurrent/i.test(typeof e === 'string' ? e : e?.text || '')).length;
-assert.ok(swiftEve <= 2, `Swiftcurrent evenings ≤2, got ${swiftEve}`);
+const swiftMentions = glPlan.flatMap((d) =>
+  ['morning', 'afternoon', 'evening'].flatMap((slot) =>
+    (d.blocks?.[slot] || []).filter((e) =>
+      /swiftcurrent|many glacier hotel lakeshore/i.test(typeof e === 'string' ? e : e?.text || ''),
+    ),
+  ),
+).length;
+assert.ok(swiftMentions <= 1, `Swiftcurrent / lodge lakeshore ≤1, got ${swiftMentions}`);
 for (const d of glPlan.slice(0, -1)) {
   assert.ok((d.blocks?.evening || []).length > 0, `Glacier D${d.day} evening`);
 }
