@@ -160,9 +160,12 @@ const cityWeights = { city: 50, sightseeing: 40, outdoors: 5, hiking: 5, backpac
   const hike = (await buildGroundedItinerary(kyoto, { nights: 4, budget: 2500, weights: hikeWeights })).itinerary;
   const city = (await buildGroundedItinerary(kyoto, { nights: 4, budget: 2500, weights: cityWeights })).itinerary;
   const count = (days, set) => days.filter((d) => set.includes(d.focus)).length;
-  assert.ok(count(hike, ['hiking', 'outdoors']) >= 4, hike.map((d) => d.focus).join());
-  assert.ok(count(city, ['city', 'sightseeing']) >= 4, city.map((d) => d.focus).join());
-  assert.ok(hike.filter((d) => d.route).length >= 3, 'hiking weights produce trail days');
+  // Arrival/departure are travel — interest slots apply to the 3 mid days.
+  assert.equal(hike[0].focus, 'travel');
+  assert.equal(hike.at(-1).focus, 'travel');
+  assert.ok(count(hike, ['hiking', 'outdoors']) >= 3, hike.map((d) => d.focus).join());
+  assert.ok(count(city, ['city', 'sightseeing']) >= 3, city.map((d) => d.focus).join());
+  assert.ok(hike.filter((d) => d.route).length >= 2, 'hiking weights produce trail days');
   assert.equal(city.filter((d) => d.route).length, 0, 'city weights produce no trail days');
   assert.match(city.flatMap((d) => d.items).join(' '), /Museum|Gion|Market/);
   console.log('ok: same place, different weights → different day focus');

@@ -14,6 +14,8 @@ node planner/server/antigua-quality.test.mjs
 node planner/server/ai.test.mjs
 node planner/server/drive-explore.test.mjs
 node planner/server/lookup-antigua.test.mjs
+node planner/server/stop-kinds.test.mjs
+node planner/server/planner-leftovers.test.mjs
 
 echo "==> Building planner (Vite)…"
 cd planner
