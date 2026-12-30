@@ -41,6 +41,8 @@ import {
 import {
   buildPolishSkeleton,
   polishSystemPrompt,
+  compactPolishPlan,
+  polishMaxTokens,
   validateAiPolish,
   applyAiPolish,
   attachPolishIds,
@@ -432,6 +434,13 @@ function safeDiagReason(err) {
  * them to end users when falling back unless debug is explicitly requested.
  */
 export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, features = null) {
+  const daysTotal = Array.isArray(baseItinerary) ? baseItinerary.length : 0;
+  const emptyDiag = {
+    daysPolished: 0,
+    daysTotal,
+    rejectedDays: [],
+    polishCache: 'miss',
+  };
   const key = process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY;
   if (!key) {
     return {
@@ -442,6 +451,7 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       polishKept: false,
       discardReason: 'no_api_key',
       aiAttempted: false,
+      ...emptyDiag,
     };
   }
 
@@ -458,34 +468,20 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
     ? resolvePolishModel()
     : process.env.OPENAI_MODEL || 'gpt-4o-mini';
   const cacheVersion = polishCacheVersion(modelForCache);
-
-  const facts = {
-    ...buildAiFacts(dest, prefs, baseItinerary, features),
-    skeleton,
-  };
-  const compact = slimFactsPayload(facts);
+  const plan = compactPolishPlan(skeleton);
+  const promptChars = factsPayloadChars(plan);
+  const maxTokens = Number(process.env.AI_MAX_TOKENS) || polishMaxTokens(skeleton);
   const messages = [
     { role: 'system', content: polishSystemPrompt(baseItinerary.length) },
-    {
-      role: 'user',
-      content: JSON.stringify({
-        destination: compact.destination,
-        occasion: compact.occasion,
-        userWeights: compact.userWeights,
-        selectedStay: compact.selectedStay,
-        dayCount: skeleton.length,
-        slotIds: skeleton.map((d) => ({
-          dayIndex: d.dayIndex,
-          id: d.id,
-          slotIds: d.slotIds,
-        })),
-        skeleton: compact.skeleton || skeleton,
-      }),
-    },
+    { role: 'user', content: JSON.stringify({ days: plan }) },
   ];
 
   const aiStarted = Date.now();
   const finish = (payload) => ({
+    daysPolished: 0,
+    daysTotal,
+    rejectedDays: [],
+    polishCache: 'miss',
     ...payload,
     aiMs: Date.now() - aiStarted,
     polishKept: Boolean(payload.itinerary),
@@ -493,14 +489,15 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
     aiAttempted: true,
   });
 
-  const applyParsed = async (parsed, model, note = null, { skipCacheWrite = false } = {}) => {
+  const applyParsed = async (parsed, model, note = null, { skipCacheWrite = false, cacheStatus = 'miss' } = {}) => {
     const check = validateAiPolish(parsed, skeleton);
     if (!check.ok) {
       return finish({
         itinerary: null,
         error: check.error,
         model,
-        promptChars: factsPayloadChars(compact),
+        promptChars,
+        polishCache: cacheStatus,
       });
     }
     const applied = applyAiPolish(baseItinerary, parsed);
@@ -509,56 +506,75 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
         itinerary: null,
         error: applied.discarded?.[0] || 'polish_no_valid_days',
         model,
-        promptChars: factsPayloadChars(compact),
+        promptChars,
+        daysPolished: 0,
+        daysTotal: applied.daysTotal,
+        rejectedDays: applied.rejected || [],
+        polishCache: cacheStatus,
       });
     }
+    let polishCache = cacheStatus;
     if (!skipCacheWrite) {
       const rewrites = extractCachedRewrites(parsed, skeleton);
       if (rewrites.length) {
-        await writePolishCache(dest, planHash, polishCacheVersion(model || modelForCache), {
+        // Await Blobs before returning — Netlify may freeze the isolate after the response.
+        await writePolishCache(planHash, polishCacheVersion(model || modelForCache), {
           rewrites,
         });
+        polishCache = 'miss';
       }
     }
     return finish({
       itinerary: applied.itinerary,
       error: note || null,
       model,
-      promptChars: factsPayloadChars(compact),
-      polishCache: skipCacheWrite ? 'hit' : 'write',
+      promptChars,
+      daysPolished: applied.appliedDays,
+      daysTotal: applied.daysTotal,
+      rejectedDays: applied.rejected || [],
+      polishCache: skipCacheWrite ? 'hit' : polishCache,
     });
   };
 
-  // Warm path: reuse wording for the same stop set + prompt/model version.
-  try {
-    const cached = await readPolishCache(dest, planHash, cacheVersion);
-    if (cached.status === 'hit' && Array.isArray(cached.value?.rewrites)) {
-      return applyParsed(
-        { rewrites: cached.value.rewrites },
-        modelForCache,
-        'polish_cache_hit',
-        { skipCacheWrite: true },
-      );
+  const serveCachedWording = async (note) => {
+    try {
+      const cached = await readPolishCache(planHash, cacheVersion);
+      if (cached.status === 'hit' && Array.isArray(cached.value?.rewrites)) {
+        return applyParsed(
+          { rewrites: cached.value.rewrites },
+          modelForCache,
+          note,
+          { skipCacheWrite: true, cacheStatus: 'hit' },
+        );
+      }
+    } catch {
+      /* ignore cache errors */
     }
-  } catch {
-    /* ignore cache errors — fall through to live polish */
-  }
+    return null;
+  };
+
+  // Warm path: reuse wording for the same stop set + prompt/model version.
+  const warm = await serveCachedWording('polish_cache_hit');
+  if (warm?.itinerary) return warm;
 
   if (useGroq) {
     const result = await groqChatJson({
       messages,
       timeoutMs: aiTimeoutMs,
-      maxTokens: Number(process.env.AI_MAX_TOKENS) || 900,
+      maxTokens,
     });
     if (!result.ok) {
+      const cached = await serveCachedWording(result.error);
+      if (cached?.itinerary) return cached;
       return finish({
         itinerary: null,
         error: result.error,
         model: result.model,
-        promptChars: factsPayloadChars(compact),
+        promptChars,
+        polishCache: 'miss',
       });
     }
-    return applyParsed(result.parsed, result.model, result.note);
+    return applyParsed(result.parsed, result.model, result.note, { cacheStatus: 'miss' });
   }
 
   // OpenAI path (optional) — same polish contract
@@ -576,7 +592,7 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       body: JSON.stringify({
         model,
         temperature: 0.2,
-        max_tokens: Number(process.env.AI_MAX_TOKENS) || 900,
+        max_tokens: maxTokens,
         response_format: { type: 'json_object' },
         messages,
       }),
@@ -592,6 +608,8 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       } catch {
         if (rawText) detail = `HTTP ${res.status}: ${rawText.slice(0, 120)}`;
       }
+      const cached = await serveCachedWording(`openai_request_failed (${model}): ${detail}`);
+      if (cached?.itinerary) return cached;
       return finish({
         itinerary: null,
         error: `openai_request_failed (${model}): ${detail}`,
@@ -616,6 +634,8 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       err?.name === 'AbortError'
         ? `openai_timeout (${aiTimeoutMs}ms)`
         : `openai_exception: ${String(err.message || err).slice(0, 160)}`;
+    const cached = await serveCachedWording(reason);
+    if (cached?.itinerary) return cached;
     return finish({ itinerary: null, error: reason, model });
   } finally {
     clearTimeout(timer);
@@ -860,6 +880,10 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
         polishKept: false,
         discardReason: safeDiagReason(err?.message || err),
         aiAttempted: true,
+        daysPolished: 0,
+        daysTotal: itinerary.length,
+        rejectedDays: [],
+        polishCache: 'miss',
       };
     }
     if (!prevTimeout) delete process.env.AI_TIMEOUT_MS;
@@ -909,6 +933,10 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
       aiMs: Number(aiResult?.aiMs) || 0,
       polishKept: Boolean(aiResult?.polishKept || aiUsed),
       discardReason: aiUsed ? null : safeDiagReason(aiResult?.discardReason || aiResult?.error),
+      daysPolished: Number(aiResult?.daysPolished) || 0,
+      daysTotal: Number(aiResult?.daysTotal) || deterministicDays.length,
+      rejectedDays: Array.isArray(aiResult?.rejectedDays) ? aiResult.rejectedDays : [],
+      polishCache: aiResult?.polishCache === 'hit' ? 'hit' : 'miss',
       totalMs,
       enrichMs,
       enrichCache,

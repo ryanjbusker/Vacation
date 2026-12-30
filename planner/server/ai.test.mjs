@@ -24,6 +24,8 @@ import {
   applyAiPolish,
   attachPolishIds,
   collectDayWording,
+  compactPolishPlan,
+  polishMaxTokens,
   POLISH_PROMPT_VERSION,
 } from './aiPolish.js';
 import {
@@ -32,6 +34,8 @@ import {
   readPolishCache,
   writePolishCache,
   clearPolishMemoryCache,
+  setPolishBlobStoreForTests,
+  createMemoryBlobStore,
 } from './polishCache.js';
 import { stopsHash } from './enrichCache.js';
 import { tripDayCount, buildItinerary } from '../src/lib/scoring.js';
@@ -121,6 +125,7 @@ async function withMockFetch(handler, fn) {
     globalThis.fetch = prev;
     resetGroqCaches();
     clearPolishMemoryCache();
+    setPolishBlobStoreForTests(null);
   }
 }
 
@@ -551,6 +556,11 @@ console.log('ok: polish timeout cap', GROQ_POLISH_TIMEOUT_MS);
     const body = JSON.parse(opts.body);
     chatModels.push(body.model);
     assert.equal(body.response_format?.type, 'json_object', 'json mode on first pass');
+    const user = JSON.parse(body.messages[1].content);
+    assert.ok(Array.isArray(user.days), 'compact days payload');
+    assert.ok(body.max_tokens <= 640, `max_tokens sized to plan, got ${body.max_tokens}`);
+    const shirley = user.days[1].stops.find((s) => /Shirley Heights Lookout Trail/i.test(s.t));
+    assert.equal(shirley?.mi, 1.5);
     return chatOk(validRewritesFromDraft());
   }, () => maybeAiEnrichItinerary(dest, { nights: 5 }, draft));
 
@@ -643,6 +653,10 @@ console.log('ok: polish timeout cap', GROQ_POLISH_TIMEOUT_MS);
   assert.equal(typeof out.aiDiagnostics.aiMs, 'number');
   assert.equal(typeof out.aiDiagnostics.polishKept, 'boolean');
   assert.equal(typeof out.aiDiagnostics.totalMs, 'number');
+  assert.equal(typeof out.aiDiagnostics.daysPolished, 'number');
+  assert.equal(typeof out.aiDiagnostics.daysTotal, 'number');
+  assert.ok(Array.isArray(out.aiDiagnostics.rejectedDays));
+  assert.ok(out.aiDiagnostics.polishCache === 'hit' || out.aiDiagnostics.polishCache === 'miss');
   assert.equal(out.aiDiagnostics.polishKept, false);
   const blob = JSON.stringify(out);
   assert.equal(blob.includes('gsk_supersecret'), false, 'must not leak API key');
@@ -685,7 +699,8 @@ console.log('ok: polish timeout cap', GROQ_POLISH_TIMEOUT_MS);
   const hash = stopsHash(draft);
   const version = polishCacheVersion(GROQ_POLISH_MODEL);
   assert.match(version, new RegExp(POLISH_PROMPT_VERSION));
-  assert.match(polishCacheKey(dest, hash, version), new RegExp(hash));
+  assert.match(polishCacheKey(hash, version), new RegExp(hash));
+  assert.equal(polishCacheKey(hash, version).includes('antigua'), false);
 
   let chatCalls = 0;
   const first = await withMockFetch(async (url) => {
@@ -697,6 +712,9 @@ console.log('ok: polish timeout cap', GROQ_POLISH_TIMEOUT_MS);
   assert.ok(first.itinerary);
   assert.equal(chatCalls, 1);
   assert.match(first.itinerary[0].title, /^Cached:/);
+  assert.equal(first.polishCache, 'miss');
+  assert.equal(first.daysTotal, draft.length);
+  assert.ok(first.daysPolished >= 1);
 
   // Same plan → cache hit, no Groq
   chatCalls = 0;
@@ -705,19 +723,23 @@ console.log('ok: polish timeout cap', GROQ_POLISH_TIMEOUT_MS);
     chatCalls += 1;
     return chatOk(validRewritesFromDraft('ShouldNotRun'));
   }, async () => {
-    // Seed from first write (memory cleared by withMockFetch) — write explicitly
-    await writePolishCache(dest, hash, version, {
+    await writePolishCache(hash, version, {
       rewrites: [
         { dayIndex: 0, slotId: 'day-1', text: 'From cache title' },
         { dayIndex: 1, slotId: 'day-2', text: 'From cache day 2' },
       ],
     });
-    return maybeAiEnrichItinerary(dest, { nights: 5 }, draft);
+    return maybeAiEnrichItinerary(
+      { ...dest, id: 'totally-different-id', qid: 'Q-other', name: 'Renamed Antigua' },
+      { nights: 5 },
+      draft,
+    );
   });
 
-  assert.equal(chatCalls, 0, 'cache hit must skip Groq');
+  assert.equal(chatCalls, 0, 'cache hit must skip Groq even if dest identity changed');
   assert.equal(second.itinerary[0].title, 'From cache title');
   assert.equal(second.error, 'polish_cache_hit');
+  assert.equal(second.polishCache, 'hit');
 
   // Changed plan (different stopsHash) must not reuse old wording
   const altered = attachPolishIds(
@@ -743,8 +765,7 @@ console.log('ok: polish timeout cap', GROQ_POLISH_TIMEOUT_MS);
       rewrites: [{ dayIndex: 0, slotId: 'day-1', text: 'Fresh for new plan' }],
     });
   }, async () => {
-    // Old cache still present under old hash
-    await writePolishCache(dest, hash, version, {
+    await writePolishCache(hash, version, {
       rewrites: [{ dayIndex: 0, slotId: 'day-1', text: 'STALE WORDING' }],
     });
     return maybeAiEnrichItinerary(dest, { nights: 5 }, altered);
@@ -754,14 +775,148 @@ console.log('ok: polish timeout cap', GROQ_POLISH_TIMEOUT_MS);
   assert.equal(third.itinerary[0].title, 'Fresh for new plan');
   assert.notEqual(third.itinerary[0].title, 'STALE WORDING');
 
-  // Version bump also misses
   const otherVersion = polishCacheVersion('other-model');
   assert.notEqual(otherVersion, version);
-  await writePolishCache(dest, hash, version, { rewrites: [{ dayIndex: 0, slotId: 'day-1', text: 'v1' }] });
-  assert.equal((await readPolishCache(dest, hash, version)).status, 'hit');
-  assert.equal((await readPolishCache(dest, hash, otherVersion)).status, 'miss');
+  await writePolishCache(hash, version, { rewrites: [{ dayIndex: 0, slotId: 'day-1', text: 'v1' }] });
+  assert.equal((await readPolishCache(hash, version)).status, 'hit');
+  assert.equal((await readPolishCache(hash, otherVersion)).status, 'miss');
   clearPolishMemoryCache();
   console.log('ok: polish cache keyed by stopsHash + version; plan change misses');
+}
+
+// 9b) Blobs survive memory clear (cross-instance); 429 falls back to cached wording
+{
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  process.env.AI_TIMEOUT_MS = '2500';
+  const blobs = createMemoryBlobStore();
+  setPolishBlobStoreForTests(blobs);
+  const hash = stopsHash(draft);
+  const version = polishCacheVersion(GROQ_POLISH_MODEL);
+
+  let chatCalls = 0;
+  const first = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
+    chatCalls += 1;
+    return chatOk(validRewritesFromDraft('Blob'));
+  }, async () => {
+    setPolishBlobStoreForTests(blobs);
+    return maybeAiEnrichItinerary(dest, { nights: 5 }, draft);
+  });
+  assert.ok(first.itinerary, first.error);
+  assert.equal(chatCalls, 1);
+  assert.match(first.itinerary[0].title, /^Blob:/);
+
+  clearPolishMemoryCache();
+  chatCalls = 0;
+  const warm = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
+    chatCalls += 1;
+    return chatOk(validRewritesFromDraft('ShouldNotRun'));
+  }, async () => {
+    setPolishBlobStoreForTests(blobs);
+    return maybeAiEnrichItinerary(dest, { nights: 5 }, draft);
+  });
+  assert.equal(chatCalls, 0, 'blob hit must skip Groq after memory clear');
+  assert.equal(warm.polishCache, 'hit');
+  assert.match(warm.itinerary[0].title, /^Blob:/);
+
+  // Drop memory so the 429 path must read blobs, matching a new isolate.
+  clearPolishMemoryCache();
+  setPolishBlobStoreForTests(blobs);
+  chatCalls = 0;
+  const limited = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
+    chatCalls += 1;
+    return httpErr(429, 'Rate limit reached for model');
+  }, async () => {
+    setPolishBlobStoreForTests(blobs);
+    return maybeAiEnrichItinerary(dest, { nights: 5 }, draft);
+  });
+  assert.ok(limited.itinerary, limited.error);
+  assert.match(limited.itinerary[0].title, /^Blob:/);
+  assert.equal(limited.polishCache, 'hit');
+  assert.equal(limited.polishKept, true);
+  assert.equal(chatCalls, 0, 'cached wording is served before any Groq call');
+
+  // First blob read misses, Groq 429s, second read finds wording written meanwhile.
+  const raced = createMemoryBlobStore();
+  await raced.setJSON(polishCacheKey(hash, version), {
+    ts: Date.now(),
+    schema: 'v2',
+    stopsHash: hash,
+    version,
+    value: { rewrites: [{ dayIndex: 0, slotId: 'day-1', text: 'Late cache fill' }] },
+  });
+  let blobGets = 0;
+  const flaky = {
+    async get(key, opts) {
+      blobGets += 1;
+      if (blobGets === 1) return null;
+      return raced.get(key, opts);
+    },
+    async setJSON(key, value) {
+      return raced.setJSON(key, value);
+    },
+  };
+  clearPolishMemoryCache();
+  chatCalls = 0;
+  const fallback = await withMockFetch(async (url) => {
+    if (String(url).includes('/models')) return modelsList([GROQ_POLISH_MODEL]);
+    chatCalls += 1;
+    return httpErr(429, 'Rate limit reached for model');
+  }, async () => {
+    setPolishBlobStoreForTests(flaky);
+    return maybeAiEnrichItinerary(dest, { nights: 5 }, draft);
+  });
+  assert.ok(fallback.itinerary, fallback.error);
+  assert.equal(fallback.itinerary[0].title, 'Late cache fill');
+  assert.equal(fallback.polishCache, 'hit');
+  assert.ok(chatCalls >= 1, 'fallback path still attempted Groq after the first miss');
+  delete process.env.AI_TIMEOUT_MS;
+  setPolishBlobStoreForTests(null);
+  console.log('ok: blobs survive memory clear; 429 serves cached wording');
+}
+
+// 10) Invented tip numbers are dropped; real 1.5 mi stays usable
+{
+  const badTip = applyAiPolish(draft, {
+    rewrites: [
+      { dayIndex: 1, slotId: 'day-2', text: 'Trail day' },
+      {
+        dayIndex: 1,
+        slotId: 'day-2-tip0',
+        text: 'Start early to beat the heat on the 12-mile trek',
+      },
+    ],
+  });
+  assert.equal(
+    (badTip.itinerary[1].tips || []).some((t) => /12-mile|12 mile/i.test(t)),
+    false,
+    'invented 12-mile tip must be dropped',
+  );
+  assert.equal(badTip.itinerary[1].blocks.morning[0].text, draft[1].blocks.morning[0].text);
+
+  const okTip = applyAiPolish(draft, {
+    rewrites: [
+      {
+        dayIndex: 1,
+        slotId: 'day-2-tip0',
+        text: 'The 1.5 mi lookout trail is short enough for sunset pacing',
+      },
+    ],
+  });
+  assert.match((okTip.itinerary[1].tips || []).join(' '), /1\.5/);
+  console.log('ok: ungrounded tip numbers dropped; source 1.5 mi kept');
+}
+
+// 11) compact plan + token budget
+{
+  const skeleton = buildPolishSkeleton(draft);
+  const plan = compactPolishPlan(skeleton);
+  assert.equal(plan.length, draft.length);
+  assert.ok(polishMaxTokens(skeleton) < 900);
+  assert.ok(JSON.stringify(plan).length < 2500);
+  console.log('ok: compact polish plan and max_tokens');
 }
 
 {

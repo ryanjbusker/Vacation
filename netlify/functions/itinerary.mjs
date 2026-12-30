@@ -8,6 +8,7 @@
  *
  * Debug: ?debug=1 or header x-debug: 1 adds aiDiagnostics (no secrets).
  */
+import { connectLambda } from '@netlify/blobs';
 import { buildGroundedItinerary, buildDeterministicFallback } from '../../planner/server/discover.js';
 
 const headers = {
@@ -30,6 +31,11 @@ function wantsDebug(event) {
 }
 
 export async function handler(event) {
+  try {
+    connectLambda(event);
+  } catch {
+    /* Functions 2.0 injects blobs context automatically */
+  }
   if (event.httpMethod === 'OPTIONS') {
     return { statusCode: 204, headers, body: '' };
   }

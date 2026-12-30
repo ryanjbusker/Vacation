@@ -204,9 +204,9 @@ const cityWeights = { city: 50, sightseeing: 40, outdoors: 5, hiking: 5, backpac
   };
   try {
     const ai = await maybeAiEnrichItinerary(out.destination, { nights: 4, weights: cityWeights }, base);
-    const facts = JSON.parse(sent.messages[1].content);
-    assert.equal(Math.round(facts.userWeights.city), 50);
-    assert.ok(facts.skeleton, 'expects polish skeleton');
+    const payload = JSON.parse(sent.messages[1].content);
+    assert.ok(Array.isArray(payload.days), 'expects compact polish days');
+    assert.ok(payload.days[0]?.stops, 'expects locked stops');
     assert.match(sent.messages[0].content, /polish|wording|rewrites|slotId/i);
     assert.equal(ai.itinerary, null, 'injecting hikes must discard AI output');
   } finally {
