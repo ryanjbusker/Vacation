@@ -510,13 +510,25 @@ export function nearbyExcursionIdeas(
       mi = driveHaversineMi(origin, { lat: pt.lat, lon: pt.lon });
     }
     const affinity = kindWeightScore(kind, weights);
-    const preferBoost = prefer && prefer.some((p) => String(kind).includes(p)) ? 40 : 0;
+    const kindL = String(kind || '').toLowerCase();
+    const matchesPrefer =
+      prefer &&
+      prefer.some((p) => {
+        const pl = String(p).toLowerCase();
+        if (kindL.includes(pl) || pl.includes(kindL)) return true;
+        // hiking focus must beat high sightseeing affinity on "sight" forts
+        if (/hike|trail|hiking/.test(pl) && /trail|hike|hiking|peak|summit/.test(kindL)) return true;
+        return false;
+      });
+    // Strong boost so an allocated hiking morning still wins when sightseeing % is higher
+    const preferBoost = matchesPrefer ? 120 : 0;
     candidates.push({
       name: bare,
       kind,
       mi: mi ?? 999,
       score: affinity + preferBoost - Math.min(mi ?? 40, 40) * 0.4,
       ...extra,
+      isHike: Boolean(extra.isHike) || /hike|trail|hiking/.test(kindL),
     });
   };
 
