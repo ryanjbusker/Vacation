@@ -980,7 +980,7 @@ export function buildGroundedRoutes(dest, features, nights) {
       lat: dh.lat,
       lon: dh.lon,
       difficulty: dh.distanceMi >= 10 ? 'Hard' : dh.distanceMi >= 4 ? 'Moderate' : 'Easy',
-      summary: dh.summary || `${dh.name} near ${dest.name}.`,
+      summary: dh.summary || null,
       transport: {
         toTrailhead: `Drive or take the park shuttle to the ${dh.name} trailhead.`,
         fromTrailhead: 'Return to your lodging by the same route.',
@@ -1056,7 +1056,7 @@ export function buildGroundedRoutes(dest, features, nights) {
         lat: t.lat,
         lon: t.lon,
         difficulty: mi >= 10 ? 'Hard' : mi >= 4 ? 'Moderate' : 'Easy',
-        summary: `Named day hike near ${dest.name}.`,
+        summary: null,
         transport: {
           toTrailhead: `Take local transit or a short drive from ${dest.name} to the start of ${t.name}.`,
           fromTrailhead: `Return to ${dest.name} the same way.`,
@@ -1161,7 +1161,11 @@ export function buildGroundedIdeas(dest, features, routes) {
     ferryTips: [...new Set(ferryTips)].slice(0, 3),
     itineraryIdeas: {
       sightseeing: sightList,
-      hiking: hikeList.length ? hikeList : isCoastalPlace(dest.name) ? beachList.slice(0, 2) : [`Day hike near ${dest.name}`],
+      hiking: hikeList.length
+        ? hikeList
+        : isCoastalPlace(dest.name)
+          ? beachList.slice(0, 2)
+          : [],
       outdoors: outdoorList.length ? outdoorList : beachList,
       city: cityList,
       backpacking: hikeList.slice(0, 2),
