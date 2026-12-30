@@ -357,7 +357,9 @@ export function countResortDays({
   // Trail- or city-heavy trips should not fill mid-days with resort templates
   if (trail >= 40 && beach < 20) n = Math.min(n, 0);
   else if (trail >= 30 && beach < 25) n = Math.min(n, 1);
-  if (urban >= 40 && beach < 20) n = Math.min(n, beach >= 10 ? 1 : 0);
+  if (urban >= 35 && beach < 20) n = Math.min(n, beach >= 15 ? 1 : 0);
+  // Honeymoon should not force a resort day when beach weight is low
+  if (occasion === 'honeymoon' && beach < 15) n = Math.min(n, urban >= 30 || trail >= 30 ? 0 : n);
 
   if (resortBalance === 'more_resort') {
     n = Math.min(mid, Math.max(n + 1, nights <= 5 ? 2 : n + 1));
@@ -366,11 +368,18 @@ export function countResortDays({
     n = Math.max(0, Math.min(1, n - 1));
     if (beach < 40 || trail >= 30) n = 0;
   } else {
+    // Prefer ~3 off-property days, but never re-inflate resort days we already
+    // suppressed for trail/city-heavy weights.
     const excursionTarget = nights <= 5 ? 3 : Math.max(2, mid - 2);
     const fromTarget = Math.max(0, mid - excursionTarget);
-    n = Math.min(nights <= 5 ? 2 : 3, Math.max(fromTarget, Math.min(n, 2)));
-    if (occasion === 'honeymoon' && beach >= 25 && trail < 35) n = Math.max(1, n);
+    if (beach >= 20 && trail < 30 && urban < 35) {
+      n = Math.min(nights <= 5 ? 2 : 3, Math.max(fromTarget, Math.min(n, 2)));
+    } else {
+      n = Math.min(nights <= 5 ? 2 : 3, n);
+    }
+    if (occasion === 'honeymoon' && beach >= 25 && trail < 35 && urban < 40) n = Math.max(1, n);
     if (trail >= beach && trail >= 30) n = Math.min(n, beach >= 20 ? 1 : 0);
+    if (urban >= 35 && beach < 15) n = 0;
   }
 
   return Math.min(mid, n);
@@ -386,7 +395,14 @@ export const ANTIGUA_HIKE_CATALOG = [
   { name: 'Fig Tree Drive rainforest walk', distanceMi: 2.0, difficulty: 'Easy', durationHours: 2 },
 ];
 
-const ANTIGUA_CITY_SIGHTS = ["St. John's", 'Fort James', "Betty's Hope"];
+const ANTIGUA_CITY_SIGHTS = [
+  "St. John's",
+  'Fort James',
+  "Betty's Hope",
+  'Antigua Cathedral',
+  'Museum of Antigua & Barbuda',
+  'English Harbour village',
+];
 
 /** Destination must-see anchors that should survive beach-heavy weights. */
 const DEST_ANCHORS = [
@@ -545,12 +561,28 @@ export function nearbyExcursionIdeas(
     for (const name of ANTIGUA_CITY_SIGHTS) push(name, 'city');
   }
 
+  const w = normalizeWeights(weights);
+  const trailHeavy = (w.hiking || 0) + (w.outdoors || 0) >= 35;
+  const urbanHeavy = (w.city || 0) + (w.sightseeing || 0) >= 35 && (w.beach || 0) < 20;
+  const beachHeavy = (w.beach || 0) >= 35 && (w.hiking || 0) < 15;
+
   candidates.sort((a, b) => b.score - a.score || a.mi - b.mi);
   const out = [];
   for (const c of candidates) {
     if (out.length >= limit) break;
     if (/food|nightlife/.test(String(c.kind))) continue;
     if (nameAlreadyUsed(used, c.name)) continue;
+    const isHike = Boolean(c.isHike) || /hike|trail|hiking/.test(String(c.kind));
+    // Drop weight-mismatched kinds before marking used, so filters don't starve later picks
+    if (isHike && !trailHeavy && (w.hiking || 0) < 15) continue;
+    if (
+      urbanHeavy &&
+      (/beach|snorkel|stingray|tour|water/i.test(String(c.kind) + c.name) ||
+        /half moon|hawksbill|deep bay|darkwood|beach/i.test(c.name))
+    ) {
+      continue;
+    }
+    if (beachHeavy && isHike) continue;
     markUsedName(used, c.name);
     out.push({
       name: c.name,
@@ -560,7 +592,7 @@ export function nearbyExcursionIdeas(
       distanceMi: c.distanceMi,
       difficulty: c.difficulty,
       durationHours: c.durationHours,
-      isHike: Boolean(c.isHike) || /hike|trail|hiking/.test(String(c.kind)),
+      isHike,
     });
   }
   return out;
@@ -942,18 +974,25 @@ function buildExcursionDayBlocks({
       used: usedNames,
       weights: w,
       preferKinds,
-    }).filter((n) => {
-      // Don't leak curated hikes into beach/city-dominant days
-      if (n.isHike && !trailHeavy && (w.hiking || 0) < 15) return false;
-      return true;
     });
     for (const n of nearby) picks.push(n);
   }
 
+  const urbanShare = (w.city || 0) + (w.sightseeing || 0);
   for (const it of day.items || []) {
     if (picks.length >= 3) break;
     const bare = stripItemLabel(it).split('—')[0].trim();
     if (!bare || /check in|resort day|all meals|yoga|nightcap|dinner/i.test(bare)) continue;
+    if (
+      urbanShare >= 35 &&
+      (w.beach || 0) < 20 &&
+      /beach|snorkel|stingray|cabana|half moon|hawksbill|deep bay|darkwood|trail|hike|mi,|signal hill|mt obama|pillars|rendezvous/i.test(
+        bare,
+      )
+    ) {
+      continue;
+    }
+    if (!trailHeavy && (w.hiking || 0) < 15 && /\b(trail|hike|mi,|ft gain)\b/i.test(bare)) continue;
     if (nameAlreadyUsed(usedNames, bare)) continue;
     markUsedName(usedNames, bare);
     picks.push({ name: bare, kind: focus || 'sight' });
