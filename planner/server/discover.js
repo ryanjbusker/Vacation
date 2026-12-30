@@ -96,16 +96,7 @@ function dedupeByName(destinations) {
  * Attach real OSM/Wikipedia trails & attractions to a destination.
  */
 export async function enrichDestinationWithTrails(dest, nights = 4, prefs = {}) {
-  if (!dest?.live) {
-    // Still attach budget-aware lodging rates + catalog stays for curated places.
-    const withStay = await enrichDestinationLodging(dest, { ...prefs, nights });
-    return {
-      destination: withStay,
-      features: null,
-      noVerifiedBackpacking: false,
-    };
-  }
-
+  // Curated seeds still get trails/POIs (classic corridors + OSM) so Explore isn't empty.
   const features = await gatherPlaceFeatures(dest);
   const grounded = buildGroundedRoutes(dest, features, nights);
   const ideas = buildGroundedIdeas(dest, features, grounded.routes);
@@ -585,34 +576,25 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
   let features = null;
 
   // Airport resolve is curated/fast — always race it so Explore/flight tips survive slow OSM.
-  const airportPromise = dest?.live
-    ? resolveArrivalAirport(dest, { timeoutMs: 5000 }).catch(() => null)
-    : Promise.resolve(null);
+  const airportPromise = resolveArrivalAirport(dest, { timeoutMs: 5000 }).catch(() => null);
 
-  if (dest?.live) {
-    // Cap enrichment so Groq still has budget inside Netlify's ~26–30s limit.
-    // Without AI keys, spend more of the budget on OSM/Wikipedia so Explore cards populate.
-    const hasAi = Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY);
-    const enrichBudgetMs = hasAi ? 12000 : 22000;
-    const enrich = enrichDestinationWithTrails(dest, nights, safePrefs);
-    let timer;
-    const timed = await Promise.race([
-      enrich.then((v) => ({ ok: true, v })),
-      new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false }), enrichBudgetMs); }),
-    ]);
-    clearTimeout(timer);
-    if (timed.ok) {
-      dest = timed.v.destination;
-      features = timed.v.features;
-    } else {
-      console.warn('enrichDestinationWithTrails timed out; applying lodging rates only');
-      try {
-        dest = await enrichDestinationLodging(dest, safePrefs);
-      } catch {
-        dest = applyLodgingRates(dest, { budget: safePrefs.budget, nights });
-      }
-    }
+  // Cap enrichment so Groq still has budget inside Netlify's ~26–30s limit.
+  // Without AI keys, spend more of the budget on OSM/Wikipedia so Explore cards populate.
+  // Curated seeds also run enrichment (classic corridors + OSM) for trails/beaches/stays.
+  const hasAi = Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY);
+  const enrichBudgetMs = hasAi ? 12000 : 22000;
+  const enrich = enrichDestinationWithTrails(dest, nights, safePrefs);
+  let timer;
+  const timed = await Promise.race([
+    enrich.then((v) => ({ ok: true, v })),
+    new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false }), enrichBudgetMs); }),
+  ]);
+  clearTimeout(timer);
+  if (timed.ok) {
+    dest = timed.v.destination;
+    features = timed.v.features;
   } else {
+    console.warn('enrichDestinationWithTrails timed out; applying lodging rates only');
     try {
       dest = await enrichDestinationLodging(dest, safePrefs);
     } catch {

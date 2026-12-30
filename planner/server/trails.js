@@ -610,9 +610,14 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
 
   for (const a of osmTourism.attractions || []) pushAttr(a, { osmTags: a.osmTags, source: 'osm' });
   for (const a of wdAttractions) pushAttr(a, { source: 'wikidata' });
-  for (const n of voyage.see || []) pushAttr(n, { source: 'wikivoyage' });
+  for (const n of voyage.see || []) {
+    const label = typeof n === 'string' ? n : n?.name;
+    const beachish = /\b(beach|bay|cove)\b/i.test(label || '');
+    pushAttr(n, { source: 'wikivoyage', kind: beachish ? 'beach' : undefined });
+  }
   for (const x of wikiMentions.filter((m) => m.kind === 'attraction')) {
-    pushAttr(x.name, { source: 'wikipedia' });
+    const beachish = /\b(beach|bay|cove)\b/i.test(x.name || '');
+    pushAttr(x.name, { source: 'wikipedia', kind: beachish ? 'beach' : undefined });
   }
 
   const preferMainIsland =
