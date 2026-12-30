@@ -280,8 +280,8 @@ From the US: JetBlue (New York-JFK) Delta (Atlanta)`;
     const ai = await maybeAiEnrichItinerary(dest, { nights: 3, occasion: 'honeymoon', weights: { beach: 50, sightseeing: 30, outdoors: 20 } }, base);
     assert.ok(sent, 'expected groq request');
     assert.match(sent.messages[0].content, /polish|wording|id/i);
-    const facts = JSON.parse(sent.messages[1].content);
-    assert.ok(facts.skeleton, 'polish skeleton required');
+    const payload = JSON.parse(sent.messages[1].content);
+    assert.ok(Array.isArray(payload.days), 'compact polish days required');
     // Invalid composition-style payload must be discarded
     assert.equal(ai.itinerary, null, 'bad AI days must not replace deterministic plan');
     assert.match(ai.error || '', /polish_/);

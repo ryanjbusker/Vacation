@@ -230,7 +230,7 @@ export function factsPayloadChars(facts) {
 export function simplifiedItinerarySystemPrompt(dayCount) {
   return `Return ONLY valid JSON for a ${dayCount}-day itinerary polish. No markdown.
 Schema: {"rewrites":[{"dayIndex":0,"slotId":"day-1","text":""}]}
-Keep every slotId; do not change stop texts; tips are short plain ASCII.`;
+Keep every slotId; do not change stop texts; tips use only source numbers.`;
 }
 
 export function extractFirstJsonObject(text) {
@@ -276,7 +276,7 @@ export function extractFirstJsonObject(text) {
   return null;
 }
 
-async function postChatCompletion({ key, model, messages, useJsonMode, signal, maxTokens = 1200 }) {
+async function postChatCompletion({ key, model, messages, useJsonMode, signal, maxTokens = 480 }) {
   const body = {
     model,
     temperature: 0.2,
@@ -326,7 +326,7 @@ function sleep(ms, signal) {
 export async function groqChatJson({
   messages,
   timeoutMs = GROQ_POLISH_TIMEOUT_MS,
-  maxTokens = 900,
+  maxTokens = 480,
   model: modelOverride = null,
 } = {}) {
   const key = groqKey();

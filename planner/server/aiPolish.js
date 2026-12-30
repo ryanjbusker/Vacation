@@ -13,7 +13,7 @@ import { flattenBlocksToItems, formatBlockEntry } from '../src/lib/itineraryRefi
 const SLOTS = ['morning', 'afternoon', 'evening'];
 
 /** Bump when the polish prompt / merge contract changes (cache key). */
-export const POLISH_PROMPT_VERSION = 'rewrite-v1';
+export const POLISH_PROMPT_VERSION = 'rewrite-v2';
 
 function entryText(e) {
   if (typeof e === 'string') return e;
@@ -22,6 +22,72 @@ function entryText(e) {
 
 function tipSlotId(dayId, tipIndex) {
   return `${dayId}-tip${tipIndex}`;
+}
+
+function parseMiles(text) {
+  const m = String(text || '').match(/(\d+(?:\.\d+)?)\s*mi\b/i);
+  return m ? Number(m[1]) : null;
+}
+
+function numbersInText(text) {
+  return [...String(text || '').matchAll(/\d+(?:\.\d+)?/g)].map((m) => m[0]);
+}
+
+function addNumberForms(set, raw) {
+  if (raw == null || raw === '') return;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return;
+  set.add(String(raw));
+  set.add(String(n));
+  if (Number.isInteger(n)) set.add(String(n));
+  else set.add(n.toFixed(1).replace(/\.0$/, ''));
+}
+
+/** Numbers that already appear in this day's locked source data. */
+export function daySourceNumbers(day = {}) {
+  const allowed = new Set();
+  addNumberForms(allowed, day.day);
+  const blobs = [day.title, ...(day.tips || [])];
+  for (const slot of SLOTS) {
+    for (const e of day.blocks?.[slot] || []) {
+      const text = entryText(e);
+      blobs.push(text, e?.travelNote, e?.durationHours);
+      addNumberForms(allowed, e?.durationHours);
+      addNumberForms(allowed, parseMiles(text));
+    }
+  }
+  if (day.segment?.distanceMi != null) addNumberForms(allowed, day.segment.distanceMi);
+  for (const blob of blobs) {
+    for (const n of numbersInText(blob)) addNumberForms(allowed, n);
+  }
+  return allowed;
+}
+
+export function tipNumbersGrounded(tip, allowed) {
+  for (const n of numbersInText(tip)) {
+    const forms = new Set();
+    addNumberForms(forms, n);
+    let ok = false;
+    for (const f of forms) {
+      if (allowed.has(f)) {
+        ok = true;
+        break;
+      }
+    }
+    if (!ok) return false;
+  }
+  return true;
+}
+
+function reasonCode(error) {
+  const s = String(error || '');
+  if (/stop_changed/.test(s)) return 'stop_changed';
+  if (/block_count/.test(s)) return 'block_count';
+  if (/entry_id/.test(s)) return 'entry_id';
+  if (/duplicate/.test(s)) return 'duplicate';
+  if (/day_id/.test(s)) return 'day_id';
+  if (/day_missing|missing/.test(s)) return 'missing';
+  return s.replace(/^polish_/, '').slice(0, 40) || 'rejected';
 }
 
 function stopCore(text) {
@@ -82,10 +148,12 @@ export function buildPolishSkeleton(itinerary = []) {
     for (const slot of SLOTS) {
       blocks[slot] = (day.blocks?.[slot] || []).map((e) => {
         slotIds.push(e.polishId);
+        const text = entryText(e);
         return {
           id: e.polishId,
-          text: entryText(e),
+          text,
           durationHours: e.durationHours ?? null,
+          distanceMi: parseMiles(text),
           travelNote: e.travelNote || null,
         };
       });
@@ -109,19 +177,37 @@ export function buildPolishSkeleton(itinerary = []) {
 }
 
 export function polishSystemPrompt(dayCount) {
-  return `You polish vacation itinerary wording only. Return ONLY valid JSON (no markdown).
-You receive exactly ${dayCount} days. Each day lists locked stop "text" values and exact slotIds.
-Return ONLY rewrites for wording — do not echo the full plan.
+  return `Polish itinerary wording only. JSON only.
+${dayCount} days. Return {"rewrites":[{"dayIndex":0,"slotId":"day-1","text":"..."}]}
+slotId: day id = title; day-N-tipK = tip; entry id = travelNote.
+Never change stops. Use only numbers that appear in that day's stops/tips.
+Drop nothing required. Short ASCII.`;
+}
 
-Schema:
-{"rewrites":[{"dayIndex":0,"slotId":"day-1","text":"..."}]}
+/** Compact plan sent to the model — distances and durations included, no duplicate ids. */
+export function compactPolishPlan(skeleton = []) {
+  return (skeleton || []).map((d) => ({
+    i: d.dayIndex,
+    id: d.id,
+    title: d.title,
+    tips: (d.tips || []).map((t) => t.text),
+    stops: SLOTS.flatMap((slot) =>
+      (d.blocks?.[slot] || []).map((e) => {
+        const row = { id: e.id, t: e.text };
+        if (e.distanceMi != null) row.mi = e.distanceMi;
+        if (e.durationHours != null) row.h = e.durationHours;
+        return row;
+      }),
+    ),
+  }));
+}
 
-Rules:
-- dayIndex is 0-based and must match the skeleton.
-- slotId is either the day id (title), day-N-tipK (a tip), or an entry id (travelNote only).
-- For entry slotIds: rewrite travelNote wording in "text". NEVER change, add, drop, or rename stops.
-- Omit slots you leave unchanged. Extra or unknown slotIds are ignored.
-- Keep short plain ASCII. Do not invent new days or stops.`;
+/** Cap completion tokens to the plan size so TPM stays in budget. */
+export function polishMaxTokens(skeleton = []) {
+  let slots = 0;
+  for (const d of skeleton || []) slots += (d.slotIds || []).length;
+  const days = (skeleton || []).length;
+  return Math.min(640, Math.max(180, 48 + days * 28 + slots * 6));
 }
 
 /**
@@ -209,12 +295,19 @@ function indexSkeleton(skeleton) {
 /**
  * Build per-day wording patches from rewrites or legacy days.
  * Invalid days (stop change / add / drop) are omitted.
- * @returns {{ byDayIndex: Map<number, object>, applied: number, discarded: string[] }}
+ * @returns {{ byDayIndex: Map<number, object>, applied: number, discarded: string[], rejected: {dayIndex:number, reason:string}[] }}
  */
 export function collectDayWording(parsed, skeleton) {
   const { byIndex, byId, entryById } = indexSkeleton(skeleton);
   const byDayIndex = new Map();
   const discarded = [];
+  const rejected = [];
+  const rejectDay = (dayIndex, error) => {
+    discarded.push(error);
+    if (Number.isInteger(dayIndex) && dayIndex >= 0) {
+      rejected.push({ dayIndex, reason: reasonCode(error) });
+    }
+  };
 
   const ensureDay = (dayIndex) => {
     if (!byDayIndex.has(dayIndex)) {
@@ -266,7 +359,7 @@ export function collectDayWording(parsed, skeleton) {
           !/^\d+\s*mi\b|from stay|drive|transfer|near /i.test(text)
         ) {
           dirtyDays.add(dayIndex);
-          discarded.push(`polish_stop_changed (${slotId})`);
+          rejectDay(dayIndex, `polish_stop_changed (${slotId})`);
           continue;
         }
         ensureDay(dayIndex).travelNotes.set(slotId, text.slice(0, 80));
@@ -278,7 +371,7 @@ export function collectDayWording(parsed, skeleton) {
     for (const di of dirtyDays) {
       byDayIndex.delete(di);
     }
-    return { byDayIndex, applied: byDayIndex.size, discarded };
+    return { byDayIndex, applied: byDayIndex.size, discarded, rejected };
   }
 
   // Legacy days[] — validate stops per day; keep wording only when locks hold
@@ -302,7 +395,7 @@ export function collectDayWording(parsed, skeleton) {
       }
 
       if (got.id && seenDayIds.has(got.id)) {
-        discarded.push(`polish_duplicate_day_id (${got.id})`);
+        rejectDay(dayIndex, `polish_duplicate_day_id (${got.id})`);
         byDayIndex.delete(dayIndex);
         continue;
       }
@@ -310,7 +403,7 @@ export function collectDayWording(parsed, skeleton) {
 
       const check = validateDayStops(want, { ...got, id: want.id });
       if (!check.ok) {
-        discarded.push(check.error);
+        rejectDay(dayIndex, check.error);
         continue;
       }
 
@@ -338,21 +431,21 @@ export function collectDayWording(parsed, skeleton) {
         }
       }
     }
-    return { byDayIndex, applied: byDayIndex.size, discarded };
+    return { byDayIndex, applied: byDayIndex.size, discarded, rejected };
   }
 
-  return { byDayIndex, applied: 0, discarded: ['polish_missing_rewrites'] };
+  return { byDayIndex, applied: 0, discarded: ['polish_missing_rewrites'], rejected };
 }
 
 /**
  * Apply polish onto the deterministic itinerary (wording only).
  * Days that fail the stop lock keep their plain deterministic wording.
- * @returns {{ itinerary: object[], appliedDays: number, discarded: string[] }}
+ * @returns {{ itinerary: object[], appliedDays: number, discarded: string[], rejected: {dayIndex:number, reason:string}[], daysTotal: number }}
  */
 export function applyAiPolish(baseItinerary, parsed) {
   const withIds = attachPolishIds(baseItinerary);
   const skeleton = buildPolishSkeleton(withIds);
-  const { byDayIndex, applied, discarded } = collectDayWording(parsed, skeleton);
+  const { byDayIndex, applied, discarded, rejected } = collectDayWording(parsed, skeleton);
 
   const itinerary = withIds.map((day, i) => {
     const patch = byDayIndex.get(i);
@@ -378,7 +471,13 @@ export function applyAiPolish(baseItinerary, parsed) {
         baseTips[ti] = text;
       }
     }
-    const tips = baseTips.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 4);
+    const allowedNums = daySourceNumbers(day);
+    const tips = baseTips
+      .map((t) => String(t || '').trim())
+      .filter(Boolean)
+      .filter((t) => tipNumbersGrounded(t, allowedNums))
+      .slice(0, 4);
+    const groundedTips = tips.length ? tips : (day.tips || []).map((t) => String(t || '').trim()).filter(Boolean).slice(0, 4);
 
     const blocks = {};
     for (const slot of SLOTS) {
@@ -406,7 +505,7 @@ export function applyAiPolish(baseItinerary, parsed) {
     return {
       ...day,
       title,
-      tips,
+      tips: groundedTips,
       blocks: hasBlocks ? blocks : day.blocks,
       items,
       focus: day.focus,
@@ -416,7 +515,13 @@ export function applyAiPolish(baseItinerary, parsed) {
     };
   });
 
-  return { itinerary, appliedDays: applied, discarded };
+  return {
+    itinerary,
+    appliedDays: applied,
+    discarded,
+    rejected: rejected || [],
+    daysTotal: withIds.length,
+  };
 }
 
 /** Compact rewrites suitable for Blobs cache. */
