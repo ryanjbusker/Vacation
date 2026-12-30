@@ -14,6 +14,7 @@ import {
   normalizeAirportCode,
   TRIP_OCCASIONS,
   applyBudgetTargetStays,
+  attachMapStops,
 } from './lib/scoring.js';
 import { assetUrl } from './lib/assets.js';
 import { discoverDestinations, fetchAiItinerary, lookupPlace, geocodeHome, fetchDriveStops } from './lib/api.js';
@@ -44,6 +45,12 @@ import {
   EXPLORE_CATEGORIES,
 } from './lib/explore.js';
 import { pickDefaultHotel } from './lib/lodging.js';
+import {
+  buildResortActivityCards,
+  isResortStay,
+  countResortDays,
+  applyStayAwareItinerary,
+} from './lib/stayAmenities.js';
 
 const state = {
   step: 'home', // home | prefs | results | itinerary | loading | lookup | trips
@@ -94,6 +101,7 @@ const state = {
   driveRoute: null,
   driveWarning: null,
   selectedHotel: null,
+  resortBalance: 'balanced', // more_resort | balanced | more_explore
 };
 
 const FEATURED = ['banff', 'zion', 'big-bend', 'barcelona', 'asheville'];
@@ -944,6 +952,7 @@ function renderItinerary() {
       </div>
       ${cost.lodgingHotel ? `<p class="estimate-note">Lodging based on <strong>${escapeHtml(cost.lodgingHotel)}</strong>${cost.lodgingAllInclusive ? ' (all-inclusive — meals included in the nightly rate)' : ''}.</p>` : ''}
       ${renderStaySection(dest)}
+      ${renderResortBalanceControls(dest)}
       ${
         isDrive
           ? `<div class="drive-details print-hide">
@@ -1032,25 +1041,39 @@ function renderExplorePanel(dest) {
       source: 'poi',
     });
   }
-  const allCards = buildActivityCards(dest, {
-    features,
-    weights: state.prefs.weights,
-    attractionMeta: meta,
-    filterByWeights: false,
-  });
+  const resortCards = buildResortActivityCards(state.selectedHotel);
+  const allCards = [
+    ...resortCards,
+    ...buildActivityCards(dest, {
+      features,
+      weights: state.prefs.weights,
+      attractionMeta: meta,
+      filterByWeights: false,
+    }),
+  ];
+  // Stash for add-to-plan lookups
+  state._exploreCards = allCards;
   const pickedIds = new Set(state.myPlan.map((p) => p.id));
   const remaining = allCards.filter((c) => !pickedIds.has(c.id));
   const cat = state.exploreCategory || 'all';
-  const filtered = filterCardsByCategory(remaining, cat);
+  const filtered =
+    cat === 'resort'
+      ? remaining.filter((c) => c.category === 'resort' || c.resortAmenity)
+      : filterCardsByCategory(
+          remaining.filter((c) => !c.resortAmenity),
+          cat,
+        );
   const ranked = rerankByProximity(filtered, state.myPlan);
   const near = ranked.near;
   const rest = ranked.rest;
+  const resortRemaining = remaining.filter((c) => c.resortAmenity);
+  const showResortSection = resortRemaining.length && (cat === 'all' || cat === 'resort');
 
   const cardHtml = (c) => `
-    <article class="explore-card" data-card-id="${escapeAttr(c.id)}">
+    <article class="explore-card ${c.resortAmenity ? 'explore-card-resort' : ''}" data-card-id="${escapeAttr(c.id)}">
       ${c.image ? `<img class="explore-card-img" src="${escapeAttr(c.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : '<div class="explore-card-ph" aria-hidden="true"></div>'}
       <div class="explore-card-body">
-        <span class="explore-cat">${escapeHtml(c.category)}</span>
+        <span class="explore-cat">${escapeHtml(c.resortAmenity ? 'At your resort' : c.category)}</span>
         <h3>${escapeHtml(c.name)}</h3>
         <p>${escapeHtml((c.description || '').slice(0, 120))}</p>
         <p class="explore-meta">~${escapeHtml(String(c.durationHours || 2))}h${
@@ -1060,23 +1083,48 @@ function renderExplorePanel(dest) {
       </div>
     </article>`;
 
+  const exploreCats = [
+    ...EXPLORE_CATEGORIES.slice(0, 1),
+    ...(resortCards.length ? [{ id: 'resort', label: 'At your resort' }] : []),
+    ...EXPLORE_CATEGORIES.slice(1),
+  ];
+
   return `
     <div class="explore-layout">
       <div class="explore-main">
         <div class="chip-row print-hide" role="group" aria-label="Filter by category">
-          ${EXPLORE_CATEGORIES.map(
-            (c) =>
-              `<button type="button" class="chip-btn ${cat === c.id ? 'is-active' : ''}" data-action="explore-cat" data-cat="${c.id}">${escapeHtml(c.label)}</button>`,
-          ).join('')}
+          ${exploreCats
+            .map(
+              (c) =>
+                `<button type="button" class="chip-btn ${cat === c.id ? 'is-active' : ''}" data-action="explore-cat" data-cat="${c.id}">${escapeHtml(c.label)}</button>`,
+            )
+            .join('')}
         </div>
         ${
-          near.length
+          showResortSection && cat === 'all'
+            ? `<h3 class="explore-section-title">At your resort · ${escapeHtml(state.selectedHotel?.name || '')}</h3>
+               <div class="explore-grid">${resortRemaining.map(cardHtml).join('')}</div>`
+            : ''
+        }
+        ${
+          near.length && cat !== 'resort'
             ? `<h3 class="explore-section-title">Near your picks</h3>
                <div class="explore-grid">${near.map(cardHtml).join('')}</div>`
             : ''
         }
-        <h3 class="explore-section-title">${near.length ? 'More ideas' : 'Things to do'}</h3>
-        <div class="explore-grid">${(near.length ? rest : ranked.all).map(cardHtml).join('') || '<p class="empty-state">No more suggestions in this filter.</p>'}</div>
+        <h3 class="explore-section-title">${
+          cat === 'resort'
+            ? `At ${escapeHtml(state.selectedHotel?.name || 'your resort')}`
+            : near.length
+              ? 'More ideas'
+              : 'Things to do'
+        }</h3>
+        <div class="explore-grid">${
+          cat === 'resort'
+            ? resortRemaining.map(cardHtml).join('') || '<p class="empty-state">No resort amenities listed.</p>'
+            : (near.length ? rest : ranked.all).map(cardHtml).join('') ||
+              '<p class="empty-state">No more suggestions in this filter.</p>'
+        }</div>
       </div>
       <aside class="my-plan-panel">
         <h3>My plan <span class="count">${state.myPlan.length}</span></h3>
@@ -1133,20 +1181,67 @@ function renderMyTrips() {
 }
 
 function renderDay(day) {
+  const resort = Boolean(day.resortDay || day.focus === 'resort');
   return `
-    <article class="day-card">
+    <article class="day-card ${resort ? 'day-card-resort' : ''}">
       <div class="day-top">
         <div>
-          <div class="day-num">Day ${escapeHtml(day.day)}</div>
+          <div class="day-num">Day ${escapeHtml(String(day.day))}${resort ? ' <span class="resort-day-tag">Resort day</span>' : ''}</div>
           <h3>${escapeHtml(day.title)}</h3>
         </div>
-        <span class="focus-chip">${escapeHtml(day.pacing === 'rest' ? 'rest' : day.focus)}</span>
+        <span class="focus-chip ${resort ? 'focus-chip-resort' : ''}">${escapeHtml(
+          resort ? 'resort' : day.pacing === 'rest' ? 'rest' : day.focus,
+        )}</span>
       </div>
       <ul>${day.items.map((i) => `<li>${escapeHtml(i)}</li>`).join('')}</ul>
       ${renderRouteBox(day)}
       ${day.tips?.length ? `<p class="tips">${escapeHtml(day.tips.join(' · '))}</p>` : ''}
     </article>
   `;
+}
+
+function renderResortBalanceControls(dest) {
+  const hotel = state.selectedHotel;
+  if (!hotel || !isResortStay(hotel)) return '';
+  const bal = state.resortBalance || 'balanced';
+  const n = countResortDays({
+    nights: state.prefs.nights,
+    occasion: state.prefs.occasion,
+    weights: state.prefs.weights,
+    resortBalance: bal,
+    isResort: true,
+  });
+  return `
+    <div class="resort-balance print-hide" role="group" aria-label="Resort time balance">
+      <p class="estimate-note">Stay: <strong>${escapeHtml(hotel.name)}</strong> · about <strong>${n}</strong> resort day${n === 1 ? '' : 's'} planned</p>
+      <div class="chip-row">
+        <button type="button" class="plan-tab ${bal === 'more_resort' ? 'is-active' : ''}" data-action="resort-balance" data-balance="more_resort">More resort time</button>
+        <button type="button" class="plan-tab ${bal === 'balanced' ? 'is-active' : ''}" data-action="resort-balance" data-balance="balanced">Balanced</button>
+        <button type="button" class="plan-tab ${bal === 'more_explore' ? 'is-active' : ''}" data-action="resort-balance" data-balance="more_explore">More exploring</button>
+      </div>
+    </div>
+  `;
+}
+
+function rebuildItineraryForStay() {
+  const dest = state.selected?.dest;
+  if (!dest || !state.itinerary?.length) return;
+  const prefs = {
+    ...state.prefs,
+    selectedHotel: state.selectedHotel,
+    resortBalance: state.resortBalance || 'balanced',
+  };
+  // Preserve custom "My plan" days if user built from picks
+  const custom = state.itinerary.some((d) => d.pacing === 'custom');
+  if (custom) {
+    state.itinerary = state.itinerary.map((d) => ({
+      ...d,
+      tips: [`Based at ${state.selectedHotel?.name || 'your stay'}.`, ...(d.tips || []).filter((t) => !/based at|start from/i.test(t))].slice(0, 4),
+      stayName: state.selectedHotel?.name,
+    }));
+    return;
+  }
+  state.itinerary = buildItinerary(dest, prefs);
 }
 
 function renderRouteBox(day) {
@@ -1420,12 +1515,17 @@ async function buildItineraryForItem(item) {
   state.selected = { ...item, dest: ensureStayOptions(item.dest, { force: true }) };
   ensureSelectedHotel(state.selected.dest);
 
-  let itinerary = buildItinerary(state.selected.dest, state.prefs);
+  let itinerary = buildItinerary(state.selected.dest, {
+    ...state.prefs,
+    selectedHotel: state.selectedHotel,
+    resortBalance: state.resortBalance || 'balanced',
+  });
 
   try {
     const grounded = await fetchAiItinerary(state.selected.dest, {
       ...state.prefs,
       selectedHotel: state.selectedHotel,
+      resortBalance: state.resortBalance || 'balanced',
     });
     if (grounded?.destination) {
       const priorStays = state.selected.dest.stayOptions;
@@ -1464,6 +1564,16 @@ async function buildItineraryForItem(item) {
 
   state.selected.dest = ensureStayOptions(state.selected.dest, { force: !state.selected.dest.stayOptions?.some((h) => h.bestFit) });
   ensureSelectedHotel(state.selected.dest);
+
+  // Shape days around the chosen stay (preserves AI wording on non-resort days when possible).
+  if (state.selectedHotel) {
+    const shaped = applyStayAwareItinerary(itinerary, state.selected.dest, {
+      ...state.prefs,
+      selectedHotel: state.selectedHotel,
+      resortBalance: state.resortBalance || 'balanced',
+    }, state.selectedHotel);
+    itinerary = attachMapStops(state.selected.dest, shaped);
+  }
 
   const cost = estimateTripCost(state.selected.dest, state.prefs.nights, costOptsFromPrefs());
   state.selected.cost = cost;
@@ -1774,8 +1884,14 @@ function currentTrip() {
 }
 
 function findExploreCard(id) {
+  if (state._exploreCards?.length) {
+    const hit = state._exploreCards.find((c) => c.id === id);
+    if (hit) return hit;
+  }
   const dest = state.selected?.dest;
   if (!dest) return null;
+  const resortHit = buildResortActivityCards(state.selectedHotel).find((c) => c.id === id);
+  if (resortHit) return resortHit;
   const meta = dest.attractionMeta || {};
   const features = Object.entries(meta).map(([name, p]) => ({
     name,
@@ -1858,6 +1974,21 @@ const actions = {
         selectedHotelName: hotel.name,
       };
     }
+    rebuildItineraryForStay();
+    if (state.selected) {
+      state.selected.cost = estimateTripCost(
+        state.selected.dest,
+        state.prefs.nights,
+        costOptsFromPrefs(),
+      );
+    }
+    render();
+  },
+  'resort-balance': (el) => {
+    const bal = el.dataset.balance || 'balanced';
+    if (!['more_resort', 'balanced', 'more_explore'].includes(bal)) return;
+    state.resortBalance = bal;
+    rebuildItineraryForStay();
     render();
   },
   'add-to-plan': (el) => {

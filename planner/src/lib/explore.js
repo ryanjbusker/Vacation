@@ -464,6 +464,7 @@ export function orderByNearestNeighbor(items) {
 
 export const EXPLORE_CATEGORIES = [
   { id: 'all', label: 'All' },
+  { id: 'resort', label: 'At your resort' },
   { id: 'beach', label: 'Beaches' },
   { id: 'trail', label: 'Trails' },
   { id: 'sight', label: 'Sights' },

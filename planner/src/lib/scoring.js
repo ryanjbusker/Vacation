@@ -26,6 +26,7 @@ import {
   lodgingTierFromBudget,
   inferLodgingMarket,
 } from './lodging.js';
+import { applyStayAwareItinerary } from './stayAmenities.js';
 
 const ACTIVITY_IDS = ['sightseeing', 'hiking', 'outdoors', 'city', 'backpacking', 'beach'];
 
@@ -771,6 +772,7 @@ export function buildItinerary(dest, prefs) {
   const days = tripDayCount(nights);
   const weights = normalizeWeights(prefs.weights);
   const routes = pickRoutesForTrip(dest, prefs);
+  const hotel = prefs.selectedHotel || dest.defaultHotel || null;
 
   const bpRoute = routes.find((r) => r.activity === 'backpacking');
   const bp = weights.backpacking || 0;
@@ -795,7 +797,9 @@ export function buildItinerary(dest, prefs) {
       out.push(day);
     }
   }
-  return attachMapStops(dest, out.map((d, i) => ({ ...d, day: i + 1 })));
+  const numbered = out.map((d, i) => ({ ...d, day: i + 1 }));
+  const stayAware = applyStayAwareItinerary(numbered, dest, prefs, hotel);
+  return attachMapStops(dest, stayAware);
 }
 
 /** Attach coordinates for each day's stops and route segment where they are known. */
@@ -1193,6 +1197,9 @@ export function inferDayFocus(items = [], fallback = 'sightseeing') {
   if (/\b(fort|dockyard|ruins|heritage|landmark|castle|monument|plantation|windmill|naval)\b/.test(text)) {
     return 'sightseeing';
   }
+  if (/\b(resort day|all meals at|couples spa|beach cabana)\b/.test(text)) {
+    return 'resort';
+  }
   if (/\b(beach|snorkel(?:ing)?|reef|catamaran|sail(?:ing)?|swim(?:ming)?|stingray|resort|spa|relax)\b/.test(text)) {
     return 'beach';
   }
@@ -1224,6 +1231,7 @@ function dayTitle(dest, dayNum, totalDays, focus, route, ideaSlice) {
     city: 'Neighborhoods & culture',
     backpacking: 'Backpacking day',
     beach: 'Beach & relax',
+    resort: 'Resort day',
   };
   const first = String(ideaSlice[0] || '');
   if (first && first.length <= 48) return `${labels[focus] || 'Explore'}: ${first}`;
@@ -1238,6 +1246,12 @@ function shortLabel(text) {
 
 function tipForFocus(focus, weights = {}) {
   // Never attach hike/trail tips to beach or relax days.
+  if (focus === 'resort') {
+    return [
+      'Keep the day unhurried — spa, beach, and resort dining.',
+      'Book spa slots early on honeymoon / peak weeks.',
+    ];
+  }
   if (focus === 'beach' || focus === 'relax') {
     const tips = [
       'Pack reef-safe sunscreen and water shoes.',

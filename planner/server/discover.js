@@ -49,6 +49,7 @@ import { resolveArrivalAirport } from './airports.js';
 import { enrichDestinationLodging } from './lodging.js';
 import { applyLodgingRates } from '../src/lib/lodging.js';
 import { applyBudgetTargetStays } from '../src/lib/scoring.js';
+import { resolveStayAmenities } from '../src/lib/stayAmenities.js';
 
 export { getAiStatus };
 
@@ -222,6 +223,7 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
     ...(dest.routes || []).map((r) => r.name),
   ]);
   const stay = prefs.selectedHotel || dest.defaultHotel || null;
+  const amenitiesPack = stay ? resolveStayAmenities(stay) : null;
   return {
     destination: dest.name,
     region: dest.region,
@@ -229,6 +231,7 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
     dayCount: baseItinerary.length,
     occasion: prefs.occasion || null,
     budget: Number(prefs.budget) || null,
+    resortBalance: prefs.resortBalance || 'balanced',
     selectedStay: stay
       ? {
           name: stay.name,
@@ -236,6 +239,10 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
           tier: stay.tier || null,
           nightly: stay.nightly || null,
           allInclusive: Boolean(stay.allInclusive),
+          kind: amenitiesPack?.kind || null,
+          amenities: (amenitiesPack?.amenities || []).slice(0, 10).map((a) => a.label),
+          restaurants: amenitiesPack?.restaurants || [],
+          sourceUrl: amenitiesPack?.sourceUrl || null,
         }
       : null,
     /** User-set interest weights — day focus MUST follow these, not a generic park profile. */
@@ -313,6 +320,9 @@ Rules:
 - For backpacking days with a segment, keep start/end/sleep/distance from that segment; you may improve titles and tips.
 - Transport tips: at most 1 short line from transport / arrivalAirport. Never invent a drive from a mainland hub (JFK, LHR) to an island.
 - When selectedStay is present, assume the traveler is based at that hotel/resort (name + area). Weave one short arrival or return tip that references it; do not invent other hotels.
+- Keep any draft day with focus "resort" (or title containing "Resort day") as an on-property day: use selectedStay.amenities and restaurants for items (spa, beach, water sports, resort dining). Do not replace resort days with off-property sightseeing.
+- Off-property days should note that excursions start from the selected stay; prefer nearby places when the draft already lists them.
+- If selectedStay.allInclusive, do not invent separate restaurant-budget tips — meals are included.
 ${occasionLine}
 - Output MUST be valid JSON only (no markdown fences, no trailing commentary). Use plain ASCII in strings.
 - Schema: {"days":[{"day":1,"title":"","focus":"","items":[""],"tips":[""]}]}
