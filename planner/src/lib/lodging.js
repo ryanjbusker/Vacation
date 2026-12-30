@@ -12,8 +12,8 @@ export const LODGING_MARKETS = {
     label: 'Caribbean resort',
     allInclusiveCommon: true,
     budget: { min: 160, max: 280, typical: 210 },
-    mid: { min: 320, max: 550, typical: 420 },
-    luxury: { min: 850, max: 1600, typical: 1200 },
+    mid: { min: 320, max: 650, typical: 450 },
+    luxury: { min: 850, max: 2800, typical: 1400 },
     foodDaily: { budget: 55, mid: 75, luxury: 0 }, // luxury often all-inclusive
   },
   beach_intl: {
@@ -73,6 +73,28 @@ export const NOTABLE_STAYS = [
     market: 'caribbean_resort',
     hotels: [
       {
+        name: 'Jumby Bay Island',
+        area: 'Jumby Bay (private island)',
+        tier: 'luxury',
+        nightlyMin: 1800,
+        nightlyMax: 2600,
+        allInclusive: true,
+        description: 'Ultra-luxury private-island all-inclusive — suites and villas off the north coast.',
+        lat: 17.16,
+        lon: -61.75,
+      },
+      {
+        name: 'Hermitage Bay',
+        area: 'Hermitage Bay / Five Islands',
+        tier: 'luxury',
+        nightlyMin: 1200,
+        nightlyMax: 2200,
+        allInclusive: true,
+        description: 'Intimate all-inclusive boutique cottages on a west-coast bay.',
+        lat: 17.1,
+        lon: -61.88,
+      },
+      {
         name: 'Galley Bay Resort & Spa',
         area: 'Five Islands / Galley Bay',
         tier: 'luxury',
@@ -106,6 +128,50 @@ export const NOTABLE_STAYS = [
         lon: -61.82,
       },
       {
+        name: 'Hammock Cove',
+        area: 'Devil’s Bridge / east coast',
+        tier: 'luxury',
+        nightlyMin: 900,
+        nightlyMax: 1600,
+        allInclusive: true,
+        description: 'Adults-only all-suite resort near Devil’s Bridge.',
+        lat: 17.1,
+        lon: -61.68,
+      },
+      {
+        name: 'Blue Waters Resort & Spa',
+        area: 'Soldier’s Bay / north coast',
+        tier: 'luxury',
+        nightlyMin: 450,
+        nightlyMax: 900,
+        allInclusive: false,
+        description: 'Full-service north-coast resort with spa and multiple beaches.',
+        lat: 17.17,
+        lon: -61.825,
+      },
+      {
+        name: 'Cocobay Resort',
+        area: 'Valley Church / southwest',
+        tier: 'mid',
+        nightlyMin: 380,
+        nightlyMax: 650,
+        allInclusive: false,
+        description: 'Adults-only hillside resort above Valley Church Beach.',
+        lat: 17.055,
+        lon: -61.89,
+      },
+      {
+        name: 'Sugar Ridge',
+        area: 'Jolly Harbour',
+        tier: 'mid',
+        nightlyMin: 320,
+        nightlyMax: 580,
+        allInclusive: false,
+        description: 'Contemporary boutique near Jolly Harbour with hilltop pool views.',
+        lat: 17.07,
+        lon: -61.88,
+      },
+      {
         name: 'Siboney Beach Club',
         area: 'Dickenson Bay',
         tier: 'mid',
@@ -117,17 +183,6 @@ export const NOTABLE_STAYS = [
         lon: -61.845,
       },
       {
-        name: 'Ocean Inn',
-        area: 'English Harbour',
-        tier: 'budget',
-        nightlyMin: 150,
-        nightlyMax: 240,
-        allInclusive: false,
-        description: 'Simple inn near the Dockyard and south-coast sailing scene.',
-        lat: 17.01,
-        lon: -61.765,
-      },
-      {
         name: 'Catamaran Hotel',
         area: 'Falmouth Harbour',
         tier: 'mid',
@@ -137,6 +192,17 @@ export const NOTABLE_STAYS = [
         description: 'Harbour-front rooms near Nelson’s Dockyard.',
         lat: 17.015,
         lon: -61.78,
+      },
+      {
+        name: 'Ocean Inn',
+        area: 'English Harbour',
+        tier: 'budget',
+        nightlyMin: 150,
+        nightlyMax: 240,
+        allInclusive: false,
+        description: 'Simple inn near the Dockyard and south-coast sailing scene.',
+        lat: 17.01,
+        lon: -61.765,
       },
     ],
   },
@@ -435,9 +501,36 @@ function hotelId(h) {
     .slice(0, 48)}`;
 }
 
+function foldHotelName(n) {
+  return String(n || '')
+    .toLowerCase()
+    .replace(/\b(hotel|resort|spa|inn|lodge|&|and)\b/g, ' ')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+function normalizeHotel(h, market, source = 'catalog') {
+  const tier = h.tier || guessHotelTier(h, market);
+  const nightlyMin = Number(h.nightlyMin) || market[tier]?.min || market.mid.min;
+  const nightlyMax = Number(h.nightlyMax) || market[tier]?.max || market.mid.max;
+  const nightly =
+    Number(h.nightly) ||
+    Math.round((nightlyMin + nightlyMax) / 2) ||
+    market.mid.typical;
+  return {
+    ...h,
+    id: h.id || hotelId(h),
+    tier,
+    nightlyMin,
+    nightlyMax,
+    nightly,
+    allInclusive: Boolean(h.allInclusive),
+    source: h.source || source,
+  };
+}
+
 /**
- * Build stay options for a destination filtered/sorted by budget tier.
- * Higher budgets surface luxury hotels first; lower budgets keep affordable ones.
+ * Build stay catalog for a destination (notable + OSM + tier fallbacks).
+ * Sorting / default pick for a dollar budget happens in rankStaysForBudget.
  */
 export function buildStayOptions(dest, { budget = 2500, nights = 4, osmHotels = [], tier = null } = {}) {
   const market = inferLodgingMarket(dest);
@@ -451,12 +544,13 @@ export function buildStayOptions(dest, { budget = 2500, nights = 4, osmHotels = 
   }
   for (const h of osmHotels || []) {
     if (!h?.name) continue;
+    const t = h.tier || guessHotelTier(h, market);
     catalog.push({
       name: h.name,
       area: h.area || h.suburb || dest.name,
-      tier: h.tier || guessHotelTier(h, market),
-      nightlyMin: h.nightlyMin || market[guessHotelTier(h, market)].min,
-      nightlyMax: h.nightlyMax || market[guessHotelTier(h, market)].max,
+      tier: t,
+      nightlyMin: h.nightlyMin || market[t].min,
+      nightlyMax: h.nightlyMax || market[t].max,
       allInclusive: Boolean(h.allInclusive),
       description: h.description || `${h.name} near ${dest.name}.`,
       lat: h.lat ?? null,
@@ -487,62 +581,34 @@ export function buildStayOptions(dest, { budget = 2500, nights = 4, osmHotels = 
     }
   }
 
-  const tierRank = { luxury: 3, mid: 2, budget: 1 };
-  const prefer = tierRank[resolvedTier] || 2;
   const deduped = [];
   const seen = new Set();
-  const foldHotel = (n) =>
-    String(n || '')
-      .toLowerCase()
-      .replace(/\b(hotel|resort|spa|inn|lodge|&|and)\b/g, ' ')
-      .replace(/[^a-z0-9]+/g, '');
-  for (const h of catalog) {
-    const key = foldHotel(h.name);
+  for (const raw of catalog) {
+    const h = normalizeHotel(raw, market, raw.source || 'catalog');
+    const key = foldHotelName(h.name);
     if (!key || seen.has(key)) continue;
-    // Prefer catalog entries over OSM duplicates of the same property
-    const existingIdx = deduped.findIndex((x) => foldHotel(x.name) === key);
+    const existingIdx = deduped.findIndex((x) => foldHotelName(x.name) === key);
     if (existingIdx >= 0) {
       if (deduped[existingIdx].source === 'osm' && h.source === 'catalog') {
-        deduped[existingIdx] = {
-          ...h,
-          id: hotelId(h),
-          nightly: Math.round(((Number(h.nightlyMin) || 0) + (Number(h.nightlyMax) || 0)) / 2) || market.mid.typical,
-          tier: h.tier || 'mid',
-        };
+        deduped[existingIdx] = h;
       }
       continue;
     }
     seen.add(key);
-    const typical = Math.round(((Number(h.nightlyMin) || 0) + (Number(h.nightlyMax) || 0)) / 2) || market.mid.typical;
-    deduped.push({
-      ...h,
-      id: hotelId(h),
-      nightly: typical,
-      tier: h.tier || 'mid',
-    });
+    deduped.push(h);
   }
 
   const sourceRank = (h) => (h.source === 'catalog' ? 0 : h.source === 'osm' ? 1 : 2);
+  // Prefer curated properties, then higher nightly (quality ladder) — budget fit re-ranks later.
   deduped.sort((a, b) => {
-    const da = Math.abs((tierRank[a.tier] || 2) - prefer);
-    const db = Math.abs((tierRank[b.tier] || 2) - prefer);
-    if (da !== db) return da - db;
-    // Prefer curated notable stays over anonymous OSM stubs
     if (sourceRank(a) !== sourceRank(b)) return sourceRank(a) - sourceRank(b);
-    if (prefer >= 3) return (b.nightly || 0) - (a.nightly || 0);
-    if (prefer <= 1) return (a.nightly || 0) - (b.nightly || 0);
-    return (b.nightly || 0) - (a.nightly || 0);
+    return hotelQualityScore(b) - hotelQualityScore(a);
   });
-
-  // Keep up to 6 options, ensuring at least one of the preferred tier when available
-  const preferred = deduped.filter((h) => h.tier === resolvedTier);
-  const rest = deduped.filter((h) => h.tier !== resolvedTier);
-  const merged = [...preferred, ...rest].slice(0, 6);
 
   return {
     market: market.id,
     tier: resolvedTier,
-    hotels: merged,
+    hotels: deduped.slice(0, 12),
   };
 }
 
@@ -554,8 +620,17 @@ function tierLabel(t) {
 
 function guessHotelTier(h, market) {
   const blob = `${h.name || ''} ${h.description || ''} ${h.stars || ''}`.toLowerCase();
-  if (/\b(resort|spa|ritz|four seasons|mandarin|st\.?\s*regis|luxury|all-?inclusive|bluff)\b/.test(blob)) {
-    return 'luxury';
+  if (
+    /\b(jumby|hermitage|ritz|four seasons|mandarin|st\.?\s*regis|luxury|all-?inclusive|bluff|cove resort)\b/.test(
+      blob,
+    ) ||
+    /\b(resort|spa)\b/.test(blob)
+  ) {
+    // "resort" alone is weak — require stars or luxury words for luxury unless named resort brands
+    if (/\b(jumby|hermitage|galley bay|curtain bluff|carlisle|hammock|ritz|four seasons)\b/.test(blob)) {
+      return 'luxury';
+    }
+    if (/\b(all-?inclusive|luxury)\b/.test(blob)) return 'luxury';
   }
   if (/\b(hostel|inn|motel|lodge cabin|campground)\b/.test(blob)) return 'budget';
   const stars = Number(h.stars);
@@ -564,8 +639,170 @@ function guessHotelTier(h, market) {
   return 'mid';
 }
 
+export function hotelQualityScore(h) {
+  const tierRank = { luxury: 3, mid: 2, budget: 1 };
+  return (tierRank[h?.tier] || 2) * 10000 + (Number(h?.nightly) || 0);
+}
+
+/** Lodging $/night the budget can support after non-lodging costs. */
+export function lodgingAllowanceFromBudget(budget, nights, nonLodging = 0) {
+  const n = Math.max(1, Number(nights) || 1);
+  const b = Math.max(0, Number(budget) || 0);
+  return Math.max(0, (b - Math.max(0, Number(nonLodging) || 0)) / n);
+}
+
+/**
+ * Budget is a TARGET: pick the nicest stay whose trip total is closest without exceeding.
+ * Aims for within ~10% of budget; if the market tops out lower, pick the top option.
+ *
+ * @param {Array} scored  [{ hotel, tripTotal, ... }]
+ */
+export function pickBudgetTargetStay(scored, { budget, nearPct = 0.1 } = {}) {
+  const b = Math.max(0, Number(budget) || 0);
+  const list = (scored || []).filter((s) => s?.hotel && Number.isFinite(Number(s.tripTotal)));
+  if (!list.length) return null;
+  if (b <= 0) {
+    const top = [...list].sort((a, c) => hotelQualityScore(c.hotel) - hotelQualityScore(a.hotel))[0];
+    return { ...top, reason: 'no_budget', budgetFitLabel: null, bestFit: true };
+  }
+
+  const under = list.filter((s) => s.tripTotal <= b + 0.5);
+  let pick;
+  let reason = 'best_fit';
+
+  if (under.length) {
+    const band = under.filter((s) => s.tripTotal >= b * (1 - nearPct));
+    const pool = band.length ? band : under;
+    pool.sort((a, c) => {
+      // Closest to budget from below, then nicest
+      const closeness = c.tripTotal - a.tripTotal;
+      if (Math.abs(closeness) > 1) return closeness;
+      return hotelQualityScore(c.hotel) - hotelQualityScore(a.hotel);
+    });
+    pick = pool[0];
+    const maxQ = Math.max(...list.map((s) => hotelQualityScore(s.hotel)));
+    if (!band.length && hotelQualityScore(pick.hotel) >= maxQ && pick.tripTotal < b * (1 - nearPct)) {
+      reason = 'top_of_market';
+    }
+  } else {
+    const over = [...list].sort((a, c) => {
+      const da = a.tripTotal - b;
+      const dc = c.tripTotal - b;
+      if (da !== dc) return da - dc;
+      return hotelQualityScore(c.hotel) - hotelQualityScore(a.hotel);
+    });
+    pick = over[0];
+    reason = 'closest_over';
+  }
+
+  const delta = Math.round(pick.tripTotal - b);
+  const budgetFitLabel =
+    delta > 0 ? `$${Math.abs(delta).toLocaleString('en-US')} over` : `$${Math.abs(delta).toLocaleString('en-US')} under budget`;
+
+  return {
+    ...pick,
+    reason,
+    budgetFitLabel,
+    bestFit: true,
+    delta,
+  };
+}
+
+/**
+ * Order stay cards: best fit first, then cheaper alternatives, then one slight over.
+ * Attaches budgetFitLabel / bestFit on each hotel.
+ */
+export function arrangeStaysForBudget(scored, pick, { budget, max = 8 } = {}) {
+  const b = Math.max(0, Number(budget) || 0);
+  const list = (scored || []).map((s) => {
+    const delta = Math.round(Number(s.tripTotal) - b);
+    const label =
+      b <= 0
+        ? null
+        : delta > 0
+          ? `$${Math.abs(delta).toLocaleString('en-US')} over`
+          : delta < 0
+            ? `$${Math.abs(delta).toLocaleString('en-US')} under budget`
+            : 'On budget';
+    return {
+      ...s,
+      hotel: {
+        ...s.hotel,
+        tripTotal: Math.round(Number(s.tripTotal) || 0),
+        budgetDelta: delta,
+        budgetFitLabel: label,
+        bestFit: false,
+      },
+    };
+  });
+
+  const bestId = pick?.hotel?.id;
+  if (bestId) {
+    for (const s of list) {
+      if (s.hotel.id === bestId) s.hotel.bestFit = true;
+    }
+  }
+
+  const best = list.find((s) => s.hotel.id === bestId) || list[0];
+  const cheaper = list
+    .filter((s) => s.hotel.id !== best?.hotel?.id && s.tripTotal < (best?.tripTotal ?? Infinity))
+    .sort((a, c) => c.tripTotal - a.tripTotal)
+    .slice(0, 2);
+  const slightOver = list
+    .filter((s) => s.hotel.id !== best?.hotel?.id && s.tripTotal > b && !cheaper.includes(s))
+    .sort((a, c) => a.tripTotal - c.tripTotal)
+    .slice(0, 1);
+  const rest = list
+    .filter((s) => s !== best && !cheaper.includes(s) && !slightOver.includes(s))
+    .sort((a, c) => Math.abs(a.tripTotal - b) - Math.abs(c.tripTotal - b));
+
+  const ordered = [best, ...cheaper, ...slightOver, ...rest].filter(Boolean);
+  const seen = new Set();
+  const hotels = [];
+  for (const s of ordered) {
+    if (!s?.hotel?.id || seen.has(s.hotel.id)) continue;
+    seen.add(s.hotel.id);
+    hotels.push(s.hotel);
+    if (hotels.length >= max) break;
+  }
+  return hotels;
+}
+
+/**
+ * Rank catalog hotels against the user's dollar budget using a trip-total cost function.
+ * @param {function} costForHotel (hotel) => { total, lodging, food, ... }
+ */
+export function rankStaysForBudget(hotels, { budget, nights, costForHotel, nearPct = 0.1, max = 8 } = {}) {
+  const scored = (hotels || [])
+    .map((hotel) => {
+      const cost = typeof costForHotel === 'function' ? costForHotel(hotel) : null;
+      const tripTotal = Number(cost?.total);
+      if (!Number.isFinite(tripTotal)) return null;
+      return {
+        hotel,
+        tripTotal,
+        lodging: cost.lodging,
+        food: cost.food,
+        cost,
+      };
+    })
+    .filter(Boolean);
+
+  const pick = pickBudgetTargetStay(scored, { budget, nearPct });
+  const arranged = arrangeStaysForBudget(scored, pick, { budget, max });
+  return {
+    hotels: arranged,
+    defaultHotel: arranged.find((h) => h.bestFit) || arranged[0] || null,
+    pick,
+    topOfMarket: pick?.reason === 'top_of_market',
+  };
+}
+
+/** @deprecated Prefer pick from rankStaysForBudget; kept for callers that only have a tier. */
 export function pickDefaultHotel(stayOptions, tier = 'mid') {
   const hotels = stayOptions?.hotels || [];
+  const best = hotels.find((h) => h.bestFit);
+  if (best) return best;
   return hotels.find((h) => h.tier === tier) || hotels[0] || null;
 }
 

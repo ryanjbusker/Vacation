@@ -13,6 +13,7 @@ import {
   estimateTripCost,
   normalizeAirportCode,
   TRIP_OCCASIONS,
+  applyBudgetTargetStays,
 } from './lib/scoring.js';
 import { assetUrl } from './lib/assets.js';
 import { discoverDestinations, fetchAiItinerary, lookupPlace, geocodeHome, fetchDriveStops } from './lib/api.js';
@@ -42,13 +43,7 @@ import {
   filterCardsByCategory,
   EXPLORE_CATEGORIES,
 } from './lib/explore.js';
-import {
-  applyLodgingRates,
-  buildStayOptions,
-  pickDefaultHotel,
-  lodgingTierFromBudget,
-  inferLodgingMarket,
-} from './lib/lodging.js';
+import { pickDefaultHotel } from './lib/lodging.js';
 
 const state = {
   step: 'home', // home | prefs | results | itinerary | loading | lookup | trips
@@ -649,22 +644,42 @@ function renderLookup() {
   `;
 }
 
-function ensureStayOptions(dest) {
+function ensureStayOptions(dest, { force = false } = {}) {
   if (!dest) return dest;
-  if (dest.stayOptions?.length) return dest;
-  const market = inferLodgingMarket(dest);
-  const tier = lodgingTierFromBudget(state.prefs.budget, state.prefs.nights, market);
-  const rated = applyLodgingRates(dest, {
+  const needsRank =
+    force ||
+    !dest.stayOptions?.length ||
+    !dest.stayOptions.some((h) => h.budgetFitLabel != null || h.bestFit);
+  if (!needsRank && dest.stayOptions?.length) return dest;
+  return applyBudgetTargetStays(dest, {
     budget: state.prefs.budget,
     nights: state.prefs.nights,
-    tier,
+    homeAirport: state.prefs.homeAirport || 'IAH',
+    travelMode: state.prefs.travelMode || 'fly',
+    home: state.prefs.home,
+    mpg: state.prefs.mpg,
+    gasPrice: state.prefs.gasPrice,
+    driveRoute: state.driveRoute,
+    osmHotels: dest.osmHotels || [],
   });
-  const stay = buildStayOptions(rated, {
-    budget: state.prefs.budget,
-    nights: state.prefs.nights,
-    tier,
-  });
-  return { ...rated, stayOptions: stay.hotels, lodgingTier: stay.tier, lodgingMarket: stay.market };
+}
+
+function ensureSelectedHotel(dest = state.selected?.dest || state.lookup?.dest) {
+  if (!dest) return null;
+  const withStays = ensureStayOptions(dest);
+  if (state.selected?.dest) state.selected.dest = withStays;
+  if (
+    state.lookup?.dest &&
+    (state.lookup.dest.id === withStays.id || state.lookup.dest.name === withStays.name)
+  ) {
+    state.lookup.dest = withStays;
+  }
+  if (state.selectedHotel?.id && withStays.stayOptions?.some((h) => h.id === state.selectedHotel.id)) {
+    return state.selectedHotel;
+  }
+  state.selectedHotel =
+    withStays.defaultHotel || pickDefaultHotel({ hotels: withStays.stayOptions || [] });
+  return state.selectedHotel;
 }
 
 function costOptsFromPrefs() {
@@ -688,10 +703,13 @@ function renderStaySection(dest) {
   const hotels = dest.stayOptions || [];
   if (!hotels.length) return '';
   const selectedId = state.selectedHotel?.id || null;
+  const topNote = dest.lodgingTopOfMarket
+    ? ' The top pick is the nicest stay we have here — the trip still comes in under your budget because that is the top of the local market.'
+    : ' Your budget is a target: we default to the nicest stay that lands close without going over.';
   return `
     <section class="stay-section print-hide" aria-label="Where to stay">
       <h3 class="cost-heading">Where to stay</h3>
-      <p class="estimate-note">Options matched to your ~${formatMoney(state.prefs.budget)} budget (${escapeHtml(dest.lodgingTier || 'mid')} tier). Pick one to lock lodging into the trip total.${dest.lodgingAllInclusive ? ' Luxury Caribbean stays are often all-inclusive (food folded into the room rate).' : ''}</p>
+      <p class="estimate-note">Ranked for your ${formatMoney(state.prefs.budget)} budget${dest.lodgingAllowance ? ` (about ${formatMoney(dest.lodgingAllowance)}/night for lodging after flights, food, and activities)` : ''}.${topNote}${dest.lodgingAllInclusive || hotels.some((h) => h.allInclusive) ? ' All-inclusive rates fold meals into the nightly price.' : ''}</p>
       <div class="stay-grid">
         ${hotels
           .map((h) => {
@@ -701,14 +719,18 @@ function renderStaySection(dest) {
                 ? `${formatMoney(h.nightlyMin)}–${formatMoney(h.nightlyMax)}/night`
                 : `${formatMoney(h.nightly)}/night`;
             return `
-          <article class="stay-card ${active ? 'is-selected' : ''}">
+          <article class="stay-card ${active ? 'is-selected' : ''}${h.bestFit ? ' is-best-fit' : ''}">
             ${h.image ? `<img class="stay-card-img" src="${escapeAttr(h.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : '<div class="stay-card-ph" aria-hidden="true"></div>'}
             <div class="stay-card-body">
-              <span class="stay-tier">${escapeHtml(h.tier || 'mid')}${h.allInclusive ? ' · all-inclusive' : ''}</span>
+              <div class="stay-badges">
+                <span class="stay-tier">${escapeHtml(h.tier || 'mid')}${h.allInclusive ? ' · all-inclusive' : ''}</span>
+                ${h.bestFit ? '<span class="stay-best-fit">Best fit for your budget</span>' : ''}
+              </div>
               <h4>${escapeHtml(h.name)}</h4>
               <p class="stay-area">${escapeHtml(h.area || dest.name || '')}</p>
               <p>${escapeHtml((h.description || '').slice(0, 140))}</p>
               <p class="stay-price"><strong>${escapeHtml(range)}</strong> · est. ${formatMoney(h.nightly)}/night</p>
+              ${h.budgetFitLabel ? `<p class="stay-fit">${escapeHtml(h.budgetFitLabel)}${h.tripTotal ? ` · trip ~${formatMoney(h.tripTotal)}` : ''}</p>` : ''}
               <button type="button" class="btn ${active ? 'btn-secondary' : 'btn-primary'}" data-action="select-hotel" data-id="${escapeAttr(h.id)}">${active ? 'Selected' : 'Stay here'}</button>
             </div>
           </article>`;
@@ -874,19 +896,14 @@ function renderDestCard(item, index) {
 
 function renderItinerary() {
   let { dest, match, cost: rawCost } = state.selected;
-  dest = ensureStayOptions(dest);
+  dest = ensureStayOptions(dest, { force: true });
   if (state.selected?.dest) state.selected.dest = dest;
-  if (!state.selectedHotel && dest.stayOptions?.length) {
-    state.selectedHotel = pickDefaultHotel(
-      { hotels: dest.stayOptions },
-      dest.lodgingTier || 'mid',
-    );
-  }
+  ensureSelectedHotel(dest);
   const days = state.itinerary;
   const prefs = state.prefs;
   const dayCount = days.length || tripDayCount(prefs.nights);
   const cost = estimateTripCost(dest, prefs.nights, costOptsFromPrefs());
-  const cmp = budgetComparison(cost, prefs.budget);
+  const cmp = budgetComparison(cost, prefs.budget, { topOfMarket: dest.lodgingTopOfMarket });
   // Keep selected.cost fresh for save/share
   state.selected.cost = cost;
   const mapped = days.some((d) => d.stops?.length);
@@ -904,7 +921,7 @@ function renderItinerary() {
         />
         <div class="overlay">
           <h2>${escapeHtml(dest.name)}</h2>
-          <p>${escapeHtml(dest.region)} · ${prefs.nights} nights · ${dayCount} days · ${escapeHtml(match)}% match${isDrive ? ' · Drive' : ''}</p>
+          <p>${escapeHtml(dest.region)} · ${prefs.nights} nights · ${dayCount} days · ${escapeHtml(match)}% match${isDrive ? ' · Drive' : ''}${state.selectedHotel ? ` · Stay: ${escapeHtml(state.selectedHotel.name)}` : ''}</p>
         </div>
       </div>
 
@@ -940,7 +957,7 @@ function renderItinerary() {
             </div>`
           : ''
       }
-      <p class="budget-banner budget-${cmp.status}" role="status">${escapeHtml(cmp.label)} · your budget ${formatMoney(prefs.budget)}${cmp.pct != null ? ` · ${cmp.pct}% used` : ''}</p>
+      <p class="budget-banner budget-${cmp.status}" role="status">${escapeHtml(cmp.label)}${cmp.pct != null ? ` · ${cmp.pct}% of budget` : ''}</p>
 
       ${hasMapData(dest, days, dest.stayOptions || []) ? `<div class="map-block print-hide">
         <h2 class="map-title">Trip map</h2>
@@ -1399,14 +1416,35 @@ async function buildItineraryForItem(item) {
     }
   }
 
-  let itinerary = buildItinerary(item.dest, state.prefs);
+  // Rank stays against the dollar budget before AI so the prompt and cost use the chosen hotel.
+  state.selected = { ...item, dest: ensureStayOptions(item.dest, { force: true }) };
+  ensureSelectedHotel(state.selected.dest);
+
+  let itinerary = buildItinerary(state.selected.dest, state.prefs);
 
   try {
-    const grounded = await fetchAiItinerary(item.dest, state.prefs);
+    const grounded = await fetchAiItinerary(state.selected.dest, {
+      ...state.prefs,
+      selectedHotel: state.selectedHotel,
+    });
     if (grounded?.destination) {
+      const priorStays = state.selected.dest.stayOptions;
+      const priorDefault = state.selected.dest.defaultHotel;
       state.selected = {
-        ...item,
-        dest: { ...item.dest, ...grounded.destination },
+        ...state.selected,
+        dest: {
+          ...state.selected.dest,
+          ...grounded.destination,
+          // Keep budget-ranked stays from the client when the API omits labels.
+          stayOptions: grounded.destination.stayOptions?.some((h) => h.bestFit)
+            ? grounded.destination.stayOptions
+            : priorStays || grounded.destination.stayOptions,
+          defaultHotel: grounded.destination.defaultHotel || priorDefault,
+          lodgingTopOfMarket:
+            grounded.destination.lodgingTopOfMarket ?? state.selected.dest.lodgingTopOfMarket,
+          lodgingAllowance:
+            grounded.destination.lodgingAllowance ?? state.selected.dest.lodgingAllowance,
+        },
       };
       const idx = state.results.findIndex((r) => r.dest.id === item.dest.id);
       if (idx >= 0) {
@@ -1424,13 +1462,8 @@ async function buildItineraryForItem(item) {
     state.error = `We couldn’t reach the itinerary service (${err.message}). Showing a draft plan.`;
   }
 
-  state.selected.dest = ensureStayOptions(state.selected.dest);
-  if (!state.selectedHotel) {
-    state.selectedHotel = pickDefaultHotel(
-      { hotels: state.selected.dest.stayOptions || [] },
-      state.selected.dest.lodgingTier || 'mid',
-    );
-  }
+  state.selected.dest = ensureStayOptions(state.selected.dest, { force: !state.selected.dest.stayOptions?.some((h) => h.bestFit) });
+  ensureSelectedHotel(state.selected.dest);
 
   const cost = estimateTripCost(state.selected.dest, state.prefs.nights, costOptsFromPrefs());
   state.selected.cost = cost;

@@ -5,12 +5,7 @@
 import { fetchJson as wikiFetch } from './wikidata.js';
 import { USER_AGENT } from './wikidata.js';
 import { haversineMi } from './osm.js';
-import {
-  buildStayOptions,
-  applyLodgingRates,
-  inferLodgingMarket,
-  lodgingTierFromBudget,
-} from '../src/lib/lodging.js';
+import { applyBudgetTargetStays } from '../src/lib/scoring.js';
 
 async function postOverpass(query, timeoutMs = 10000) {
   const ctrl = new AbortController();
@@ -99,7 +94,7 @@ out tags center 60;
   }
 }
 
-async function enrichHotelImages(hotels, placeName, { limit = 6 } = {}) {
+async function enrichHotelImages(hotels, placeName, { limit = 8 } = {}) {
   const slice = (hotels || []).slice(0, limit);
   await Promise.all(
     slice.map(async (h) => {
@@ -127,14 +122,11 @@ async function enrichHotelImages(hotels, placeName, { limit = 6 } = {}) {
 }
 
 /**
- * Attach lodging rates + stay options onto a destination.
+ * Attach lodging rates + budget-target stay options onto a destination.
  */
 export async function enrichDestinationLodging(dest, prefs = {}) {
   const budget = Number(prefs.budget) || 2500;
   const nights = Math.max(1, Number(prefs.nights) || 4);
-  const market = inferLodgingMarket(dest);
-  const tier = lodgingTierFromBudget(budget, nights, market);
-  let withRates = applyLodgingRates(dest, { budget, nights, tier });
 
   let osmHotels = [];
   try {
@@ -148,15 +140,20 @@ export async function enrichDestinationLodging(dest, prefs = {}) {
     osmHotels = [];
   }
 
-  const stay = buildStayOptions(withRates, { budget, nights, osmHotels, tier });
-  await enrichHotelImages(stay.hotels, dest.name, { limit: 6 });
+  const withStays = applyBudgetTargetStays(dest, {
+    budget,
+    nights,
+    osmHotels,
+    homeAirport: prefs.homeAirport || 'IAH',
+    travelMode: prefs.travelMode || 'fly',
+    home: prefs.home,
+    mpg: prefs.mpg,
+    gasPrice: prefs.gasPrice,
+  });
 
-  return {
-    ...withRates,
-    stayOptions: stay.hotels,
-    lodgingTier: stay.tier,
-    lodgingMarket: stay.market,
-  };
+  await enrichHotelImages(withStays.stayOptions || [], dest.name, { limit: 8 });
+
+  return withStays;
 }
 
 export { wikiFetch };

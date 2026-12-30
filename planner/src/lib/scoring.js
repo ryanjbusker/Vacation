@@ -18,6 +18,14 @@ import {
   driveHaversineMi,
 } from './drive.js';
 import { dedupeByProximity } from './explore.js';
+import {
+  buildStayOptions,
+  rankStaysForBudget,
+  lodgingAllowanceFromBudget,
+  applyLodgingRates,
+  lodgingTierFromBudget,
+  inferLodgingMarket,
+} from './lodging.js';
 
 const ACTIVITY_IDS = ['sightseeing', 'hiking', 'outdoors', 'city', 'backpacking', 'beach'];
 
@@ -387,43 +395,103 @@ export function estimateTripCost(dest, nights, opts = {}) {
   };
 }
 
+/**
+ * Neutral budget framing: "Uses $X of your $Y budget · $Z remaining/over".
+ * Replaces "you save / under budget" copy.
+ */
+export function budgetUsageLabel(cost, budget, { topOfMarket = false } = {}) {
+  const b = Math.max(0, Number(budget) || 0);
+  const total = Math.round(Number(cost?.total) || 0);
+  if (b <= 0) return 'Set a budget to compare';
+  const remaining = b - total;
+  const uses = `Uses ${formatMoney(total)} of your ${formatMoney(b)} budget`;
+  if (topOfMarket && remaining > b * 0.1) {
+    return `${uses} · ${formatMoney(remaining)} remaining (top of the local market)`;
+  }
+  if (remaining > 0) return `${uses} · ${formatMoney(remaining)} remaining`;
+  if (remaining === 0) return `${uses} · on target`;
+  return `${uses} · ${formatMoney(Math.abs(remaining))} over`;
+}
+
 /** Compare estimated total to user budget. */
-export function budgetComparison(cost, budget) {
+export function budgetComparison(cost, budget, opts = {}) {
   const b = Math.max(0, Number(budget) || 0);
   const total = Number(cost?.total) || 0;
   if (b <= 0) {
     return { status: 'unknown', delta: 0, label: 'Set a budget to compare', pct: null };
   }
   const delta = total - b;
+  const label = budgetUsageLabel(cost, budget, opts);
+  const pct = Math.round((total / b) * 100);
   if (delta < 0) {
-    return {
-      status: 'under',
-      delta,
-      label: `About ${formatMoney(Math.abs(delta))} under budget`,
-      pct: Math.round((total / b) * 100),
-    };
+    return { status: 'under', delta, label, pct };
   }
-  if (delta <= 0) {
-    return {
-      status: 'fits',
-      delta,
-      label: 'Fits your budget',
-      pct: Math.round((total / b) * 100),
-    };
+  if (delta === 0) {
+    return { status: 'fits', delta, label, pct };
   }
   if (delta <= b * 0.15) {
-    return {
-      status: 'over',
-      delta,
-      label: `About ${formatMoney(delta)} over budget`,
-      pct: Math.round((total / b) * 100),
-    };
+    return { status: 'over', delta, label, pct };
   }
+  return { status: 'well_over', delta, label, pct };
+}
+
+/**
+ * Attach budget-target-ranked stay options to a destination using the user's dollar budget.
+ * Non-lodging costs (flights/drive, food, activities) are computed per hotel so all-inclusive
+ * options correctly free lodging allowance.
+ */
+export function applyBudgetTargetStays(dest, { budget, nights, osmHotels = [], ...costOpts } = {}) {
+  const nightsSafe = Math.max(1, Number(nights) || 1);
+  const budgetSafe = Math.max(0, Number(budget) || 0);
+  const market = inferLodgingMarket(dest);
+  const tier = lodgingTierFromBudget(budgetSafe, nightsSafe, market);
+  const rated = applyLodgingRates(dest, { budget: budgetSafe, nights: nightsSafe, tier });
+  const built = buildStayOptions(rated, {
+    budget: budgetSafe,
+    nights: nightsSafe,
+    osmHotels,
+    tier,
+  });
+
+  const costForHotel = (hotel) =>
+    estimateTripCost(rated, nightsSafe, {
+      ...costOpts,
+      selectedHotel: hotel,
+      lodgingNightly: hotel.nightly,
+      allInclusive: Boolean(hotel.allInclusive),
+      foodDaily: hotel.allInclusive ? 0 : undefined,
+    });
+
+  const ranked = rankStaysForBudget(built.hotels, {
+    budget: budgetSafe,
+    nights: nightsSafe,
+    costForHotel,
+    max: 8,
+  });
+
+  // Reference non-lodging using the default pick (food may be 0 when all-inclusive).
+  const refCost = ranked.defaultHotel ? costForHotel(ranked.defaultHotel) : estimateTripCost(rated, nightsSafe, costOpts);
+  const nonLodging =
+    (Number(refCost.flights) || Number(refCost.driveFuel) || 0) +
+    (Number(refCost.food) || 0) +
+    (Number(refCost.activities) || 0) +
+    (Number(refCost.transport) || Number(refCost.localTransport) || 0) +
+    (Number(refCost.overnightLodging) || 0);
+  const allowance = lodgingAllowanceFromBudget(budgetSafe, nightsSafe, nonLodging);
+
   return {
-    status: 'well_over',
-    delta,
-    label: `About ${formatMoney(delta)} over budget`,
-    pct: Math.round((total / b) * 100),
+    ...rated,
+    stayOptions: ranked.hotels,
+    lodgingTier: ranked.defaultHotel?.tier || built.tier,
+    lodgingMarket: built.market,
+    selectedHotelName: ranked.defaultHotel?.name || null,
+    lodgingNightly: ranked.defaultHotel?.nightly ?? rated.nightlyLodging,
+    nightlyLodging: ranked.defaultHotel?.nightly ?? rated.nightlyLodging,
+    dailyFood: ranked.defaultHotel?.allInclusive ? 0 : rated.dailyFood,
+    lodgingAllInclusive: Boolean(ranked.defaultHotel?.allInclusive),
+    lodgingAllowance: Math.round(allowance),
+    lodgingTopOfMarket: Boolean(ranked.topOfMarket),
+    defaultHotel: ranked.defaultHotel,
   };
 }
 
@@ -482,24 +550,24 @@ export function scoreDestination(dest, prefs) {
   }
 
   let budgetFit = 100;
-  let budgetNote = 'Comfortably within budget';
+  let budgetNote = 'On target for your budget';
   if (budget > 0 && cost.total > 0) {
     const ratio = cost.total / budget;
     if (ratio <= 0.85) {
-      budgetFit = 100;
-      budgetNote = 'Well within your budget';
+      budgetFit = 70;
+      budgetNote = 'Room to spend up on lodging for this budget';
     } else if (ratio <= 1.0) {
-      budgetFit = 85;
-      budgetNote = 'Fits your budget';
+      budgetFit = 100;
+      budgetNote = 'On target for your budget';
     } else if (ratio <= 1.15) {
       budgetFit = 55;
-      budgetNote = 'Slightly over budget (estimate)';
+      budgetNote = 'Slightly over your budget (estimate)';
     } else if (ratio <= 1.4) {
       budgetFit = 30;
-      budgetNote = 'Over budget — consider fewer nights or lower lodging';
+      budgetNote = 'Over your budget — consider fewer nights or a different stay';
     } else {
       budgetFit = 10;
-      budgetNote = 'Well over budget for this trip length';
+      budgetNote = 'Well over your budget for this trip length';
     }
   }
 
