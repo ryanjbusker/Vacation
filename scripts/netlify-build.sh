@@ -16,7 +16,6 @@ node planner/server/drive-explore.test.mjs
 node planner/server/lookup-antigua.test.mjs
 node planner/server/stop-kinds.test.mjs
 node planner/server/planner-leftovers.test.mjs
-node planner/server/filler-blocks.test.mjs
 
 echo "==> Building planner (Vite)…"
 cd planner

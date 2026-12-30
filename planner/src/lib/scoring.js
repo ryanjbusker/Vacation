@@ -33,16 +33,10 @@ import {
   isTrailStopName,
   isHeadlineScenicDrive,
   isPlaceholderItem,
-  explorePoolNames,
   itemsHaveTrailStop,
   itemsHaveScenicDrive,
   dayTitleForFocus,
-  FULL_DAY_HIKE_MI,
-  SAME_AREA_MAX_MI,
-  sameParkArea,
 } from './stopKinds.js';
-
-export { FULL_DAY_HIKE_MI, SAME_AREA_MAX_MI };
 
 export { allocateInterestSlots };
 
@@ -486,7 +480,6 @@ export function applyBudgetTargetStays(dest, { budget, nights, osmHotels = [], .
     nights: nightsSafe,
     costForHotel,
     max: 8,
-    dest: rated,
   });
 
   // Reference non-lodging using the default pick (food may be 0 when all-inclusive).
@@ -760,39 +753,7 @@ function hikeMarqueeScore(r) {
   return score;
 }
 
-function coordsForPlace(dest, nameOrObj) {
-  if (nameOrObj && typeof nameOrObj === 'object' && nameOrObj.lat != null) {
-    return { lat: nameOrObj.lat, lon: nameOrObj.lon };
-  }
-  const n = String(nameOrObj || '')
-    .split('—')[0]
-    .replace(/^Full day:\s*/i, '')
-    .replace(/\s*\([^)]*\)\s*$/, '')
-    .trim();
-  if (!n) return null;
-  const pt =
-    dest?.placePoints?.[n] ||
-    dest?.attractionMeta?.[n] ||
-    (dest?.routes || []).find((r) => placesAreSame(r.name, n) || r.name === n);
-  if (pt?.lat != null) return { lat: pt.lat, lon: pt.lon };
-  return null;
-}
-
-function routeOrPlace(dest, name) {
-  return coordsForPlace(dest, name) || dest;
-}
-
-/** True when place is within maxMi of anchor (or coords unknown → allow). */
-export function placesNearAnchor(dest, placeName, anchor, maxMi = SAME_AREA_MAX_MI) {
-  if (!sameParkArea(dest, placeName, anchor)) return false;
-  const a = coordsForPlace(dest, anchor) || (anchor?.lat != null ? anchor : null);
-  const b = coordsForPlace(dest, placeName);
-  if (!a || a.lat == null || !b || b.lat == null) return true;
-  const mi = driveHaversineMi(a, b);
-  return mi == null || mi <= maxMi;
-}
-
-function makePlanState(dest, routes, weights, hotel = null) {
+function makePlanState(dest, routes, weights) {
   const isRealHike = (r) =>
     (r.activity === 'hiking' || r.activity === 'day-hike') && !isScenicDriveName(r.name);
   const allHikes = (dest.routes || []).filter(isRealHike);
@@ -813,7 +774,6 @@ function makePlanState(dest, routes, weights, hotel = null) {
   return {
     dest,
     weights,
-    hotel,
     hikes,
     scenicDrives,
     hikeByKey: new Map(allHikes.map((r) => [attractionKey(r.name), r])),
@@ -862,7 +822,7 @@ export function buildItinerary(dest, prefs) {
   if (bpRoute && bp >= 25 && bp >= topOther * 0.6) {
     out = buildBackpackingItinerary(dest, bpRoute, nights, days, routes, weights);
   } else {
-    const plan = makePlanState(dest, routes, weights, hotel);
+    const plan = makePlanState(dest, routes, weights);
     // Arrival/departure are travel — allocate interests only across mid days.
     const travelEnds = days >= 3;
     const midCount = travelEnds ? days - 2 : days;
@@ -1153,7 +1113,7 @@ function alreadyUsed(plan, name) {
   return false;
 }
 
-function takeIdeas(plan, keys, count, { allowHikes = false, nearHotel = false } = {}) {
+function takeIdeas(plan, keys, count, { allowHikes = false } = {}) {
   const out = [];
   for (const key of keys) {
     for (const idea of plan.dest.itineraryIdeas?.[key] || []) {
@@ -1166,10 +1126,6 @@ function takeIdeas(plan, keys, count, { allowHikes = false, nearHotel = false } 
       if (key === 'hiking' && isScenicDriveName(idea)) continue;
       // Emory Peak etc. belong on hiking days, not as drive companions.
       if (key === 'outdoors' && isTrailStopName(idea) && (plan.weights?.hiking || 0) >= 20) continue;
-      // Mid-trip: keep ideas in the stay's park valley when known (Glacier east vs west).
-      if (nearHotel && plan.hotel && !placesNearAnchor(plan.dest, idea, plan.hotel, SAME_AREA_MAX_MI)) {
-        continue;
-      }
       markUsed(plan, idea);
       out.push(idea);
     }
@@ -1195,39 +1151,23 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
 
   // Arrival / departure: soft landing — no primary hike or scenic-drive headline.
   if (travelDay) {
-    const hotel = plan.hotel || null;
-    // Arrival: ease in near the destination gateway (may be a different valley than the stay).
-    // Departure: stay close to the hotel.
-    const softAnchor = dayNum === 1 ? dest : hotel || dest;
-    const notAHike = (n) =>
-      !isTrailStopName(n) &&
-      !isScenicDriveName(n) &&
-      !plan.hikeByKey?.has(attractionKey(n)) &&
-      !(plan.hikes || []).some((r) => placesAreSame(r.name, n));
-    const soft = takeIdeas(plan, ['sightseeing', 'city', 'beach', 'outdoors'], 4)
-      .filter((n) => notAHike(n) && !isPlaceholderItem(n, { destName: dest.name }))
-      .filter((n) => placesNearAnchor(dest, n, softAnchor, SAME_AREA_MAX_MI));
+    const soft = takeIdeas(plan, ['sightseeing', 'city', 'beach', 'outdoors'], 2).filter(
+      (n) => !isScenicDriveName(n) && !isTrailStopName(n),
+    );
     items.push(...soft.slice(0, 1));
     if (!items.length) {
-      const pool = explorePoolNames(dest).filter(
-        (n) => notAHike(n) && placesNearAnchor(dest, n, softAnchor, SAME_AREA_MAX_MI),
+      items.push(
+        dayNum === 1
+          ? `Settle in and ease into ${dest.name.split(/&|,/)[0].trim()}`
+          : `Pack up and depart from ${dest.name.split(/&|,/)[0].trim()}`,
       );
-      if (pool[0]) {
-        markUsed(plan, pool[0]);
-        items.push(pool[0]);
-      } else if (dayNum === totalDays) {
-        items.push(`Pack up and depart from ${dest.name.split(/&|,/)[0].trim()}`);
-      }
     }
     const title = dayTitle(dest, dayNum, totalDays, 'travel', null, items);
-    const allowPack = dayNum === totalDays;
     return {
       day: dayNum,
       title,
       focus: 'travel',
-      items: items
-        .filter((it) => !isPlaceholderItem(it, { allowDepartPackUp: allowPack, destName: dest.name }))
-        .slice(0, 3),
+      items: items.filter((it) => !isPlaceholderItem(it)).slice(0, 3),
       route: null,
       segment: null,
       routeMeta: null,
@@ -1240,49 +1180,36 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
   if (trailFocus) {
     const available = plan.hikes
       .filter(
-        (r) =>
-          !alreadyUsed(plan, r.name) &&
-          (r.distanceMi || 0) <= maxMi &&
-          !isScenicDriveName(r.name) &&
-          // Prefer trails in the stay's valley; Highline (central) still OK with east/west stays.
-          (!plan.hotel || placesNearAnchor(dest, r.name, plan.hotel, SAME_AREA_MAX_MI)),
+        (r) => !alreadyUsed(plan, r.name) && (r.distanceMi || 0) <= maxMi && !isScenicDriveName(r.name),
       )
       .sort((a, b) => hikeMarqueeScore(b) - hikeMarqueeScore(a));
     route = available[0] || null;
     if (route) {
       markUsed(plan, route.name);
-      const mi = Number(route.distanceMi) || 0;
-      if (mi >= FULL_DAY_HIKE_MI) {
-        const hours = Math.max(5, Math.round(mi * 0.6));
-        items.push(
-          `Full day: ${route.name} (${mi} mi, about ${hours}-${hours + 1} h)`,
-        );
-      } else {
-        items.push(
-          `${route.name} — ${mi} mi, ${Number(route.elevationFt || 0).toLocaleString()} ft gain, ${route.difficulty}`,
-        );
+      items.push(
+        `${route.name} — ${route.distanceMi} mi, ${Number(route.elevationFt || 0).toLocaleString()} ft gain, ${route.difficulty}`,
+      );
+      if (
+        route.summary &&
+        !/^Named day hike/.test(route.summary) &&
+        !isPlaceholderItem(route.summary)
+      ) {
+        items.push(route.summary);
       }
-      // Never append "<trail> near <dest>" summary blurbs.
     }
   } else if (focus === 'outdoors') {
     const canDrive =
       (plan.scenicDriveDaysUsed || 0) < (plan.maxScenicDriveDays ?? 1);
-    const nearStay = (r) =>
-      !plan.hotel || placesNearAnchor(dest, r.name || r, plan.hotel, SAME_AREA_MAX_MI);
     const drives = (plan.scenicDrives || []).filter(
       (r) =>
         !alreadyUsed(plan, r.name) &&
-        nearStay(r) &&
         (isHeadlineScenicDrive(r.name) ||
           // Only allow non-headline roads when outdoors dominates and we still need a drive.
           ((plan.weights?.outdoors || 0) > (plan.weights?.hiking || 0) && isScenicDriveName(r.name))),
     );
     const easyHikes = plan.hikes
       .filter(
-        (r) =>
-          !alreadyUsed(plan, r.name) &&
-          nearStay(r) &&
-          (r.distanceMi || 0) <= Math.min(maxMi, 8),
+        (r) => !alreadyUsed(plan, r.name) && (r.distanceMi || 0) <= Math.min(maxMi, 8),
       )
       .sort((a, b) => hikeMarqueeScore(b) - hikeMarqueeScore(a));
     // Prefer a headline scenic drive only when under the drive cap; otherwise viewpoints / easy trails.
@@ -1290,12 +1217,6 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
       route = drives[0];
     } else {
       route = easyHikes[0] || null;
-    }
-    // Soft outdoors POI near the stay when no drive/hike fits the valley.
-    if (!route) {
-      items.push(
-        ...takeIdeas(plan, ['outdoors', 'sightseeing'], light ? 1 : 2, { nearHotel: true }),
-      );
     }
     if (route) {
       markUsed(plan, route.name);
@@ -1349,71 +1270,38 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
   if (!theme && focus !== 'beach') {
     if (trailFocus && !route) {
       items.push(...takeIdeas(plan, ['hiking', 'backpacking'], 1));
-      if (items.length) {
-        items.push(
-          ...takeIdeas(plan, ['outdoors', 'sightseeing'], 1).filter((x) =>
-            placesNearAnchor(dest, x, routeOrPlace(dest, items[0]), SAME_AREA_MAX_MI),
-          ),
-        );
-      } else {
-        items.push(...takeIdeas(plan, ['outdoors', 'sightseeing'], light ? 1 : 2));
-      }
+      if (items.length) items.push(...takeIdeas(plan, ['outdoors', 'sightseeing'], 1));
+      else items.push(...takeIdeas(plan, ['outdoors', 'sightseeing'], light ? 1 : 2));
     } else if (route) {
-      const fullDay = (Number(route.distanceMi) || 0) >= FULL_DAY_HIKE_MI;
+      // Companion stops: never pair a trail summit (or second drive) with a scenic drive day.
       if (isScenicDriveName(route.name) || route.activity === 'scenic_drive') {
         items.push(
           ...takeIdeas(plan, ['outdoors', 'sightseeing'], 1).filter(
-            (x) =>
-              !isTrailStopName(x) &&
-              !isScenicDriveName(x) &&
-              placesNearAnchor(dest, x, route, SAME_AREA_MAX_MI),
+            (x) => !isTrailStopName(x) && !isScenicDriveName(x),
           ),
         );
-      } else if (!fullDay && (Number(route.distanceMi) || 0) < FULL_DAY_HIKE_MI) {
-        // Short hike: real nearby afternoon stop (not a filler echo of the morning trail).
-        const nearby = takeIdeas(plan, ['outdoors', 'sightseeing', 'city'], 3).filter(
-          (x) =>
-            !isPlaceholderItem(x, { destName: dest.name }) &&
-            !placesAreSame(x, route.name) &&
-            !isTrailStopName(x) &&
-            !plan.hikeByKey?.has(attractionKey(x)) &&
-            placesNearAnchor(dest, x, route, SAME_AREA_MAX_MI),
-        );
-        if (nearby[0]) items.push(nearby[0]);
+      } else if (!isHardHike(route)) {
+        items.push(...takeIdeas(plan, ['outdoors', 'sightseeing', 'city'], 1));
       }
-      // Long hikes (≥8 mi): morning+afternoon owned by the hike — no companion filler.
-    } else if (!items.length) {
-      items.push(
-        ...takeIdeas(plan, FOCUS_FALLBACKS[focus] || FOCUS_FALLBACKS.sightseeing, light ? 2 : 3, {
-          nearHotel: Boolean(plan.hotel),
-        }),
-      );
+    } else {
+      items.push(...takeIdeas(plan, FOCUS_FALLBACKS[focus] || FOCUS_FALLBACKS.sightseeing, light ? 2 : 3));
     }
   }
 
-  const cleaned = items.filter((it) => !isPlaceholderItem(it, { destName: dest.name }));
+  const cleaned = items.filter((it) => !isPlaceholderItem(it));
   items.length = 0;
   items.push(...cleaned);
 
   if (!items.length) {
-    const pool = explorePoolNames(dest).filter(
-      (n) =>
-        !alreadyUsed(plan, n) &&
-        (!plan.hotel || placesNearAnchor(dest, n, plan.hotel, SAME_AREA_MAX_MI)),
-    );
-    const pick =
-      (focus === 'hiking' && pool.find((n) => isTrailStopName(n))) ||
-      (focus === 'outdoors' &&
-        pool.find(
-          (n) =>
-            isHeadlineScenicDrive(n) || /\b(lookout|viewpoint|falls|springs|vista|lake|overlook)\b/i.test(n),
-        )) ||
-      pool.find((n) => !isTrailStopName(n)) ||
-      pool[0];
-    if (pick) {
-      markUsed(plan, pick);
-      items.push(pick);
-    }
+    const filler = {
+      hiking: `Guided or self-paced day hike near ${dest.name} — ask the visitor center for a current pick.`,
+      backpacking: `Trail-skills or overnight-prep outing near ${dest.name}.`,
+      outdoors: `Open-air afternoon around ${dest.name} — viewpoints and short walks.`,
+      city: `Neighborhood wandering, local food, and a museum in ${dest.name}.`,
+      sightseeing: `Museum or landmark visit in ${dest.name}.`,
+      beach: `Beach morning and a sunset lookout near ${dest.name}.`,
+    };
+    items.push(filler[focus] || filler.sightseeing);
   }
 
   // Keep backpacking labeled backpacking; otherwise label from stops
@@ -1493,14 +1381,6 @@ export function inferDayFocus(items = [], fallback = 'sightseeing') {
   if (fallback === 'hiking' && hasHike && !hasDrive) return 'hiking';
   if (hasHike && hasTrail && !/\bsnorkel|beach day\b/.test(text)) {
     return 'hiking';
-  }
-  // Beach / snorkel stops win over a soft plantation tag on the same day.
-  if (
-    /\b(beach|snorkel(?:ing)?|reef|stingray)\b/.test(text) &&
-    !/\b(fort|dockyard|naval)\b/.test(text)
-  ) {
-    if (/\b(resort day|all meals at|couples spa|beach cabana)\b/.test(text)) return 'resort';
-    return 'beach';
   }
   // Historic harbour/dockyard/fort — not "beach" just because a harbour is on the coast.
   if (/\b(fort|dockyard|ruins|heritage|landmark|castle|monument|plantation|windmill|naval)\b/.test(text)) {
