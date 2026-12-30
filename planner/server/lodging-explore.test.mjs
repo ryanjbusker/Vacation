@@ -140,6 +140,7 @@ import { filterCardsByCategory, buildActivityCards } from '../src/lib/explore.js
   assert.equal(lodgingTierFromBudget(1200, 5, LODGING_MARKETS.caribbean_resort), 'budget');
   assert.equal(lodgingTierFromBudget(2500, 5, LODGING_MARKETS.caribbean_resort), 'mid');
   assert.equal(lodgingTierFromBudget(9000, 5, LODGING_MARKETS.caribbean_resort), 'luxury');
+  assert.equal(lodgingTierFromBudget(2800, 4, LODGING_MARKETS.intl_city), 'mid');
   console.log('ok: budget → lodging tier mapping');
 }
 

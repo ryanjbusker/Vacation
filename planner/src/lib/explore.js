@@ -170,7 +170,10 @@ export function filterCardsByCategory(cards, category = 'all') {
 /**
  * Build activity cards from destination ideas, routes, attractionMeta, and features.
  */
-export function buildActivityCards(dest, { features = [], weights = {}, attractionMeta = null } = {}) {
+export function buildActivityCards(
+  dest,
+  { features = [], weights = {}, attractionMeta = null, filterByWeights = true } = {},
+) {
   const cards = [];
   const push = (card) => {
     if (!card?.name) return;
@@ -285,7 +288,8 @@ export function buildActivityCards(dest, { features = [], weights = {}, attracti
   let deduped = dedupeByProximity(cards, { thresholdM: 300 });
   // Merge better descriptions/images onto name duplicates already handled by proximity
   deduped = scoreAndSortCards(deduped, weights);
-  return filterCardsByWeights(deduped, weights);
+  // Explore chips need full category coverage — weight filter only for ranking-sensitive flows.
+  return filterByWeights ? filterCardsByWeights(deduped, weights) : deduped;
 }
 
 export function scoreAndSortCards(cards, weights = {}) {

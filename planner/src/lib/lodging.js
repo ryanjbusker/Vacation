@@ -384,7 +384,8 @@ export function lodgingTierFromBudget(budget, nights = 4, market = LODGING_MARKE
   const b = Math.max(0, Number(budget) || 0);
   const lodgingShare = market.allInclusiveCommon ? 0.55 : 0.45;
   const lodgingCapacity = (b * lodgingShare) / n;
-  if (lodgingCapacity >= market.luxury.min * 0.75) return 'luxury';
+  // Require near the luxury floor before promoting — avoids $2.5–3k trips landing in luxury.
+  if (lodgingCapacity >= market.luxury.min * 0.9) return 'luxury';
   if (lodgingCapacity >= market.mid.min * 0.65) return 'mid';
   return 'budget';
 }
@@ -490,11 +491,27 @@ export function buildStayOptions(dest, { budget = 2500, nights = 4, osmHotels = 
   const prefer = tierRank[resolvedTier] || 2;
   const deduped = [];
   const seen = new Set();
-  for (const h of catalog) {
-    const key = String(h.name || '')
+  const foldHotel = (n) =>
+    String(n || '')
       .toLowerCase()
+      .replace(/\b(hotel|resort|spa|inn|lodge|&|and)\b/g, ' ')
       .replace(/[^a-z0-9]+/g, '');
+  for (const h of catalog) {
+    const key = foldHotel(h.name);
     if (!key || seen.has(key)) continue;
+    // Prefer catalog entries over OSM duplicates of the same property
+    const existingIdx = deduped.findIndex((x) => foldHotel(x.name) === key);
+    if (existingIdx >= 0) {
+      if (deduped[existingIdx].source === 'osm' && h.source === 'catalog') {
+        deduped[existingIdx] = {
+          ...h,
+          id: hotelId(h),
+          nightly: Math.round(((Number(h.nightlyMin) || 0) + (Number(h.nightlyMax) || 0)) / 2) || market.mid.typical,
+          tier: h.tier || 'mid',
+        };
+      }
+      continue;
+    }
     seen.add(key);
     const typical = Math.round(((Number(h.nightlyMin) || 0) + (Number(h.nightlyMax) || 0)) / 2) || market.mid.typical;
     deduped.push({
@@ -505,20 +522,27 @@ export function buildStayOptions(dest, { budget = 2500, nights = 4, osmHotels = 
     });
   }
 
+  const sourceRank = (h) => (h.source === 'catalog' ? 0 : h.source === 'osm' ? 1 : 2);
   deduped.sort((a, b) => {
     const da = Math.abs((tierRank[a.tier] || 2) - prefer);
     const db = Math.abs((tierRank[b.tier] || 2) - prefer);
     if (da !== db) return da - db;
-    // Within same distance-to-tier, higher budget → prefer higher nightly
+    // Prefer curated notable stays over anonymous OSM stubs
+    if (sourceRank(a) !== sourceRank(b)) return sourceRank(a) - sourceRank(b);
     if (prefer >= 3) return (b.nightly || 0) - (a.nightly || 0);
     if (prefer <= 1) return (a.nightly || 0) - (b.nightly || 0);
     return (b.nightly || 0) - (a.nightly || 0);
   });
 
+  // Keep up to 6 options, ensuring at least one of the preferred tier when available
+  const preferred = deduped.filter((h) => h.tier === resolvedTier);
+  const rest = deduped.filter((h) => h.tier !== resolvedTier);
+  const merged = [...preferred, ...rest].slice(0, 6);
+
   return {
     market: market.id,
     tier: resolvedTier,
-    hotels: deduped.slice(0, 8),
+    hotels: merged,
   };
 }
 

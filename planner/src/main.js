@@ -1019,6 +1019,7 @@ function renderExplorePanel(dest) {
     features,
     weights: state.prefs.weights,
     attractionMeta: meta,
+    filterByWeights: false,
   });
   const pickedIds = new Set(state.myPlan.map((p) => p.id));
   const remaining = allCards.filter((c) => !pickedIds.has(c.id));

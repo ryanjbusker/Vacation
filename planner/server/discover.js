@@ -134,6 +134,41 @@ export async function enrichDestinationWithTrails(dest, nights = 4, prefs = {}) 
       rawMeta[name] = typeof a === 'string' ? { name } : { ...a };
     }
   }
+  // Fold hiking routes / trail features into Explore Trails (classic corridors included).
+  for (const t of features.trails || []) {
+    if (!t?.name || rawMeta[t.name]) continue;
+    rawMeta[t.name] = {
+      name: t.name,
+      kind: 'trail',
+      lat: t.lat ?? null,
+      lon: t.lon ?? null,
+      description:
+        t.distanceMi != null ? `Hiking route ~${t.distanceMi} mi.` : `Trail near ${dest.name}.`,
+      source: t.source || 'trail',
+    };
+  }
+  for (const route of grounded.routes || []) {
+    if (route?.name && !rawMeta[route.name] && /trail|hike|loop|path/i.test(route.name)) {
+      rawMeta[route.name] = {
+        name: route.name,
+        kind: 'trail',
+        description: route.summary || route.name,
+        source: 'route',
+      };
+    }
+    for (const stop of route.stops || []) {
+      if (!stop?.name || rawMeta[stop.name]) continue;
+      if (!/trail|hike|peak|pass|overlook|lookout|camp/i.test(`${stop.name} ${stop.type || ''}`)) continue;
+      rawMeta[stop.name] = {
+        name: stop.name,
+        kind: stop.type === 'trailhead' ? 'trail' : 'trail',
+        lat: stop.lat ?? null,
+        lon: stop.lon ?? null,
+        description: stop.tip || `Stop on ${route.name || 'trail'}`,
+        source: 'route',
+      };
+    }
+  }
   const attractionMeta = await enrichAttractionMedia(rawMeta, {
     placeName: dest.name,
     points: features.points || {},
