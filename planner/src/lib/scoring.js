@@ -292,7 +292,11 @@ export function estimateTripCost(dest, nights, opts = {}) {
   const food = (Number(dest.dailyFood) || 0) * days;
   const activities = (Number(dest.dailyActivities) || 0) * nightsSafe;
   const localTransport = Number(dest.transportIn) || 0;
-  const flight = estimateFlightCost(dest, opts.homeAirport || 'IAH', {
+  const homeAirport =
+    opts.homeAirport ||
+    opts.home?.nearAirport ||
+    'IAH';
+  const flight = estimateFlightCost(dest, homeAirport, {
     arrivalAirport: opts.arrivalAirport || dest?.arrivalAirport,
   });
   const subtotalGround = lodging + food + activities + localTransport;
@@ -479,13 +483,18 @@ export function scoreDestination(dest, prefs) {
     const maxH = Number(prefs.maxDriveHours) || 12;
     driveFit = driveFitScore(dest, home, maxH);
     const est = estimateDriveFallback(home, dest);
+    // Hard-filter only during discovery ranking — place-first / explicit picks stay selectable.
+    if (
+      prefs.enforceMaxDrive &&
+      travelMode === 'drive' &&
+      (driveFit <= 0 || (est && est.durationHours > maxH * 1.05))
+    ) {
+      return null;
+    }
     if (driveFit <= 10) {
       driveNote = 'Beyond a comfortable drive from home';
     } else if (est) {
       driveNote = `~${est.durationText} drive from ${home.label || 'home'}`;
-    }
-    if (travelMode === 'drive' && driveFit < 40) {
-      // Soft-filter: still show but rank lower via match formula below
     }
   }
 

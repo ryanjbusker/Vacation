@@ -27,6 +27,7 @@ import {
   defaultPrefs,
   attachMapStops,
   isHardHike,
+  placesNearEachOther,
 } from '../src/lib/scoring.js';
 import { knownPlacePoints } from './classicRoutes.js';
 import {
@@ -40,6 +41,11 @@ import {
 import { isVisitablePoi, inferFocusFromItems, filterVisitableNames } from './poiFilter.js';
 import { needsInterIslandTransfer } from './airports.js';
 import { placeCanonicalKey, placesAreSame } from '../src/lib/placeNames.js';
+import { discoverDriveCandidates } from './nearby.js';
+import { DEFAULT_HOME, withinMaxDriveHours } from '../src/lib/drive.js';
+import { dedupeByProximity } from '../src/lib/explore.js';
+import { enrichAttractionMedia } from './poiMedia.js';
+import { resolveArrivalAirport } from './airports.js';
 
 export { getAiStatus };
 
@@ -115,12 +121,27 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
     }
   }
 
+  // Build meta from attraction list if attractionMeta is sparse
+  let rawMeta = { ...(features.attractionMeta || {}) };
+  for (const a of features.attractions || []) {
+    const name = typeof a === 'string' ? a : a?.name;
+    if (!name) continue;
+    if (!rawMeta[name]) {
+      rawMeta[name] = typeof a === 'string' ? { name } : { ...a };
+    }
+  }
+  const attractionMeta = await enrichAttractionMedia(rawMeta, {
+    placeName: dest.name,
+    points: features.points || {},
+  });
+
   const enriched = {
     ...dest,
     routes: grounded.routes,
     itineraryIdeas: ideas.itineraryIdeas,
     dayThemes: ideas.dayThemes || null,
     placePoints: features.points || {},
+    attractionMeta,
     highlights: ideas.highlights.length ? ideas.highlights : dest.highlights,
     transportBlurb: grounded.transportIn,
     trailhead: grounded.trailhead,
@@ -135,12 +156,13 @@ export async function enrichDestinationWithTrails(dest, nights = 4) {
       dayThemes: ideas.dayThemes || null,
       placePoints: features.points || {},
       arrivalAirport: features.arrivalAirport || null,
+      attractionMeta,
     },
     noVerifiedBackpacking,
     noVerifiedRouteNote: note,
   };
 
-  return { destination: enriched, features, noVerifiedBackpacking };
+  return { destination: enriched, features: { ...features, attractionMeta }, noVerifiedBackpacking };
 }
 
 function buildAiFacts(dest, prefs, baseItinerary, features) {
@@ -311,6 +333,7 @@ function mergeAiDays(parsed, baseItinerary, dest = {}) {
   }
 
   const usedPlaces = new Set();
+  const usedNames = new Set();
   const itinerary = daysIn.map((d, i) => {
     const base = baseItinerary[i];
     let items = Array.isArray(d.items) && d.items.length ? d.items : base?.items;
@@ -338,22 +361,32 @@ function mergeAiDays(parsed, baseItinerary, dest = {}) {
         title = base.title;
       }
     }
-    // Dedupe places already used on earlier days (including aliases).
+    // Dedupe places already used on earlier days (aliases + ~300 m proximity).
     if (!base?.segment && Array.isArray(items)) {
       items = items.filter((it) => {
         if (/^(getting|trailhead|fly into|take a|ferry|sleep:|shower|repack|settle)/i.test(it)) return true;
         const key = placeCanonicalKey(it);
         if (!key || key.length < 4) return true;
         if ([...usedPlaces].some((u) => placesAreSame(u, it) || u === key)) return false;
+        if (
+          [...usedNames].some((u) => placesNearEachOther(dest, u, it, 300))
+        ) {
+          return false;
+        }
         usedPlaces.add(key);
+        usedNames.add(String(it));
         return true;
       });
-      if (!items.length) items = (base?.items || []).filter((it) => {
-        const key = placeCanonicalKey(it);
-        if (!key || [...usedPlaces].some((u) => placesAreSame(u, it) || u === key)) return false;
-        usedPlaces.add(key);
-        return true;
-      });
+      if (!items.length) {
+        items = (base?.items || []).filter((it) => {
+          const key = placeCanonicalKey(it);
+          if (!key || [...usedPlaces].some((u) => placesAreSame(u, it) || u === key)) return false;
+          if ([...usedNames].some((u) => placesNearEachOther(dest, u, it, 300))) return false;
+          usedPlaces.add(key);
+          usedNames.add(String(it));
+          return true;
+        });
+      }
     } else if (base?.segment) {
       for (const part of [base.segment.start, base.segment.end]) {
         const key = placeCanonicalKey(part);
@@ -504,13 +537,21 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
   let dest = destination;
   let features = null;
 
+  // Airport resolve is curated/fast — always race it so Explore/flight tips survive slow OSM.
+  const airportPromise = dest?.live
+    ? resolveArrivalAirport(dest, { timeoutMs: 5000 }).catch(() => null)
+    : Promise.resolve(null);
+
   if (dest?.live) {
     // Cap enrichment so Groq still has budget inside Netlify's ~26–30s limit.
+    // Without AI keys, spend more of the budget on OSM/Wikipedia so Explore cards populate.
+    const hasAi = Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY);
+    const enrichBudgetMs = hasAi ? 12000 : 22000;
     const enrich = enrichDestinationWithTrails(dest, nights);
     let timer;
     const timed = await Promise.race([
       enrich.then((v) => ({ ok: true, v })),
-      new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false }), 10000); }),
+      new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false }), enrichBudgetMs); }),
     ]);
     clearTimeout(timer);
     if (timed.ok) {
@@ -525,8 +566,11 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
     const points = knownPlacePoints(dest.name, dest);
     if (Object.keys(points).length) dest = { ...dest, placePoints: points };
   }
+  const fastAirport = await airportPromise;
   if (features?.arrivalAirport && !dest.arrivalAirport) {
     dest = { ...dest, arrivalAirport: features.arrivalAirport };
+  } else if (fastAirport && !dest.arrivalAirport) {
+    dest = { ...dest, arrivalAirport: fastAirport };
   }
   if (features?.transport && !dest.transportBlurb) {
     dest = { ...dest, transportBlurb: features.transport };
@@ -620,6 +664,39 @@ export async function discoverDestinations(prefs = {}) {
   const weights = normalizeWeights(prefs.weights || {});
   const started = Date.now();
   const errors = [];
+  const travelMode = prefs.travelMode || 'fly';
+  const home = prefs.home?.lat != null ? prefs.home : DEFAULT_HOME;
+  const maxDriveHours = Math.max(3, Math.min(24, Number(prefs.maxDriveHours) || 12));
+
+  // Drive mode: prioritize nearby reachable destinations and hard-filter by hours.
+  if (travelMode === 'drive') {
+    const nearby = await discoverDriveCandidates(home, {
+      maxDriveHours,
+      region: region === 'INTL' ? 'ANY' : region || 'US',
+    });
+    let destinations = nearby.destinations.filter((d) => withinMaxDriveHours(d, home, maxDriveHours));
+    destinations = dedupeByName(destinations);
+    // Also apply proximity dedupe on destination centers (~300m collapses near-duplicates)
+    destinations = dedupeByProximity(destinations, { thresholdM: 300 });
+    return {
+      destinations,
+      meta: {
+        liveCount: destinations.filter((d) => d.live).length,
+        curatedCount: destinations.filter((d) => !d.live).length,
+        total: destinations.length,
+        region,
+        travelMode: 'drive',
+        maxDriveHours,
+        homeLabel: home.label,
+        elapsedMs: Date.now() - started,
+        sources: ['nearby-wikidata', 'curated-nearby', 'osrm-estimate'],
+        aiAvailable: Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY),
+        errors,
+        userAgent: USER_AGENT,
+        ...(nearby.meta || {}),
+      },
+    };
+  }
 
   const tasks = [];
   const outdoorsy =
@@ -663,6 +740,17 @@ export async function discoverDestinations(prefs = {}) {
     );
   }
 
+  // Either mode: blend nearby driveable places into the pool
+  let nearbyDests = [];
+  if (travelMode === 'either') {
+    try {
+      const nearby = await discoverDriveCandidates(home, { maxDriveHours, region: 'US' });
+      nearbyDests = nearby.destinations || [];
+    } catch (e) {
+      errors.push(`nearby: ${e.message}`);
+    }
+  }
+
   candidates = candidates.filter((c) => c.wikiTitle || c.name);
   candidates.sort((a, b) => Number(b.source === 'seed') - Number(a.source === 'seed'));
 
@@ -691,17 +779,24 @@ export async function discoverDestinations(prefs = {}) {
     return true;
   }).map((d) => ({ ...d, live: false, source: 'curated' }));
 
-  const merged = dedupeByName([...live, ...curated]);
+  let merged = dedupeByName([...nearbyDests, ...live, ...curated]);
+  if (travelMode === 'either') {
+    // Soft preference only — keep non-drivable for fly alternative
+    merged = merged;
+  }
 
   return {
     destinations: merged,
     meta: {
       liveCount: live.length,
       curatedCount: curated.length,
+      nearbyCount: nearbyDests.length,
       total: merged.length,
       region,
+      travelMode,
+      maxDriveHours,
       elapsedMs: Date.now() - started,
-      sources: ['wikidata', 'wikipedia', 'openstreetmap', 'wikivoyage', 'curated-fallback'],
+      sources: ['wikidata', 'wikipedia', 'openstreetmap', 'wikivoyage', 'curated-fallback', 'nearby'],
       aiAvailable: Boolean(process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY),
       errors,
       userAgent: USER_AGENT,
@@ -715,6 +810,12 @@ export async function handleDiscoverRequest(body = {}) {
     nights: Number(body.nights) || 4,
     region: body.region || 'ANY',
     weights: body.weights || {},
+    travelMode: body.travelMode || 'fly',
+    home: body.home || DEFAULT_HOME,
+    maxDriveHours: Number(body.maxDriveHours) || 12,
+    homeAirport: body.homeAirport || 'IAH',
+    mpg: body.mpg,
+    gasPrice: body.gasPrice,
   };
   return discoverDestinations(prefs);
 }
@@ -738,6 +839,10 @@ const CURATED_STOP = new Set([
   'coast',
 ]);
 
+export function findCuratedMatchForTest(queryOrTitle) {
+  return findCuratedMatch(queryOrTitle);
+}
+
 function findCuratedMatch(queryOrTitle) {
   const q = String(queryOrTitle || '')
     .toLowerCase()
@@ -751,16 +856,20 @@ function findCuratedMatch(queryOrTitle) {
     const region = String(d.region || '').toLowerCase();
     let score = 0;
     if (name === q) score = 100;
-    else if (name.startsWith(q) || q.startsWith(name)) score = 90;
-    else if (name.includes(q) || q.includes(name)) score = 80;
+    else if (name.startsWith(q)) score = 90;
+    // Do NOT treat q.startsWith(name) as a match — "antigua guatemala" must not
+    // latch onto a shorter curated "Antigua" (or similar prefix collisions).
+    else if (q.length >= name.length + 2 && q.startsWith(`${name} `)) score = 0;
+    else if (name.includes(q) && q.length >= 4) score = 80;
     else {
       const tokens = q.split(' ').filter((t) => t.length > 2 && !CURATED_STOP.has(t));
       if (!tokens.length) return { dest: d, score: 0 };
+      const nameTokens = name.split(' ').filter((t) => t.length > 2 && !CURATED_STOP.has(t));
+      // Every distinctive query token must appear in the curated name
       const hits = tokens.filter((t) => name.includes(t)).length;
-      // Require at least one distinctive token hit (not only "national"/"park")
-      if (hits === tokens.length && hits >= 1) score = 75;
-      else if (hits >= 1) score = 50 + hits * 10;
-      // Region-only hits are not enough to claim a curated match
+      if (hits === tokens.length && hits >= 1 && tokens.length >= nameTokens.length) score = 75;
+      else if (hits >= 2 && hits === tokens.length) score = 72;
+      else if (hits >= 1) score = 40 + hits * 8;
       if (!hits && tokens.some((t) => region.includes(t))) score = 20;
     }
     return { dest: d, score };
@@ -824,7 +933,14 @@ export async function handleLookupRequest(body = {}) {
   const curated = CURATED.find((d) => d.id === body.curatedId) || findCuratedMatch(wikiTitle || query);
   let destination = null;
 
-  if (curated && (body.curatedId === curated.id || !wikiTitle || curated.name.toLowerCase().includes(wikiTitle.toLowerCase().split(',')[0]) || wikiTitle.toLowerCase().includes(curated.name.toLowerCase().split(',')[0]))) {
+  const wikiNorm = (wikiTitle || query).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const curatedName = curated?.name?.toLowerCase() || '';
+  const curatedExact =
+    curated &&
+    (body.curatedId === curated.id ||
+      curatedName === wikiNorm ||
+      curated.id === String(body.curatedId || '').toLowerCase());
+  if (curatedExact) {
     destination = { ...curated, live: false, source: 'curated' };
   }
 
@@ -852,6 +968,16 @@ export async function handleLookupRequest(body = {}) {
         meta: { elapsedMs: Date.now() - started },
       };
     }
+  }
+
+  // Proximity-dedupe known points on lookup destinations (~300 m)
+  if (destination.placePoints && typeof destination.placePoints === 'object') {
+    const listed = Object.entries(destination.placePoints).map(([name, p]) => ({ name, ...p }));
+    const unique = dedupeByProximity(listed, { thresholdM: 300 });
+    destination = {
+      ...destination,
+      placePoints: Object.fromEntries(unique.map((p) => [p.name, { lat: p.lat, lon: p.lon, type: p.type || p.kind }])),
+    };
   }
 
   const suggested = suggestPrefsForDestination(destination, nights, body.homeAirport || 'IAH');

@@ -43,6 +43,18 @@
   status = 200
   force = true
 
+[[redirects]]
+  from = "/api/geocode"
+  to = "/.netlify/functions/geocode"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/drive-stops"
+  to = "/.netlify/functions/drive-stops"
+  status = 200
+  force = true
+
 # SPA fallback only when the asset/file is missing (no force → real assets win)
 [[redirects]]
   from = "/planner/*"
