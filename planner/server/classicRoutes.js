@@ -166,6 +166,10 @@ const CLASSIC = [
       { name: 'Santa Elena Canyon', lat: 29.166, lon: -103.61 },
       { name: 'Hot Springs historic area', lat: 29.178, lon: -102.995 },
       { name: 'Chisos Basin Road', lat: 29.27, lon: -103.3 },
+      // Near-lodge afternoon companions for short Basin hikes (not scenic drives).
+      { name: 'Chisos Basin', lat: 29.272, lon: -103.301 },
+      { name: 'Balanced Rock', lat: 29.275, lon: -103.26 },
+      { name: 'Window View Trail', lat: 29.271, lon: -103.302 },
     ],
     dayHikes: [
       { name: 'Lost Mine Trail', lat: 29.2747, lon: -103.287, distanceMi: 4.8, elevationFt: 1100 },

@@ -1691,7 +1691,13 @@ function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false }, 
       if (pick) afternoonItems = [pick];
       // Same-area non-hike fallbacks when the explore pool is thin (keep short-hike days full).
       if (!afternoonItems.length && morningIsHike) {
+        const parkCompanions = /\bbig bend\b/i.test(dest?.name || '')
+          ? ['Chisos Basin', 'Balanced Rock', 'Window View Trail', 'Santa Elena Canyon overlook']
+          : /\bglacier\b/i.test(dest?.name || '')
+            ? ['Many Glacier Hotel lakeshore', 'Swiftcurrent Lake shoreline stroll', 'Lake McDonald at Apgar']
+            : [];
         const fallbacks = [
+          ...parkCompanions,
           ...((dest?.itineraryIdeas?.sightseeing || []).length
             ? dest.itineraryIdeas.sightseeing
             : []),
@@ -1704,7 +1710,9 @@ function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false }, 
             !isScenicDriveName(n) &&
             !isDestHikeName(dest, n) &&
             !used.has(stripItemLabel(n).toLowerCase()) &&
-            placesNearAnchor(dest, n, hotel || day.route || primary, SAME_AREA_MAX_MI),
+            !placesAreSame(n, stripItemLabel(primary)) &&
+            (parkCompanions.includes(n) ||
+              placesNearAnchor(dest, n, hotel || day.route || primary, SAME_AREA_MAX_MI)),
         );
         if (fallbacks[0]) afternoonItems = [fallbacks[0]];
       }

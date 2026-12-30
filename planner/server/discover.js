@@ -28,7 +28,7 @@ import {
   attachMapStops,
   applyBudgetTargetStays,
 } from '../src/lib/scoring.js';
-import { knownPlacePoints } from './classicRoutes.js';
+import { knownPlacePoints, cityOutdoorGuide } from './classicRoutes.js';
 import {
   groqChatJson,
   getAiStatus,
@@ -614,30 +614,12 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
       })
       .catch((err) => console.warn('enrich SWR refresh failed', err?.message || err));
   } else {
-    const enrich = enrichDestinationWithTrails(dest, nights, safePrefs);
-    let timer;
-    const timed = await Promise.race([
-      enrich.then((v) => ({ ok: true, v })),
-      new Promise((resolve) => {
-        timer = setTimeout(() => resolve({ ok: false }), enrichBudgetMs);
-      }),
-    ]);
-    clearTimeout(timer);
-    enrichMs = Date.now() - enrichStarted;
-    if (timed.ok) {
-      dest = timed.v.destination;
-      features = timed.v.features;
-      enrichCache = 'miss';
-      await writeEnrichCache(destination, {
-        destination: dest,
-        features,
-      });
-    } else {
-      // Fast pool: curated seeds keep Explore filled; full enrich continues into cache.
+    const guide = cityOutdoorGuide(destination.name);
+    // Known destinations with mergeNetwork seeds: return the fast pool immediately and
+    // finish full OSM/Wikipedia enrich into the cache in the background (SWR cold).
+    if (guide?.mergeNetwork) {
       enrichCache = 'swr';
-      console.warn('enrichDestinationWithTrails timed out; serving seed pool + SWR refresh');
       try {
-        // Avoid another OSM lodging wait — rates-only + seed features under the remaining budget.
         dest = applyBudgetTargetStays(destination, { ...safePrefs, nights });
       } catch {
         dest = applyLodgingRates(destination, { budget: safePrefs.budget, nights });
@@ -647,8 +629,11 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
         features = seedFeatures;
         dest = {
           ...dest,
-          placePoints: seedFeatures.points || dest.placePoints,
-          attractionMeta: seedFeatures.attractionMeta || {},
+          placePoints: { ...(dest.placePoints || {}), ...(seedFeatures.points || {}) },
+          attractionMeta: {
+            ...(dest.attractionMeta || {}),
+            ...(seedFeatures.attractionMeta || {}),
+          },
           routes: dest.routes?.length
             ? dest.routes
             : (seedFeatures.trails || []).map((t) => ({
@@ -674,8 +659,9 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
         };
         await writeEnrichCache(destination, { destination: dest, features });
       } catch (err) {
-        console.warn('seed pool fallback failed', err?.message || err);
+        console.warn('seed pool fast path failed', err?.message || err);
       }
+      enrichMs = Date.now() - enrichStarted;
       const seed = destination;
       Promise.resolve()
         .then(async () => {
@@ -686,6 +672,38 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
           });
         })
         .catch((err) => console.warn('enrich SWR cold refresh failed', err?.message || err));
+    } else {
+      const enrich = enrichDestinationWithTrails(dest, nights, safePrefs);
+      let timer;
+      const timed = await Promise.race([
+        enrich.then((v) => ({ ok: true, v })),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve({ ok: false }), enrichBudgetMs);
+        }),
+      ]);
+      clearTimeout(timer);
+      enrichMs = Date.now() - enrichStarted;
+      if (timed.ok) {
+        dest = timed.v.destination;
+        features = timed.v.features;
+        enrichCache = 'miss';
+        await writeEnrichCache(destination, {
+          destination: dest,
+          features,
+        });
+      } else {
+        enrichCache = 'timeout';
+        console.warn('enrichDestinationWithTrails timed out; lodging rates only');
+        try {
+          dest = await enrichDestinationLodging(dest, safePrefs);
+        } catch {
+          try {
+            dest = applyBudgetTargetStays(dest, { ...safePrefs, nights });
+          } catch {
+            dest = applyLodgingRates(dest, { budget: safePrefs.budget, nights });
+          }
+        }
+      }
     }
   }
 
