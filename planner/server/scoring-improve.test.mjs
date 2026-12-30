@@ -169,7 +169,7 @@ const cityWeights = { city: 50, sightseeing: 40, outdoors: 5, hiking: 5, backpac
 }
 
 {
-  // The AI prompt carries the user's weights, and AI output cannot override them.
+  // AI polish cannot override the deterministic plan (reorder / inject hikes → discard).
   const out = await buildGroundedItinerary(kyoto, { nights: 4, budget: 2500, weights: cityWeights });
   const base = buildItinerary(out.destination, { nights: 4, weights: cityWeights });
   let sent = null;
@@ -178,10 +178,24 @@ const cityWeights = { city: 50, sightseeing: 40, outdoors: 5, hiking: 5, backpac
   resetGroqCaches();
   globalThis.fetch = async (url, init) => {
     const body = String(url).includes('/models')
-      ? { data: [{ id: 'openai/gpt-oss-120b' }] }
+      ? { data: [{ id: 'openai/gpt-oss-20b' }] }
       : ((sent = JSON.parse(init.body)), {
-          model: 'openai/gpt-oss-120b',
-          choices: [{ message: { content: JSON.stringify({ days: base.map((d) => ({ day: d.day, title: 'Hike', focus: 'hiking', items: ['Mount Hiei hike from Shugakuin'], tips: [] })) }) } }],
+          model: 'openai/gpt-oss-20b',
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  days: base.map((d) => ({
+                    day: d.day,
+                    title: 'Hike',
+                    focus: 'hiking',
+                    items: ['Mount Hiei hike from Shugakuin'],
+                    tips: [],
+                  })),
+                }),
+              },
+            },
+          ],
         });
     return { ok: true, status: 200, text: async () => JSON.stringify(body) };
   };
@@ -189,16 +203,15 @@ const cityWeights = { city: 50, sightseeing: 40, outdoors: 5, hiking: 5, backpac
     const ai = await maybeAiEnrichItinerary(out.destination, { nights: 4, weights: cityWeights }, base);
     const facts = JSON.parse(sent.messages[1].content);
     assert.equal(Math.round(facts.userWeights.city), 50);
-    assert.equal(facts.orderedFocus[0].focus, 'city');
-    assert.match(sent.messages[0].content, /userWeights/);
-    assert.deepEqual(ai.itinerary.map((d) => d.focus), base.map((d) => d.focus));
-    assert.ok(ai.itinerary.every((d) => !d.items.includes('Mount Hiei hike from Shugakuin')));
+    assert.ok(facts.skeleton, 'expects polish skeleton');
+    assert.match(sent.messages[0].content, /polish|wording|id/i);
+    assert.equal(ai.itinerary, null, 'injecting hikes must discard AI output');
   } finally {
     globalThis.fetch = prevFetch;
     delete process.env.GROQ_API_KEY;
     resetGroqCaches();
   }
-  console.log('ok: AI prompt honors user weights');
+  console.log('ok: AI polish cannot override user weights / stops');
 }
 
 {
