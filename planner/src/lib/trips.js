@@ -112,8 +112,16 @@ export function encodeShareHash({ dest, prefs, itinerary, match, cost, myPlan })
       title: d.title,
       focus: d.focus,
       items: d.items,
+      blocks: d.blocks
+        ? {
+            morning: d.blocks.morning || [],
+            afternoon: d.blocks.afternoon || [],
+            evening: d.blocks.evening || [],
+          }
+        : undefined,
       tips: d.tips,
       pacing: d.pacing,
+      resortDay: d.resortDay || undefined,
       segment: d.segment || null,
       route: d.route
         ? {
@@ -174,8 +182,16 @@ export function decodeShareHash(hash = '') {
       title: str(day.title),
       focus: str(day.focus || 'sightseeing'),
       items: list(day.items),
+      blocks: day.blocks
+        ? {
+            morning: Array.isArray(day.blocks.morning) ? day.blocks.morning : [],
+            afternoon: Array.isArray(day.blocks.afternoon) ? day.blocks.afternoon : [],
+            evening: Array.isArray(day.blocks.evening) ? day.blocks.evening : [],
+          }
+        : undefined,
       tips: list(day.tips),
       pacing: str(day.pacing),
+      resortDay: Boolean(day.resortDay),
       segment: day.segment
         ? {
             start: str(day.segment.start),

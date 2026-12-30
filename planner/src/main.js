@@ -1180,6 +1180,39 @@ function renderMyTrips() {
   `;
 }
 
+function renderBlockEntry(entry) {
+  const text = typeof entry === 'string' ? entry : entry?.text || '';
+  if (!text) return '';
+  const meta = [];
+  if (typeof entry === 'object' && entry.durationHours != null) meta.push(`~${entry.durationHours}h`);
+  if (typeof entry === 'object' && entry.travelNote) meta.push(entry.travelNote);
+  return `<li><span class="block-text">${escapeHtml(text)}</span>${
+    meta.length ? ` <span class="block-meta">${escapeHtml(meta.join(' · '))}</span>` : ''
+  }</li>`;
+}
+
+function renderDayBlocks(day) {
+  const blocks = day.blocks;
+  const slots = [
+    ['morning', 'Morning'],
+    ['afternoon', 'Afternoon'],
+    ['evening', 'Evening'],
+  ];
+  if (blocks && slots.some(([k]) => (blocks[k] || []).length)) {
+    return slots
+      .map(([key, label]) => {
+        const entries = blocks[key] || [];
+        if (!entries.length) return '';
+        return `<div class="day-block day-block-${key}">
+          <h4 class="day-block-label">${label}</h4>
+          <ul>${entries.map(renderBlockEntry).join('')}</ul>
+        </div>`;
+      })
+      .join('');
+  }
+  return `<ul>${(day.items || []).map((i) => `<li>${escapeHtml(i)}</li>`).join('')}</ul>`;
+}
+
 function renderDay(day) {
   const resort = Boolean(day.resortDay || day.focus === 'resort');
   return `
@@ -1193,7 +1226,7 @@ function renderDay(day) {
           resort ? 'resort' : day.pacing === 'rest' ? 'rest' : day.focus,
         )}</span>
       </div>
-      <ul>${day.items.map((i) => `<li>${escapeHtml(i)}</li>`).join('')}</ul>
+      <div class="day-blocks">${renderDayBlocks(day)}</div>
       ${renderRouteBox(day)}
       ${day.tips?.length ? `<p class="tips">${escapeHtml(day.tips.join(' · '))}</p>` : ''}
     </article>

@@ -72,7 +72,7 @@ const antigua = {
     resortBalance: 'balanced',
     isResort: true,
   });
-  assert.ok(n >= 2, `honeymoon high beach should get >=2 resort days, got ${n}`);
+  assert.ok(n >= 1 && n <= 2, `honeymoon balanced should be 1–2 resort days, got ${n}`);
 
   const low = countResortDays({
     nights: 5,
@@ -118,15 +118,18 @@ const antigua = {
   });
 
   const resortDays = itinerary.filter((d) => d.resortDay || d.focus === 'resort');
-  assert.ok(resortDays.length >= 2, `expected >=2 resort days, got ${resortDays.length}`);
+  assert.ok(resortDays.length >= 1 && resortDays.length <= 2, `expected 1–2 resort days, got ${resortDays.length}`);
   assert.ok(
-    resortDays.some((d) => d.items.some((i) => /galley bay|spa|sea grape|gauguin|cabana|snorkel|kayak|paddle/i.test(i))),
+    resortDays.some((d) =>
+      d.items.some((i) => /galley bay|spa|sea grape|gauguin|cabana|snorkel|kayak|paddle|pool/i.test(i)),
+    ),
     'resort days should list Galley Bay amenities',
   );
   assert.ok(
-    resortDays.some((d) => d.items.some((i) => /all meals/i.test(i))),
-    'all-inclusive resort days should mention meals included',
+    resortDays.some((d) => d.items.some((i) => /dinner|sea grape|gauguin|included/i.test(i))),
+    'all-inclusive resort days should mention resort dining',
   );
+  assert.ok(itinerary.every((d) => d.blocks), 'every day should have M/A/E blocks');
 
   const cost = estimateTripCost(dest, 5, {
     selectedHotel: hotel,

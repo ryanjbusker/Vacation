@@ -281,7 +281,15 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
       title: d.title,
       focus: d.focus,
       pacing: d.pacing || 'normal',
-      items: (d.items || []).slice(0, 5),
+      resortDay: Boolean(d.resortDay),
+      items: (d.items || []).slice(0, 6),
+      blocks: d.blocks
+        ? {
+            morning: (d.blocks.morning || []).slice(0, 2),
+            afternoon: (d.blocks.afternoon || []).slice(0, 2),
+            evening: (d.blocks.evening || []).slice(0, 2),
+          }
+        : null,
       segment: d.segment
         ? {
             start: d.segment.start,
@@ -310,22 +318,28 @@ function itinerarySystemPrompt(dayCount, occasion = null) {
             : '';
   return `You compose the final day-by-day vacation itinerary from retrieved facts only.
 Rules:
-- Honor userWeights / orderedFocus: heavy hiking or backpacking -> trail days; heavy city or sightseeing -> museums and neighborhoods; heavy outdoors -> scenic nature days; heavy beach -> beaches, snorkel/reef, sunset spots (not historic dockyards unless no beach remains).
-- Set each day's focus to match its items (label a dockyard/fort day sightseeing, a beach day beach).
+- Honor userWeights / orderedFocus: heavy hiking or backpacking -> trail days; heavy city or sightseeing -> museums and neighborhoods; heavy outdoors -> scenic nature days; heavy beach -> beaches, snorkel/reef, sunset spots — but keep must-see anchors (e.g. Nelson's Dockyard + Shirley Heights on Antigua) unless sightseeing weight is near zero.
+- Structure EVERY day into Morning / Afternoon / Evening blocks. Each block has 1-2 concrete stops with short durationHours and optional travelNote from the stay.
+- Arrival day (day 1): empty or minimal morning; afternoon check-in + light activity (IAH to ANU lands mid-afternoon); evening dinner or sunset.
+- Departure day (last): morning light activity; afternoon transfer/depart; empty evening.
+- Resort days: full day on property — morning water sports or beach, afternoon spa/cabana/pool, evening named resort restaurant or beach dinner. Do not replace resort draft days with sightseeing.
+- Excursion balance: with selectedStay + resortBalance balanced and ~5 nights, aim for about 3 off-property excursion days and at most 2 resort days. more_resort adds resort time; more_explore reduces it.
+- Evening plans need real named restaurants or experiences near the stay (from selectedStay.restaurants or allowedPlaces) — never generic "find dinner".
+- Set each day's focus to match its blocks (dockyard/fort -> sightseeing, beach day -> beach, resort day -> resort).
 - Keep each draft day's pacing. On rest, travel, and light days do not add long hikes. At most one day hike per day; never two hard hikes (>=10 mi) on consecutive days.
-- Use ONLY place names from allowedPlaces / attractions / dayHikes / ideasByFocus / draft items. Never invent Wikipedia topics, people, sports teams, political offices, pandemics, or Tourism-in-X articles.
+- Use ONLY place names from allowedPlaces / attractions / dayHikes / ideasByFocus / draft items / selectedStay.amenities. Never invent Wikipedia topics, people, sports teams, political offices, pandemics, or Tourism-in-X articles.
 - Do not invent Camp 1/Camp 2 or landmarks outside the lists.
 - Never borrow trails from another park.
-- Each place at most once across the whole trip (treat aliases as the same place, e.g. Nelson's Dockyard = Antigua Naval Dockyard).
+- Each place at most once across the whole trip (treat aliases as the same place, e.g. Nelson's Dockyard = Antigua Naval Dockyard; Half Moon Bay = Half Moon Bay Beach).
 - For backpacking days with a segment, keep start/end/sleep/distance from that segment; you may improve titles and tips.
 - Transport tips: at most 1 short line from transport / arrivalAirport. Never invent a drive from a mainland hub (JFK, LHR) to an island.
 - When selectedStay is present, assume the traveler is based at that hotel/resort (name + area). Weave one short arrival or return tip that references it; do not invent other hotels.
-- Keep any draft day with focus "resort" (or title containing "Resort day") as an on-property day: use selectedStay.amenities and restaurants for items (spa, beach, water sports, resort dining). Do not replace resort days with off-property sightseeing.
 - Off-property days should note that excursions start from the selected stay; prefer nearby places when the draft already lists them.
 - If selectedStay.allInclusive, do not invent separate restaurant-budget tips — meals are included.
 ${occasionLine}
 - Output MUST be valid JSON only (no markdown fences, no trailing commentary). Use plain ASCII in strings.
-- Schema: {"days":[{"day":1,"title":"","focus":"","items":[""],"tips":[""]}]}
+- Schema: {"days":[{"day":1,"title":"","focus":"","blocks":{"morning":[{"text":"","durationHours":2,"travelNote":""}],"afternoon":[{"text":"","durationHours":2,"travelNote":""}],"evening":[{"text":"","durationHours":2,"travelNote":""}]},"items":[""],"tips":[""]}]}
+- Always include both blocks and a flat items array (items = concatenated block texts) for compatibility.
 - The days array MUST have exactly ${dayCount} entries (day 1..${dayCount}).`;
 }
 
@@ -472,16 +486,47 @@ function mergeAiDays(parsed, baseItinerary, dest = {}) {
       }
     }
     const { stops, ...rest } = base || {};
+    let blocks = null;
+    if (d.blocks && typeof d.blocks === 'object') {
+      const norm = (slot) =>
+        (Array.isArray(d.blocks[slot]) ? d.blocks[slot] : [])
+          .map((e) => {
+            if (typeof e === 'string') return { text: e };
+            if (e && e.text) {
+              return {
+                text: String(e.text),
+                durationHours: e.durationHours != null ? Number(e.durationHours) : undefined,
+                travelNote: e.travelNote ? String(e.travelNote) : undefined,
+              };
+            }
+            return null;
+          })
+          .filter(Boolean)
+          .slice(0, 2);
+      blocks = {
+        morning: norm('morning'),
+        afternoon: norm('afternoon'),
+        evening: norm('evening'),
+      };
+      const fromBlocks = ['morning', 'afternoon', 'evening'].flatMap((s) =>
+        blocks[s].map((e) => e.text),
+      );
+      if (fromBlocks.length) items = fromBlocks;
+    } else if (base?.blocks) {
+      blocks = base.blocks;
+    }
     return {
       ...rest,
       title,
       items,
+      blocks: blocks || undefined,
       tips: tips.slice(0, 4),
       day: i + 1,
       segment: base?.segment || null,
       route: base?.route || null,
       routeMeta: base?.routeMeta || null,
       focus,
+      resortDay: Boolean(base?.resortDay || focus === 'resort' || d.focus === 'resort'),
     };
   });
 
