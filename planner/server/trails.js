@@ -17,7 +17,12 @@ import {
   milesBetween,
 } from './classicRoutes.js';
 import { isVisitablePoi, filterVisitableNames, isVisitablePoiTitle } from './poiFilter.js';
-import { isScenicDriveName, isTrailStopName } from '../src/lib/stopKinds.js';
+import {
+  isScenicDriveName,
+  isTrailStopName,
+  isHeadlineScenicDrive,
+  isPlaceholderItem,
+} from '../src/lib/stopKinds.js';
 import {
   resolveArrivalAirport,
   extractDestinationIata,
@@ -710,7 +715,9 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
       });
     }
   }
-  const scenicDrives = [...scenicDriveMap.values()];
+  const scenicDrives = [...scenicDriveMap.values()].filter((d) =>
+    isHeadlineScenicDrive(d.name, d.osmTags || d.tags),
+  );
 
   // Fold hiking routes into attractionMeta so Explore Trails chip is populated.
   const trailMetaEntries = trails.slice(0, 20).map((t) => [
@@ -730,18 +737,21 @@ export async function gatherPlaceFeatures(dest, { timeoutMs = 8000 } = {}) {
     },
   ]);
 
-  const driveMetaEntries = scenicDrives.slice(0, 12).map((d) => [
-    d.name,
-    {
-      name: d.name,
-      kind: 'scenic_drive',
-      category: 'outdoors',
-      lat: d.lat ?? null,
-      lon: d.lon ?? null,
-      description: `Scenic drive near ${name}.`,
-      source: d.source || 'mixed',
-    },
-  ]);
+  const driveMetaEntries = scenicDrives
+    .filter((d) => isHeadlineScenicDrive(d.name, d.osmTags || d.tags))
+    .slice(0, 12)
+    .map((d) => [
+      d.name,
+      {
+        name: d.name,
+        kind: 'scenic_drive',
+        category: 'outdoors',
+        lat: d.lat ?? null,
+        lon: d.lon ?? null,
+        description: `${d.name} overlooks and pullouts.`,
+        source: d.source || 'mixed',
+      },
+    ]);
 
   const attractionMeta = {
     ...Object.fromEntries(mixed.map((a) => [a.name, a])),
@@ -925,11 +935,15 @@ export function buildGroundedRoutes(dest, features, nights) {
   const pushScenicDrive = (d) => {
     if (!d?.name || isTrailStopName(d.name)) return;
     if (!isScenicDriveName(d.name, d.osmTags || d.tags)) return;
+    // Skip minor spur / access roads (Croton Spring Road) — headline drives only.
+    if (!isHeadlineScenicDrive(d.name, d.osmTags || d.tags)) return;
     const id = `${dest.id}-${slug(d.name)}`;
-    if (routes.some((r) => r.id === id || r.name === d.name)) return;
+    // Keep "Scenic Drive" in the name so classification + titles stay correct.
+    const cleanName = String(d.name).replace(/\s+/g, ' ').trim();
+    if (routes.some((r) => r.id === id || r.name === cleanName)) return;
     routes.push({
       id,
-      name: d.name.replace(/\s+scenic drive$/i, '').trim() || d.name,
+      name: cleanName,
       activity: 'scenic_drive',
       nights: 0,
       distanceMi: d.distanceMi || null,
@@ -937,7 +951,7 @@ export function buildGroundedRoutes(dest, features, nights) {
       lat: d.lat ?? null,
       lon: d.lon ?? null,
       difficulty: 'Easy',
-      summary: `Scenic drive near ${dest.name}.`,
+      summary: `${cleanName} — overlooks and pullouts.`,
       transport: {
         toTrailhead: `Drive the marked route from lodging near ${dest.name}.`,
         fromTrailhead: 'Return by the same road.',
@@ -948,36 +962,44 @@ export function buildGroundedRoutes(dest, features, nights) {
     });
   };
 
+  const pushClassicDayHike = (dh) => {
+    if (!dh?.name) return;
+    if (isScenicDriveName(dh.name)) {
+      pushScenicDrive(dh);
+      return;
+    }
+    const id = `${dest.id}-${slug(dh.name)}`;
+    if (routes.some((r) => r.id === id || r.name === dh.name)) return;
+    routes.push({
+      id,
+      name: dh.name,
+      activity: 'hiking',
+      nights: 0,
+      distanceMi: dh.distanceMi,
+      elevationFt: dh.elevationFt,
+      lat: dh.lat,
+      lon: dh.lon,
+      difficulty: dh.distanceMi >= 10 ? 'Hard' : dh.distanceMi >= 4 ? 'Moderate' : 'Easy',
+      summary: dh.summary || `${dh.name} near ${dest.name}.`,
+      transport: {
+        toTrailhead: `Drive or take the park shuttle to the ${dh.name} trailhead.`,
+        fromTrailhead: 'Return to your lodging by the same route.',
+        notes: 'Start early; carry water.',
+      },
+      verified: true,
+      sources: ['classic-corridor'],
+    });
+  };
+
   // Classic corridor first — matched by id/alias + location, never substring bleed
   const classic = classicRouteForNights(corridor, trailNights, dest.name);
   if (classic) {
     routes.push(classic);
-    for (const dh of classic.dayHikes || []) {
-      if (isScenicDriveName(dh.name)) {
-        pushScenicDrive(dh);
-        continue;
-      }
-      routes.push({
-        id: `${dest.id}-${slug(dh.name)}`,
-        name: dh.name,
-        activity: 'hiking',
-        nights: 0,
-        distanceMi: dh.distanceMi,
-        elevationFt: dh.elevationFt,
-        lat: dh.lat,
-        lon: dh.lon,
-        difficulty: dh.distanceMi >= 10 ? 'Hard' : dh.distanceMi >= 4 ? 'Moderate' : 'Easy',
-        summary: `Named day hike associated with ${dest.name}.`,
-        transport: {
-          toTrailhead: `Drive or take the park shuttle to the ${dh.name} trailhead.`,
-          fromTrailhead: 'Return to your lodging by the same route.',
-          notes: 'Start early; carry water.',
-        },
-        verified: true,
-        sources: ['classic-corridor'],
-      });
-    }
+    for (const dh of classic.dayHikes || []) pushClassicDayHike(dh);
   } else {
+    // Day-hike-only corridors (e.g. Big Bend) still contribute marquee trails.
+    for (const dh of corridor?.dayHikes || []) pushClassicDayHike(dh);
+    for (const s of corridor?.sights || []) pushScenicDrive(typeof s === 'string' ? { name: s } : s);
     // Try a proximity-valid OSM camp chain (camps already location-filtered)
     const dayHikeNames = trails.filter(
       (t) =>
@@ -1089,11 +1111,18 @@ export function buildGroundedIdeas(dest, features, routes) {
   const meta = features.attractionMeta || {};
 
   const hikeList = filterVisitableNames([...new Set([...dayHikes, ...trails])], { kind: 'trail' })
-    .filter((n) => !isScenicDriveName(n) && (isTrailStopName(n) || /trail|hike|path|loop|walk|trek|overlook/i.test(n)))
-    .slice(0, 8);
+    .filter(
+      (n) =>
+        !isScenicDriveName(n) &&
+        !isPlaceholderItem(n) &&
+        (isTrailStopName(n) || /trail|hike|path|loop|walk|trek|overlook|peak|summit/i.test(n)),
+    )
+    .slice(0, 10);
   // Flatten themed items first so we have more unique attractions
   const themedItems = themes ? themes.flatMap((t) => t.items) : [];
-  const sightList = filterVisitableNames([...new Set([...themedItems, ...attractions])]).slice(0, 24);
+  const sightList = filterVisitableNames([...new Set([...themedItems, ...attractions])])
+    .filter((n) => !isScenicDriveName(n) && !isPlaceholderItem(n))
+    .slice(0, 24);
   const guide = cityOutdoorGuide(dest.name);
   const pick = (re, fallback) => {
     const hits = sightList.filter((s) => re.test(s));
@@ -1102,11 +1131,11 @@ export function buildGroundedIdeas(dest, features, routes) {
   const cityList = guide?.city || pick(/museum|market|gallery|district|quarter|old town|street|neighbo|plaza|square|night|food|caf|village|harbour|harbor|dockyard/i, sightList);
   const outdoorBase =
     guide?.outdoors ||
-    pick(/lake|park|garden|river|falls|meadow|beach|grove|forest|island|cove|canyon|view|lookout|heights|drive|road/i, sightList.slice(0, 8));
+    pick(/lake|park|garden|river|falls|meadow|beach|grove|forest|island|cove|canyon|view|lookout|heights/i, sightList.slice(0, 8));
   const outdoorList = [
     ...new Set([
-      ...driveNames.map((n) => String(n).replace(/\s+scenic drive$/i, '').trim()),
-      ...outdoorBase,
+      ...driveNames.filter((n) => isHeadlineScenicDrive(n)),
+      ...outdoorBase.filter((n) => !isScenicDriveName(n) || isHeadlineScenicDrive(n)),
     ]),
   ];
   // Beach bucket: real beaches / snorkel sites only — not historic dockyards or harbours.

@@ -138,6 +138,47 @@ const CLASSIC = [
   },
   {
     match: [
+      'big bend national park',
+      'big bend',
+      'big bend np',
+    ],
+    ids: ['big-bend', 'live-big-bend-national-park', 'live-big-bend'],
+    id: 'big-bend-chisos',
+    name: 'Chisos Basin day hikes',
+    activity: 'hiking',
+    lat: 29.27,
+    lon: -103.3,
+    transport: {
+      airport: 'MAF (Midland) or El Paso; drive ~3–5 hr',
+      drive: 'Drive into the park via Persimmon Gap or Study Butte / Terlingua',
+      entrance: 'Chisos Basin or Panther Junction',
+    },
+    stops: [
+      {
+        name: 'Chisos Basin trailheads',
+        kind: 'trailhead',
+        lat: 29.27,
+        lon: -103.301,
+      },
+    ],
+    sights: [
+      { name: 'Ross Maxwell Scenic Drive', lat: 29.15, lon: -103.4 },
+      { name: 'Santa Elena Canyon', lat: 29.166, lon: -103.61 },
+      { name: 'Hot Springs historic area', lat: 29.178, lon: -102.995 },
+      { name: 'Chisos Basin Road', lat: 29.27, lon: -103.3 },
+    ],
+    dayHikes: [
+      { name: 'Lost Mine Trail', lat: 29.2747, lon: -103.287, distanceMi: 4.8, elevationFt: 1100 },
+      { name: 'Window Trail', lat: 29.27, lon: -103.305, distanceMi: 5.6, elevationFt: 1000 },
+      { name: 'South Rim via Laguna Meadow', lat: 29.27, lon: -103.3, distanceMi: 12, elevationFt: 2000 },
+      { name: 'Emory Peak', lat: 29.246, lon: -103.304, distanceMi: 10.5, elevationFt: 2500 },
+      { name: 'Santa Elena Canyon Trail', lat: 29.166, lon: -103.61, distanceMi: 1.6, elevationFt: 100 },
+      { name: 'Mule Ears Spring Trail', lat: 29.18, lon: -103.4, distanceMi: 3.8, elevationFt: 400 },
+      { name: 'Pine Canyon Trail', lat: 29.27, lon: -103.22, distanceMi: 4.0, elevationFt: 800 },
+    ],
+  },
+  {
+    match: [
       'glacier national park',
       'glacier national park u s',
       'glacier np',
