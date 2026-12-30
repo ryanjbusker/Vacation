@@ -170,6 +170,8 @@ const CLASSIC = [
       { name: 'Chisos Basin', lat: 29.272, lon: -103.301 },
       { name: 'Balanced Rock', lat: 29.275, lon: -103.26 },
       { name: 'Window View Trail', lat: 29.271, lon: -103.302 },
+      { name: 'Casa Grande viewpoint', lat: 29.27, lon: -103.295 },
+      { name: 'Chisos Basin amphitheater', lat: 29.273, lon: -103.302 },
     ],
     dayHikes: [
       { name: 'Lost Mine Trail', lat: 29.2747, lon: -103.287, distanceMi: 4.8, elevationFt: 1100 },

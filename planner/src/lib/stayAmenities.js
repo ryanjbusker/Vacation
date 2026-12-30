@@ -1692,7 +1692,14 @@ function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false }, 
       // Same-area non-hike fallbacks when the explore pool is thin (keep short-hike days full).
       if (!afternoonItems.length && morningIsHike) {
         const parkCompanions = /\bbig bend\b/i.test(dest?.name || '')
-          ? ['Chisos Basin', 'Balanced Rock', 'Window View Trail', 'Santa Elena Canyon overlook']
+          ? [
+              'Chisos Basin',
+              'Balanced Rock',
+              'Casa Grande viewpoint',
+              'Chisos Basin amphitheater',
+              'Window View Trail',
+              'Santa Elena Canyon overlook',
+            ]
           : /\bglacier\b/i.test(dest?.name || '')
             ? ['Many Glacier Hotel lakeshore', 'Swiftcurrent Lake shoreline stroll', 'Lake McDonald at Apgar']
             : [];
@@ -1703,17 +1710,16 @@ function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false }, 
             : []),
           ...Object.keys(dest?.placePoints || {}),
           ...Object.keys(dest?.attractionMeta || {}),
-        ].filter(
-          (n) =>
-            n &&
-            !isPlaceholderItem(n, { destName: dest?.name }) &&
-            !isScenicDriveName(n) &&
-            !isDestHikeName(dest, n) &&
-            !used.has(stripItemLabel(n).toLowerCase()) &&
-            !placesAreSame(n, stripItemLabel(primary)) &&
-            (parkCompanions.includes(n) ||
-              placesNearAnchor(dest, n, hotel || day.route || primary, SAME_AREA_MAX_MI)),
-        );
+        ].filter((n) => {
+          if (!n || isPlaceholderItem(n, { destName: dest?.name })) return false;
+          if (isScenicDriveName(n)) return false;
+          if (used.has(stripItemLabel(n).toLowerCase())) return false;
+          if (placesAreSame(n, stripItemLabel(primary))) return false;
+          // Curated park companions may be short walks; still allow them after a hike morning.
+          if (parkCompanions.includes(n)) return true;
+          if (isDestHikeName(dest, n)) return false;
+          return placesNearAnchor(dest, n, hotel || day.route || primary, SAME_AREA_MAX_MI);
+        });
         if (fallbacks[0]) afternoonItems = [fallbacks[0]];
       }
     }
