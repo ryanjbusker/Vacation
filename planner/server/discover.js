@@ -170,44 +170,10 @@ export async function enrichDestinationWithTrails(dest, nights = 4, prefs = {}) 
     points: features.points || {},
   });
 
-  // Merge curated day hikes / ideas with live grounded data so parks keep marquee trails
-  // (Lost Mine, Window, Highline, etc.) even when OSM returns spur roads or thin coverage.
-  const mergeRoutes = (curated = [], live = []) => {
-    const out = [];
-    const seen = new Set();
-    const push = (r) => {
-      if (!r?.name) return;
-      const key = String(r.name).toLowerCase().replace(/[^a-z0-9]+/g, '');
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      out.push(r);
-    };
-    for (const r of curated || []) push(r);
-    for (const r of live || []) push(r);
-    return out;
-  };
-  const mergeIdeaLists = (a = [], b = []) => {
-    const seen = new Set();
-    const out = [];
-    for (const n of [...(a || []), ...(b || [])]) {
-      const s = String(n || '').trim();
-      if (!s) continue;
-      const key = s.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(s);
-    }
-    return out;
-  };
-  const mergedIdeas = { ...(dest.itineraryIdeas || {}) };
-  for (const [k, list] of Object.entries(ideas.itineraryIdeas || {})) {
-    mergedIdeas[k] = mergeIdeaLists(dest.itineraryIdeas?.[k], list);
-  }
-
   let enriched = {
     ...dest,
-    routes: mergeRoutes(dest.routes, grounded.routes),
-    itineraryIdeas: mergedIdeas,
+    routes: grounded.routes,
+    itineraryIdeas: ideas.itineraryIdeas,
     dayThemes: ideas.dayThemes || null,
     placePoints: features.points || {},
     attractionMeta,

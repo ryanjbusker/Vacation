@@ -31,8 +31,6 @@ import { allocateInterestSlots } from './weightAlloc.js';
 import {
   isScenicDriveName,
   isTrailStopName,
-  isHeadlineScenicDrive,
-  isPlaceholderItem,
   itemsHaveTrailStop,
   itemsHaveScenicDrive,
   dayTitleForFocus,
@@ -742,69 +740,22 @@ export function allocateDayFocus(weights, count) {
   return allocateInterestSlots(weights, count, { minPct: 15 });
 }
 
-function hikeMarqueeScore(r) {
-  const name = String(r?.name || '');
-  let score = Number(r.distanceMi) || 0;
-  if (/highline|grinnell|lost mine|south rim|emory|window trail|avalanche|iceberg|half dome|mist trail|hidden lake/i.test(name)) {
-    score += 20;
-  }
-  if (/trail of the cedars|boardwalk|nature trail|interpretive/i.test(name)) score -= 8;
-  if (isScenicDriveName(name)) score -= 50;
-  return score;
-}
-
 function makePlanState(dest, routes, weights) {
   const isRealHike = (r) =>
     (r.activity === 'hiking' || r.activity === 'day-hike') && !isScenicDriveName(r.name);
   const allHikes = (dest.routes || []).filter(isRealHike);
-  const allDrives = (dest.routes || []).filter(
+  const scenicDrives = (dest.routes || []).filter(
     (r) => r.activity === 'scenic_drive' || isScenicDriveName(r.name),
   );
-  // Prefer headline scenic drives (Ross Maxwell, Going-to-the-Sun); demote spur roads.
-  const scenicDrives = [...allDrives].sort((a, b) => {
-    const ha = isHeadlineScenicDrive(a.name) ? 1 : 0;
-    const hb = isHeadlineScenicDrive(b.name) ? 1 : 0;
-    if (hb !== ha) return hb - ha;
-    if (/ross maxwell/i.test(a.name)) return -1;
-    if (/ross maxwell/i.test(b.name)) return 1;
-    return String(a.name).localeCompare(String(b.name));
-  });
-  const hikes = [...routes.filter(isRealHike)].sort((a, b) => hikeMarqueeScore(b) - hikeMarqueeScore(a));
-  const outdoorsDom = (weights.outdoors || 0) > (weights.hiking || 0);
   return {
     dest,
     weights,
-    hikes,
+    hikes: routes.filter(isRealHike),
     scenicDrives,
     hikeByKey: new Map(allHikes.map((r) => [attractionKey(r.name), r])),
     used: new Set(),
     usedThemes: new Set(),
-    scenicDriveDaysUsed: 0,
-    // At most one scenic-drive day unless outdoors weight dominates hiking.
-    maxScenicDriveDays: outdoorsDom ? 2 : 1,
   };
-}
-
-/** When hiking is the top interest, ceil its mid-trip share so 40% of 3 ≈ 2 days. */
-function boostTopHikingSlots(focusList, weights) {
-  const w = normalizeWeights(weights);
-  const ranked = Object.entries(w).sort((a, b) => b[1] - a[1]);
-  const [topKey, topW] = ranked[0] || [];
-  if (topKey !== 'hiking' && topKey !== 'backpacking') return focusList;
-  const n = focusList.length;
-  if (n <= 0) return focusList;
-  const target = Math.min(n, Math.max(1, Math.ceil((topW / 100) * n)));
-  const out = [...focusList];
-  let have = out.filter((f) => f === 'hiking' || f === 'backpacking').length;
-  while (have < target) {
-    const donorIdx = out.findIndex((f) => f === 'outdoors') >= 0
-      ? out.findIndex((f) => f === 'outdoors')
-      : out.findIndex((f) => f === 'city' || f === 'beach' || (f === 'sightseeing' && topW >= 35));
-    if (donorIdx < 0) break;
-    out[donorIdx] = topKey === 'backpacking' ? 'backpacking' : 'hiking';
-    have += 1;
-  }
-  return out;
 }
 
 export function buildItinerary(dest, prefs) {
@@ -823,26 +774,17 @@ export function buildItinerary(dest, prefs) {
     out = buildBackpackingItinerary(dest, bpRoute, nights, days, routes, weights);
   } else {
     const plan = makePlanState(dest, routes, weights);
-    // Arrival/departure are travel — allocate interests only across mid days.
-    const travelEnds = days >= 3;
-    const midCount = travelEnds ? days - 2 : days;
-    const midFocus = boostTopHikingSlots(allocateDayFocus(weights, midCount), weights);
-    const focusList = travelEnds ? ['travel', ...midFocus, 'travel'] : midFocus;
+    const focusList = allocateDayFocus(weights, days);
     out = [];
     let prevHard = false;
     for (let d = 1; d <= days; d++) {
-      const travel = travelEnds && (d === 1 || d === days);
+      const travel = days >= 3 && (d === 1 || d === days);
       const day = makeVarietyDay(plan, d, days, focusList[d - 1], {
         maxMi: travel || prevHard ? EASY_HIKE_MI : MAX_DAY_HIKE_MI,
         light: travel,
       });
-      prevHard = Boolean(day.route && isHardHike(day.route) && day.focus === 'hiking');
-      if (travel) {
-        day.pacing = 'travel';
-        day.focus = 'travel';
-        if (d === 1) day.arrivalPartial = true;
-        if (d === days) day.departurePartial = true;
-      }
+      prevHard = Boolean(day.route && isHardHike(day.route));
+      if (travel) day.pacing = 'travel';
       out.push(day);
     }
   }
@@ -1120,12 +1062,9 @@ function takeIdeas(plan, keys, count, { allowHikes = false } = {}) {
       if (out.length >= count) return out;
       const k = placeCanonicalKey(idea) || attractionKey(idea);
       if (!k || alreadyUsed(plan, idea)) continue;
-      if (isPlaceholderItem(idea)) continue;
       if (!allowHikes && plan.hikeByKey.has(attractionKey(idea))) continue;
       // Hiking idea buckets must not schedule bare scenic drives as "hikes".
       if (key === 'hiking' && isScenicDriveName(idea)) continue;
-      // Emory Peak etc. belong on hiking days, not as drive companions.
-      if (key === 'outdoors' && isTrailStopName(idea) && (plan.weights?.hiking || 0) >= 20) continue;
       markUsed(plan, idea);
       out.push(idea);
     }
@@ -1147,101 +1086,37 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
   const items = [];
   let route = null;
   let theme = null;
-  const travelDay = focus === 'travel' || light;
-
-  // Arrival / departure: soft landing — no primary hike or scenic-drive headline.
-  if (travelDay) {
-    const soft = takeIdeas(plan, ['sightseeing', 'city', 'beach', 'outdoors'], 2).filter(
-      (n) => !isScenicDriveName(n) && !isTrailStopName(n),
-    );
-    items.push(...soft.slice(0, 1));
-    if (!items.length) {
-      items.push(
-        dayNum === 1
-          ? `Settle in and ease into ${dest.name.split(/&|,/)[0].trim()}`
-          : `Pack up and depart from ${dest.name.split(/&|,/)[0].trim()}`,
-      );
-    }
-    const title = dayTitle(dest, dayNum, totalDays, 'travel', null, items);
-    return {
-      day: dayNum,
-      title,
-      focus: 'travel',
-      items: items.filter((it) => !isPlaceholderItem(it)).slice(0, 3),
-      route: null,
-      segment: null,
-      routeMeta: null,
-      tips: tipForFocus('travel', plan.weights).slice(0, 4),
-      pacing: 'travel',
-    };
-  }
 
   const trailFocus = focus === 'hiking' || focus === 'backpacking';
   if (trailFocus) {
-    const available = plan.hikes
-      .filter(
-        (r) => !alreadyUsed(plan, r.name) && (r.distanceMi || 0) <= maxMi && !isScenicDriveName(r.name),
-      )
-      .sort((a, b) => hikeMarqueeScore(b) - hikeMarqueeScore(a));
+    const available = plan.hikes.filter(
+      (r) => !alreadyUsed(plan, r.name) && (r.distanceMi || 0) <= maxMi && !isScenicDriveName(r.name),
+    );
     route = available[0] || null;
     if (route) {
       markUsed(plan, route.name);
       items.push(
         `${route.name} — ${route.distanceMi} mi, ${Number(route.elevationFt || 0).toLocaleString()} ft gain, ${route.difficulty}`,
       );
-      if (
-        route.summary &&
-        !/^Named day hike/.test(route.summary) &&
-        !isPlaceholderItem(route.summary)
-      ) {
-        items.push(route.summary);
-      }
+      if (route.summary && !/^Named day hike/.test(route.summary)) items.push(route.summary);
     }
   } else if (focus === 'outdoors') {
-    const canDrive =
-      (plan.scenicDriveDaysUsed || 0) < (plan.maxScenicDriveDays ?? 1);
-    const drives = (plan.scenicDrives || []).filter(
-      (r) =>
-        !alreadyUsed(plan, r.name) &&
-        (isHeadlineScenicDrive(r.name) ||
-          // Only allow non-headline roads when outdoors dominates and we still need a drive.
-          ((plan.weights?.outdoors || 0) > (plan.weights?.hiking || 0) && isScenicDriveName(r.name))),
+    // Prefer a scenic drive for outdoors days when available.
+    const drives = (plan.scenicDrives || []).filter((r) => !alreadyUsed(plan, r.name));
+    const easyHikes = plan.hikes.filter(
+      (r) => !alreadyUsed(plan, r.name) && (r.distanceMi || 0) <= Math.min(maxMi, 4),
     );
-    const easyHikes = plan.hikes
-      .filter(
-        (r) => !alreadyUsed(plan, r.name) && (r.distanceMi || 0) <= Math.min(maxMi, 8),
-      )
-      .sort((a, b) => hikeMarqueeScore(b) - hikeMarqueeScore(a));
-    // Prefer a headline scenic drive only when under the drive cap; otherwise viewpoints / easy trails.
-    if (canDrive && drives[0]) {
-      route = drives[0];
-    } else {
-      route = easyHikes[0] || null;
-    }
+    route = drives[0] || easyHikes[0] || null;
     if (route) {
       markUsed(plan, route.name);
       if (isScenicDriveName(route.name) || route.activity === 'scenic_drive') {
-        plan.scenicDriveDaysUsed = (plan.scenicDriveDaysUsed || 0) + 1;
         items.push(route.name);
-        // Never schedule the generic "Scenic drive near X" placeholder as an item.
-        if (
-          route.summary &&
-          !isPlaceholderItem(route.summary) &&
-          !/^Named day hike/.test(route.summary)
-        ) {
-          items.push(route.summary);
-        }
+        if (route.summary && !/^Named day hike/.test(route.summary)) items.push(route.summary);
       } else {
         items.push(
           `${route.name} — ${route.distanceMi} mi, ${Number(route.elevationFt || 0).toLocaleString()} ft gain, ${route.difficulty}`,
         );
-        if (
-          route.summary &&
-          !/^Named day hike/.test(route.summary) &&
-          !isPlaceholderItem(route.summary)
-        ) {
-          items.push(route.summary);
-        }
+        if (route.summary && !/^Named day hike/.test(route.summary)) items.push(route.summary);
       }
     }
   }
@@ -1253,7 +1128,6 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
       plan.usedThemes.add(themes.indexOf(theme));
       for (const idea of theme.items) {
         if (alreadyUsed(plan, idea)) continue;
-        if (isPlaceholderItem(idea)) continue;
         markUsed(plan, idea);
         items.push(idea);
       }
@@ -1273,30 +1147,17 @@ function makeVarietyDay(plan, dayNum, totalDays, focus, { maxMi = MAX_DAY_HIKE_M
       if (items.length) items.push(...takeIdeas(plan, ['outdoors', 'sightseeing'], 1));
       else items.push(...takeIdeas(plan, ['outdoors', 'sightseeing'], light ? 1 : 2));
     } else if (route) {
-      // Companion stops: never pair a trail summit (or second drive) with a scenic drive day.
-      if (isScenicDriveName(route.name) || route.activity === 'scenic_drive') {
-        items.push(
-          ...takeIdeas(plan, ['outdoors', 'sightseeing'], 1).filter(
-            (x) => !isTrailStopName(x) && !isScenicDriveName(x),
-          ),
-        );
-      } else if (!isHardHike(route)) {
-        items.push(...takeIdeas(plan, ['outdoors', 'sightseeing', 'city'], 1));
-      }
+      if (!isHardHike(route)) items.push(...takeIdeas(plan, ['outdoors', 'sightseeing', 'city'], 1));
     } else {
       items.push(...takeIdeas(plan, FOCUS_FALLBACKS[focus] || FOCUS_FALLBACKS.sightseeing, light ? 2 : 3));
     }
   }
 
-  const cleaned = items.filter((it) => !isPlaceholderItem(it));
-  items.length = 0;
-  items.push(...cleaned);
-
   if (!items.length) {
     const filler = {
       hiking: `Guided or self-paced day hike near ${dest.name} — ask the visitor center for a current pick.`,
       backpacking: `Trail-skills or overnight-prep outing near ${dest.name}.`,
-      outdoors: `Open-air afternoon around ${dest.name} — viewpoints and short walks.`,
+      outdoors: `Open-air afternoon in the parks and green spaces around ${dest.name}.`,
       city: `Neighborhood wandering, local food, and a museum in ${dest.name}.`,
       sightseeing: `Museum or landmark visit in ${dest.name}.`,
       beach: `Beach morning and a sunset lookout near ${dest.name}.`,
@@ -1406,11 +1267,8 @@ export { placeCanonicalKey, placesAreSame };
 
 function dayTitle(dest, dayNum, totalDays, focus, route, ideaSlice) {
   const place = dest.name.split(/&|,/)[0].trim();
-  if (dayNum === 1 || focus === 'travel' && dayNum === 1) return `Arrive in ${place}`;
+  if (dayNum === 1) return `Arrive in ${place}`;
   if (dayNum === totalDays) return `Departure from ${place}`;
-  if (focus === 'travel') {
-    return dayNum === 1 ? `Arrive in ${place}` : `Departure from ${place}`;
-  }
   if (route) {
     const routeName = String(route.name || '').replace(/\s+scenic drive$/i, '').trim();
     if (isScenicDriveName(route.name) || route.activity === 'scenic_drive') {
@@ -1443,9 +1301,6 @@ function shortLabel(text) {
 }
 
 function tipForFocus(focus, weights = {}) {
-  if (focus === 'travel') {
-    return ['Keep travel days light — save the big hike for a full day.', 'Build in buffer for check-in and packing.'];
-  }
   // Never attach hike/trail tips to beach or relax days.
   if (focus === 'resort') {
     return [

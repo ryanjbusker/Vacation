@@ -214,28 +214,6 @@ export const STAY_AMENITIES = {
     ],
     sourceUrl: 'https://en.wikipedia.org/wiki/Chisos_Mountains',
   },
-  [foldStayName('Many Glacier Hotel')]: {
-    kind: 'lodge',
-    allInclusiveTypical: false,
-    restaurants: ['Many Glacier Hotel Dining Room'],
-    amenities: [
-      { id: 'lakeshore', label: 'Lakeshore walk along Swiftcurrent Lake', category: 'outdoors', durationHours: 1.5 },
-      { id: 'lodge-dinner', label: 'Dinner in the Many Glacier Hotel dining room', category: 'food', durationHours: 2 },
-      { id: 'lobby', label: 'Evening in the historic lobby overlooking the lake', category: 'relax', durationHours: 1 },
-    ],
-    sourceUrl: 'https://en.wikipedia.org/wiki/Many_Glacier_Hotel',
-  },
-  [foldStayName('Lake McDonald Lodge')]: {
-    kind: 'lodge',
-    allInclusiveTypical: false,
-    restaurants: ['Russell’s Fireside Dining Room'],
-    amenities: [
-      { id: 'lakeshore', label: 'Lakeshore stroll at Lake McDonald', category: 'outdoors', durationHours: 1.5 },
-      { id: 'lodge-dinner', label: 'Dinner at Russell’s Fireside Dining Room', category: 'food', durationHours: 2 },
-      { id: 'lobby', label: 'Historic lodge lobby / fireplace evening', category: 'relax', durationHours: 1 },
-    ],
-    sourceUrl: 'https://en.wikipedia.org/wiki/Lake_McDonald_Lodge',
-  },
   [foldStayName('Hotel El Paso')]: {
     kind: 'city_hotel',
     allInclusiveTypical: false,
@@ -270,11 +248,9 @@ export const STAY_AMENITIES = {
 };
 
 export function genericStayAmenities(hotel = {}, { aiAmenities = null } = {}) {
-  const name = hotel.name || 'your hotel';
-  const lodgeLike = /\b(lodge|inn)\b/i.test(name) || /\bglacier|yosemite|chisos|canyon|park\b/i.test(name);
   if (Array.isArray(aiAmenities) && aiAmenities.length) {
     return {
-      kind: lodgeLike ? 'lodge' : hotel.allInclusive || /\bresort\b/i.test(name) ? 'resort' : 'city_hotel',
+      kind: hotel.tier === 'luxury' ? 'resort' : 'city_hotel',
       allInclusiveTypical: Boolean(hotel.allInclusive),
       restaurants: [],
       amenities: aiAmenities,
@@ -282,25 +258,11 @@ export function genericStayAmenities(hotel = {}, { aiAmenities = null } = {}) {
       source: 'ai',
     };
   }
-  // Park / mountain lodges are never generic Caribbean resorts — even at luxury tier.
-  if (lodgeLike) {
-    return {
-      kind: 'lodge',
-      allInclusiveTypical: false,
-      restaurants: [`${name} dining room`],
-      amenities: [
-        { id: 'lakeshore', label: `Lakeshore or meadow walk near ${name}`, category: 'outdoors', durationHours: 1.5 },
-        { id: 'dinner', label: `Dinner in the ${name} dining room`, category: 'food', durationHours: 2 },
-        { id: 'lobby', label: `Evening in the lodge lobby or porch at ${name}`, category: 'relax', durationHours: 1 },
-      ],
-      sourceUrl: null,
-      source: 'fallback',
-    };
-  }
+  const name = hotel.name || 'your hotel';
   const resortLike =
     Boolean(hotel.allInclusive) ||
-    /\b(resort)\b/i.test(name) ||
-    (/\b(spa|bay|bluff|cove)\b/i.test(name) && !/\bhotel\b/i.test(name));
+    /\b(resort|spa|bay|bluff|cove)\b/i.test(name) ||
+    hotel.tier === 'luxury';
   if (resortLike) {
     return {
       kind: 'resort',
@@ -318,7 +280,7 @@ export function genericStayAmenities(hotel = {}, { aiAmenities = null } = {}) {
     };
   }
   return {
-    kind: 'city_hotel',
+    kind: /\b(lodge|inn)\b/i.test(name) ? 'lodge' : 'city_hotel',
     allInclusiveTypical: false,
     restaurants: [],
     amenities: [
@@ -361,11 +323,9 @@ export function resolveStayAmenities(hotel, opts = {}) {
 
 export function isResortStay(hotel, amenities = null) {
   const pack = amenities || resolveStayAmenities(hotel);
-  if (pack.kind === 'lodge' || pack.kind === 'city_hotel') return false;
   if (pack.kind === 'resort') return true;
   if (hotel?.allInclusive) return true;
-  // Name alone: require "resort" (not bare "spa" / luxury tier / "bay").
-  return /\bresort\b/i.test(hotel?.name || '');
+  return /\b(resort|spa)\b/i.test(hotel?.name || '');
 }
 
 /**
@@ -1468,16 +1428,12 @@ function lightHotelTouchBlocks(day, hotel, pack, { foodUsed = { value: false } }
     );
   }
   const tips = [`Based at ${hotel.name}${hotel.area ? ` · ${hotel.area}` : ''}.`, ...(day.tips || [])];
-  const travelFocus = arrivalPartial || departurePartial;
   return {
     ...day,
-    focus: travelFocus ? 'travel' : day.focus,
     blocks,
     items: flattenBlocksToItems(blocks).map(formatBlockEntry),
     tips: tips.slice(0, 4),
     stayName: hotel.name,
-    ...(arrivalPartial ? { arrivalPartial: true } : {}),
-    ...(departurePartial ? { departurePartial: true } : {}),
   };
 }
 

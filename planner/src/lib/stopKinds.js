@@ -24,26 +24,12 @@ const OSM_FOOT_HIGHWAYS = new Set(['path', 'footway', 'steps', 'bridleway', 'ped
 const TRAIL_NAME_RE =
   /\b(trail|hike|hiking|trek|trekking|footpath|walkway|boardwalk|path|loop trail|nature walk|rainforest walk|rim walk)\b/i;
 
-/** Summit / peak day-hike names (Emory Peak, etc.) — not roads. */
-const PEAK_HIKE_RE = /\b(peak|summit)\b/i;
-
 /** Scenic / vehicular drive naming (user-facing labels). */
 const SCENIC_DRIVE_NAME_RE =
   /\b(scenic\s+drive|byway|parkway|highway|hwy\.?)\b/i;
 
 /** Road / Drive suffixes — never treat these as trails unless trail wording wins. */
 const ROAD_SUFFIX_RE = /\b(road|rd\.?|drive|dr\.?)\b/i;
-
-/**
- * Named park scenic drives worth a day title. Minor access roads
- * (Croton Spring Road, spur roads) stay classifiable as drives but are not headlines.
- */
-const HEADLINE_SCENIC_DRIVE_RE =
-  /\b(scenic\s+drive|byway|parkway|highway|hwy\.?|going[- ]to[- ]the[- ]sun|ross\s+maxwell(?:\s+scenic\s+drive)?|chisos\s+basin\s+road|fig\s+tree\s+drive|tioga|beartooth|trail\s+ridge)\b/i;
-
-/** Generic planner filler — never schedule as a stop. */
-export const PLACEHOLDER_ITEM_RE =
-  /^(scenic drive near|named day hike (near|associated)|open-air afternoon in the parks)/i;
 
 /**
  * True when the name (or OSM tags) describe a scenic drive / road, not a trail.
@@ -75,32 +61,12 @@ export function isTrailStopName(name, osmTags = null) {
   if (!s) return false;
   if (isScenicDriveName(s, osmTags)) return false;
   if (TRAIL_NAME_RE.test(s)) return true;
-  // Emory Peak / similar summit day hikes
-  if (PEAK_HIKE_RE.test(s) && !ROAD_SUFFIX_RE.test(s)) return true;
   const tags = osmTags && typeof osmTags === 'object' ? osmTags : {};
   const hw = String(tags.highway || '').toLowerCase();
   if (OSM_FOOT_HIGHWAYS.has(hw)) return true;
   if (String(tags.route || '').toLowerCase() === 'hiking') return true;
   if (String(tags.sac_scale || '')) return true;
   return false;
-}
-
-/**
- * True for a scenic drive that deserves a day title / primary route.
- * Minor park spur roads are scenic-drive-class but not headlines.
- */
-export function isHeadlineScenicDrive(name, osmTags = null) {
-  const s = String(name || '').trim();
-  if (!s || !isScenicDriveName(s, osmTags)) return false;
-  if (HEADLINE_SCENIC_DRIVE_RE.test(s)) return true;
-  return false;
-}
-
-export function isPlaceholderItem(text) {
-  const bare = String(text || '')
-    .split('—')[0]
-    .trim();
-  return !bare || PLACEHOLDER_ITEM_RE.test(bare);
 }
 
 /**
