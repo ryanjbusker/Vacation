@@ -36,6 +36,7 @@ import {
   resolveGroqModelCandidates,
   pickBestGroqModel,
   slimFactsPayload,
+  factsPayloadChars,
   simplifiedItinerarySystemPrompt,
 } from './groq.js';
 import { isVisitablePoi, inferFocusFromItems, filterVisitableNames } from './poiFilter.js';
@@ -51,7 +52,7 @@ import { applyLodgingRates } from '../src/lib/lodging.js';
 import { applyBudgetTargetStays } from '../src/lib/scoring.js';
 import { resolveStayAmenities } from '../src/lib/stayAmenities.js';
 
-export { getAiStatus };
+export { getAiStatus, slimFactsPayload, factsPayloadChars };
 
 function normalizeWeights(weights = {}) {
   const entries = Object.entries(weights);
@@ -205,7 +206,7 @@ export async function enrichDestinationWithTrails(dest, nights = 4, prefs = {}) 
   return { destination: enriched, features: { ...features, attractionMeta }, noVerifiedBackpacking };
 }
 
-function buildAiFacts(dest, prefs, baseItinerary, features) {
+export function buildAiFacts(dest, prefs, baseItinerary, features) {
   const usesTrek = baseItinerary.some((d) => d.segment);
   const bpRoute = usesTrek ? (dest.routes || []).find((r) => r.activity === 'backpacking') : null;
   const weights = normalizeWeights(prefs.weights || {});
@@ -213,14 +214,19 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
     .filter(([, w]) => w > 0)
     .sort((a, b) => b[1] - a[1])
     .map(([k, w]) => ({ focus: k, weightPct: Math.round(w) }));
+  // Top-N candidates per focus — never dump full OSM/Wikidata catalogs into the prompt
+  const topFocus = orderedFocus.slice(0, 3).map((o) => o.focus);
+  const focusNames = topFocus.flatMap((f) => (dest.itineraryIdeas?.[f] || []).slice(0, 5));
+  const hikeNames = (dest.routes || [])
+    .filter((r) => r.activity === 'hiking')
+    .slice(0, 5)
+    .map((r) => r.name);
   const allowedPlaces = filterVisitableNames([
-    ...(dest.itineraryIdeas?.sightseeing || []),
-    ...(dest.itineraryIdeas?.outdoors || []),
-    ...(dest.itineraryIdeas?.beach || []),
-    ...(dest.itineraryIdeas?.city || []),
-    ...(dest.itineraryIdeas?.hiking || []),
-    ...(features?.attractions || []),
-    ...(dest.routes || []).map((r) => r.name),
+    ...focusNames,
+    ...hikeNames,
+    ...(dest.itineraryIdeas?.beach || []).slice(0, 4),
+    ...(dest.itineraryIdeas?.sightseeing || []).slice(0, 4),
+    ...(features?.attractions || []).slice(0, 8),
   ]);
   const stay = prefs.selectedHotel || dest.defaultHotel || null;
   const amenitiesPack = stay ? resolveStayAmenities(stay) : null;
@@ -232,6 +238,9 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
     occasion: prefs.occasion || null,
     budget: Number(prefs.budget) || null,
     resortBalance: prefs.resortBalance || 'balanced',
+    /** Weights listed first — the model MUST vary days by these. */
+    userWeights: weights,
+    orderedFocus,
     selectedStay: stay
       ? {
           name: stay.name,
@@ -240,62 +249,60 @@ function buildAiFacts(dest, prefs, baseItinerary, features) {
           nightly: stay.nightly || null,
           allInclusive: Boolean(stay.allInclusive),
           kind: amenitiesPack?.kind || null,
-          amenities: (amenitiesPack?.amenities || []).slice(0, 10).map((a) => a.label),
-          restaurants: amenitiesPack?.restaurants || [],
-          sourceUrl: amenitiesPack?.sourceUrl || null,
+          amenities: (amenitiesPack?.amenities || []).slice(0, 6).map((a) => a.label),
+          restaurants: (amenitiesPack?.restaurants || []).slice(0, 3),
         }
       : null,
-    /** User-set interest weights — day focus MUST follow these, not a generic park profile. */
-    userWeights: weights,
-    orderedFocus,
-    transport: dest.transportBlurb || features?.transport || null,
-    arrivalAirport: dest.arrivalAirport || features?.arrivalAirport || null,
-    ferryTips: dest.ferryTips || [],
-    allowedPlaces: allowedPlaces.slice(0, 40),
+    transport:
+      typeof (dest.transportBlurb || features?.transport) === 'string'
+        ? String(dest.transportBlurb || features?.transport).slice(0, 160)
+        : null,
+    arrivalAirport: dest.arrivalAirport || features?.arrivalAirport
+      ? {
+          code: (dest.arrivalAirport || features?.arrivalAirport)?.code || null,
+          label:
+            (dest.arrivalAirport || features?.arrivalAirport)?.label ||
+            (dest.arrivalAirport || features?.arrivalAirport)?.name ||
+            null,
+        }
+      : null,
+    allowedPlaces: allowedPlaces.slice(0, 18),
     backpackingRoute: bpRoute
       ? {
           name: bpRoute.name,
-          segments: (bpRoute.segments || []).map((s) => ({
+          segments: (bpRoute.segments || []).slice(0, 6).map((s) => ({
             title: s.title,
             start: s.start,
             end: s.end,
             distanceMi: s.distanceMi,
-            elevationFt: s.elevationFt,
             sleep: s.sleep,
           })),
-          distanceMi: bpRoute.distanceMi,
-          elevationFt: bpRoute.elevationFt,
         }
       : null,
     dayHikes: (dest.routes || [])
       .filter((r) => r.activity === 'hiking')
-      .slice(0, 6)
-      .map((r) => ({ name: r.name, distanceMi: r.distanceMi, elevationFt: r.elevationFt })),
-    attractions: allowedPlaces.slice(0, 24),
+      .slice(0, 5)
+      .map((r) => ({
+        name: r.name,
+        distanceMi: r.distanceMi,
+        elevationFt: r.elevationFt,
+        difficulty: r.difficulty || null,
+      })),
     ideasByFocus: Object.fromEntries(
-      orderedFocus.map(({ focus }) => [focus, (dest.itineraryIdeas?.[focus] || []).slice(0, 12)]),
+      orderedFocus.slice(0, 4).map(({ focus }) => [focus, (dest.itineraryIdeas?.[focus] || []).slice(0, 5)]),
     ),
-    dayThemes: dest.dayThemes || features?.themes || null,
     draft: baseItinerary.map((d) => ({
       day: d.day,
       title: d.title,
       focus: d.focus,
       pacing: d.pacing || 'normal',
       resortDay: Boolean(d.resortDay),
-      items: (d.items || []).slice(0, 6),
-      blocks: d.blocks
-        ? {
-            morning: (d.blocks.morning || []).slice(0, 2),
-            afternoon: (d.blocks.afternoon || []).slice(0, 2),
-            evening: (d.blocks.evening || []).slice(0, 2),
-          }
-        : null,
+      items: (d.items || []).slice(0, 4),
       segment: d.segment
         ? {
             start: d.segment.start,
             end: d.segment.end,
             distanceMi: d.segment.distanceMi,
-            elevationFt: d.segment.elevationFt,
             sleep: d.segment.sleep,
           }
         : null,
@@ -308,39 +315,26 @@ function itinerarySystemPrompt(dayCount, occasion = null) {
   // Groq json_object validation ("Failed to validate JSON" / failed_generation).
   const occasionLine =
     occasion === 'honeymoon'
-      ? '- Occasion: honeymoon. Prefer unhurried beach or sunset stops and one nice dinner tip. Keep tips short.'
+      ? '- Occasion: honeymoon. Soft evenings; keep tips short.'
       : occasion === 'family'
-        ? '- Occasion: family. Prefer easy shared stops and short transfers. Keep tips short.'
+        ? '- Occasion: family. Easy shared stops; keep tips short.'
         : occasion === 'adventure'
-          ? '- Occasion: adventure. Prefer active outdoor stops from the lists. Keep tips short.'
+          ? '- Occasion: adventure. Prefer active stops from the lists.'
           : occasion === 'friends'
-            ? '- Occasion: friends. Mix social evenings with beaches or viewpoints from the lists. Keep tips short.'
+            ? '- Occasion: friends. Mix social evenings with beaches or viewpoints.'
             : '';
-  return `You compose the final day-by-day vacation itinerary from retrieved facts only.
+  return `Compose a ${dayCount}-day itinerary from the user JSON only. Valid JSON only (no markdown).
+PRIORITY: follow userWeights / orderedFocus. High hiking -> real dayHikes in the morning; high beach -> beaches/resort; high city/sightseeing -> towns/forts/museums. Different weights MUST produce different days — do not emit a fixed island template.
 Rules:
-- Honor userWeights / orderedFocus: heavy hiking or backpacking -> trail days; heavy city or sightseeing -> museums and neighborhoods; heavy outdoors -> scenic nature days; heavy beach -> beaches, snorkel/reef, sunset spots — but keep must-see anchors (e.g. Nelson's Dockyard + Shirley Heights on Antigua) unless sightseeing weight is near zero.
-- Structure EVERY day into Morning / Afternoon / Evening blocks. Each block has 1-2 concrete stops with short durationHours and optional travelNote from the stay.
-- Arrival day (day 1): empty or minimal morning; afternoon check-in + light activity (IAH to ANU lands mid-afternoon); evening dinner or sunset.
-- Departure day (last): morning light activity; afternoon transfer/depart; empty evening.
-- Resort days: full day on property — morning water sports or beach, afternoon spa/cabana/pool, evening named resort restaurant or beach dinner. Do not replace resort draft days with sightseeing.
-- Excursion balance: with selectedStay + resortBalance balanced and ~5 nights, aim for about 3 off-property excursion days and at most 2 resort days. more_resort adds resort time; more_explore reduces it.
-- Evening plans need real named restaurants or experiences near the stay (from selectedStay.restaurants or allowedPlaces) — never generic "find dinner".
-- Set each day's focus to match its blocks (dockyard/fort -> sightseeing, beach day -> beach, resort day -> resort).
-- Keep each draft day's pacing. On rest, travel, and light days do not add long hikes. At most one day hike per day; never two hard hikes (>=10 mi) on consecutive days.
-- Use ONLY place names from allowedPlaces / attractions / dayHikes / ideasByFocus / draft items / selectedStay.amenities. Never invent Wikipedia topics, people, sports teams, political offices, pandemics, or Tourism-in-X articles.
-- Do not invent Camp 1/Camp 2 or landmarks outside the lists.
-- Never borrow trails from another park.
-- Each place at most once across the whole trip (treat aliases as the same place, e.g. Nelson's Dockyard = Antigua Naval Dockyard; Half Moon Bay = Half Moon Bay Beach).
-- For backpacking days with a segment, keep start/end/sleep/distance from that segment; you may improve titles and tips.
-- Transport tips: at most 1 short line from transport / arrivalAirport. Never invent a drive from a mainland hub (JFK, LHR) to an island.
-- When selectedStay is present, assume the traveler is based at that hotel/resort (name + area). Weave one short arrival or return tip that references it; do not invent other hotels.
-- Off-property days should note that excursions start from the selected stay; prefer nearby places when the draft already lists them.
-- If selectedStay.allInclusive, do not invent separate restaurant-budget tips — meals are included.
+- Morning/Afternoon/Evening blocks (1-2 stops each) with durationHours + optional travelNote.
+- Arrival: empty morning; afternoon check-in; evening dinner. Departure: morning light; afternoon transfer.
+- Keep draft resortDay days on property. Keep draft hiking items/routes when hiking weight is high.
+- Anchors (e.g. Nelson's Dockyard) only if sightseeing weight is meaningful; else skip or half-day.
+- Use ONLY names from allowedPlaces / dayHikes / ideasByFocus / draft / selectedStay. One place once (aliases count).
+- Never invent landmarks or borrow trails from another park. ASCII strings only.
 ${occasionLine}
-- Output MUST be valid JSON only (no markdown fences, no trailing commentary). Use plain ASCII in strings.
-- Schema: {"days":[{"day":1,"title":"","focus":"","blocks":{"morning":[{"text":"","durationHours":2,"travelNote":""}],"afternoon":[{"text":"","durationHours":2,"travelNote":""}],"evening":[{"text":"","durationHours":2,"travelNote":""}]},"items":[""],"tips":[""]}]}
-- Always include both blocks and a flat items array (items = concatenated block texts) for compatibility.
-- The days array MUST have exactly ${dayCount} entries (day 1..${dayCount}).`;
+Schema: {"days":[{"day":1,"title":"","focus":"","blocks":{"morning":[{"text":"","durationHours":2,"travelNote":""}],"afternoon":[{"text":"","durationHours":2}],"evening":[{"text":"","durationHours":2}]},"items":[""],"tips":[""]}]}
+Include blocks + flat items. Exactly ${dayCount} days.`;
 }
 
 function buildAllowedPlaceKeys(dest = {}) {
@@ -548,15 +542,30 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
   if (!key) return { itinerary: null, error: null, model: null };
 
   const useGroq = Boolean(process.env.GROQ_API_KEY);
-  const aiTimeoutMs = Number(process.env.AI_TIMEOUT_MS) || 12000;
+  // Stay under Netlify function budgets; fast model + compact prompt target <12s.
+  const aiTimeoutMs = Number(process.env.AI_TIMEOUT_MS) || 10000;
   const facts = buildAiFacts(dest, prefs, baseItinerary, features);
+  // Primary call already uses the compact payload (was retry-only before).
+  const compact = slimFactsPayload(facts);
   const messages = [
     { role: 'system', content: itinerarySystemPrompt(baseItinerary.length, prefs.occasion) },
-    { role: 'user', content: JSON.stringify(facts) },
+    { role: 'user', content: JSON.stringify(compact) },
   ];
   const simplifiedMessages = [
     { role: 'system', content: simplifiedItinerarySystemPrompt(baseItinerary.length) },
-    { role: 'user', content: JSON.stringify(slimFactsPayload(facts)) },
+    {
+      role: 'user',
+      content: JSON.stringify({
+        ...compact,
+        allowedPlaces: (compact.allowedPlaces || []).slice(0, 10),
+        draft: (compact.draft || []).map((d) => ({
+          day: d.day,
+          focus: d.focus,
+          items: (d.items || []).slice(0, 2),
+          resortDay: d.resortDay,
+        })),
+      }),
+    },
   ];
 
   if (useGroq) {
@@ -564,9 +573,16 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       messages,
       simplifiedMessages,
       timeoutMs: aiTimeoutMs,
+      maxTokens: Number(process.env.AI_MAX_TOKENS) || 2200,
     });
     if (!result.ok) {
-      return { itinerary: null, error: result.error, model: result.model };
+      return {
+        itinerary: null,
+        error: result.error,
+        model: result.model,
+        promptChars: factsPayloadChars(compact),
+        fullPromptChars: factsPayloadChars(facts),
+      };
     }
     const merged = mergeAiDays(result.parsed, baseItinerary, dest);
     const notes = [result.note, merged.error].filter(Boolean);
@@ -574,6 +590,8 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       itinerary: merged.itinerary,
       error: notes.length ? notes.join('; ') : null,
       model: result.model,
+      promptChars: factsPayloadChars(compact),
+      fullPromptChars: factsPayloadChars(facts),
     };
   }
 
@@ -591,7 +609,8 @@ export async function maybeAiEnrichItinerary(dest, prefs, baseItinerary, feature
       },
       body: JSON.stringify({
         model,
-        temperature: 0.3,
+        temperature: 0.25,
+        max_tokens: Number(process.env.AI_MAX_TOKENS) || 2200,
         response_format: { type: 'json_object' },
         messages,
       }),
@@ -731,7 +750,7 @@ export async function buildGroundedItinerary(destination, prefs = {}) {
 
   const remainingMs = Math.max(3000, 20000 - (Date.now() - started));
   const prevTimeout = process.env.AI_TIMEOUT_MS;
-  if (!prevTimeout) process.env.AI_TIMEOUT_MS = String(Math.min(12000, remainingMs));
+  if (!prevTimeout) process.env.AI_TIMEOUT_MS = String(Math.min(10000, remainingMs));
 
   const wantsTrek = (safePrefs.weights.backpacking || 0) >= 15;
   const routeNote = wantsTrek ? dest.noVerifiedRouteNote || null : null;

@@ -5,12 +5,15 @@
 
 import { USER_AGENT } from './wikidata.js';
 
-/** Preference order for chat models (current Groq docs + free-tier-friendly fallbacks). */
+/**
+ * Preference order for chat models.
+ * Fast / reliable models first — itinerary refine must finish inside Netlify budgets.
+ */
 export const GROQ_MODEL_PREFERENCE = [
-  'openai/gpt-oss-120b',
-  'openai/gpt-oss-20b',
   'llama-3.1-8b-instant',
+  'openai/gpt-oss-20b',
   'llama-3.3-70b-versatile',
+  'openai/gpt-oss-120b',
   'qwen/qwen3.8-27b',
   'qwen/qwen3-32b',
   'moonshotai/kimi-k2-instruct-0905',
@@ -186,32 +189,48 @@ function sleep(ms) {
 export function slimFactsPayload(facts) {
   if (!facts || typeof facts !== 'object') return facts;
   const ideas = facts.ideasByFocus || {};
+  const stay = facts.selectedStay
+    ? {
+        name: facts.selectedStay.name,
+        area: facts.selectedStay.area || null,
+        allInclusive: Boolean(facts.selectedStay.allInclusive),
+        amenities: (facts.selectedStay.amenities || []).slice(0, 6),
+        restaurants: (facts.selectedStay.restaurants || []).slice(0, 3),
+      }
+    : null;
   return {
     destination: facts.destination,
     region: facts.region,
     nights: facts.nights,
     dayCount: facts.dayCount,
     occasion: facts.occasion || null,
+    resortBalance: facts.resortBalance || null,
+    /** Weights first so models see them before the draft. */
     userWeights: facts.userWeights,
-    orderedFocus: facts.orderedFocus,
-    transport: typeof facts.transport === 'string' ? facts.transport.slice(0, 180) : facts.transport,
+    orderedFocus: (facts.orderedFocus || []).slice(0, 4),
+    selectedStay: stay,
+    transport: typeof facts.transport === 'string' ? facts.transport.slice(0, 120) : null,
     arrivalAirport: facts.arrivalAirport
       ? {
           code: facts.arrivalAirport.code || null,
           label: facts.arrivalAirport.label || facts.arrivalAirport.name || null,
         }
       : null,
-    allowedPlaces: (facts.allowedPlaces || []).slice(0, 16),
-    attractions: (facts.attractions || []).slice(0, 12),
+    /** Top-N candidates only — not full catalogs. */
+    allowedPlaces: (facts.allowedPlaces || []).slice(0, 14),
+    dayHikes: (facts.dayHikes || []).slice(0, 4),
     ideasByFocus: Object.fromEntries(
-      Object.entries(ideas).map(([k, v]) => [k, (Array.isArray(v) ? v : []).slice(0, 5)]),
+      Object.entries(ideas)
+        .slice(0, 4)
+        .map(([k, v]) => [k, (Array.isArray(v) ? v : []).slice(0, 4)]),
     ),
     draft: (facts.draft || []).map((d) => ({
       day: d.day,
       title: d.title,
       focus: d.focus,
       pacing: d.pacing,
-      items: (d.items || []).slice(0, 4),
+      resortDay: Boolean(d.resortDay),
+      items: (d.items || []).slice(0, 3),
       segment: d.segment
         ? {
             start: d.segment.start,
@@ -224,11 +243,20 @@ export function slimFactsPayload(facts) {
   };
 }
 
+/** Estimate JSON character size for telemetry / tests. */
+export function factsPayloadChars(facts) {
+  try {
+    return JSON.stringify(facts || {}).length;
+  } catch {
+    return 0;
+  }
+}
+
 /** Short system prompt for JSON-validation retries (avoids occasion prose breaking JSON). */
 export function simplifiedItinerarySystemPrompt(dayCount) {
   return `Return ONLY valid JSON for a ${dayCount}-day itinerary. No markdown, no commentary.
 Schema: {"days":[{"day":1,"title":"","focus":"","items":[""],"tips":[""]}]}
-Rules: use only place names from the user JSON; keep each draft day's focus and pacing; exactly ${dayCount} days; tips are short plain ASCII strings.`;
+Rules: HONOR userWeights/orderedFocus first; use only place names from the user JSON; keep each draft day's focus and pacing; exactly ${dayCount} days; tips are short plain ASCII strings.`;
 }
 
 /** Extract first JSON object from model text (handles fences / prose). */
@@ -275,10 +303,11 @@ export function extractFirstJsonObject(text) {
   return null;
 }
 
-async function postChatCompletion({ key, model, messages, useJsonMode, signal }) {
+async function postChatCompletion({ key, model, messages, useJsonMode, signal, maxTokens = 2200 }) {
   const body = {
     model,
-    temperature: 0.3,
+    temperature: 0.25,
+    max_tokens: maxTokens,
     messages,
   };
   if (useJsonMode) body.response_format = { type: 'json_object' };
@@ -308,9 +337,10 @@ async function postChatCompletion({ key, model, messages, useJsonMode, signal })
  */
 export async function groqChatJson({
   messages,
-  timeoutMs = 12000,
+  timeoutMs = 10000,
   /** Optional alternate messages used after a JSON-validation 400. */
   simplifiedMessages = null,
+  maxTokens = 2200,
 } = {}) {
   const key = groqKey();
   if (!key) return { ok: false, error: 'groq_key_missing', model: null };
@@ -367,6 +397,7 @@ export async function groqChatJson({
             messages: msgs,
             useJsonMode,
             signal: ctrl.signal,
+            maxTokens,
           }));
         } catch (err) {
           if (err?.name === 'AbortError') {
